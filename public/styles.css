@@ -139,6 +139,9 @@ a:hover { text-decoration: underline; }
   border-color: rgba(138, 180, 255, .6);
 }
 .field select option { background: #101a32; color: var(--text); }
+.agree-row { display: flex; align-items: flex-start; gap: 8px; font-size: .84rem; color: #c3cfe6; line-height: 1.55; cursor: pointer; }
+.agree-row input { margin-top: 4px; flex: none; width: 15px; height: 15px; accent-color: #7fe3d4; }
+.agree-row a { color: var(--accent); text-decoration: underline; }
 .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .hint { min-height: 1.35em; margin: 4px 0 0; font-size: .85rem; color: var(--muted); }
 .hint.err { color: #ff9b9b; }

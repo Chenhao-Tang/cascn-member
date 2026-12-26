@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL DEFAULT 'member',            -- system | admin | researcher | member
   title TEXT NOT NULL DEFAULT '',                  -- 自定义头衔
   perms TEXT NOT NULL DEFAULT '[]',                -- 额外权限 JSON 数组
+  agreed_version TEXT NOT NULL DEFAULT '',         -- 已同意的共识声明版本（注册必选）
+  agreed_at TEXT,                                  -- 同意时间
   created_at TEXT NOT NULL
 );
 

@@ -242,6 +242,8 @@ function meShape(user) {
 }
 
 const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
+const AGREEMENT_VERSION = "v1.0";
+const AGREEMENT_TITLE = "中国业余巡天协作网络（CASCN）参与者共识声明";
 
 function validUsername(v) {
   return typeof v === "string" && USERNAME_RE.test(v);
@@ -286,6 +288,13 @@ async function handleRegister(request, env) {
   const password = String(body?.password ?? "");
   const displayName = cleanStr(body?.display_name, 40) || username;
 
+  if (body?.agree !== true) {
+    return bad(
+      `注册前必须阅读并同意《${AGREEMENT_TITLE}》${AGREEMENT_VERSION}`,
+      400,
+      "agreement_required"
+    );
+  }
   if (!validUsername(username)) {
     return bad("用户名需为 3–20 位字母、数字或下划线");
   }
@@ -298,9 +307,9 @@ async function handleRegister(request, env) {
   const hash = await hashPassword(password);
   const now = new Date().toISOString();
   const result = await env.DB.prepare(
-    "INSERT INTO users (username, password_hash, display_name, role, title, perms, created_at) VALUES (?, ?, ?, 'member', '', '[]', ?)"
+    "INSERT INTO users (username, password_hash, display_name, role, title, perms, agreed_version, agreed_at, created_at) VALUES (?, ?, ?, 'member', '', '[]', ?, ?, ?)"
   )
-    .bind(username, hash, displayName, now)
+    .bind(username, hash, displayName, AGREEMENT_VERSION, now, now)
     .run();
   const userId = result.meta.last_row_id;
   const user = await findUserById(env, userId);

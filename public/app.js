@@ -185,6 +185,11 @@ function bindAuth() {
   registerForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const fd = new FormData(registerForm);
+    const agree = fd.get("agree") === "on";
+    if (!agree) {
+      setAuthHint("请先阅读并同意《中国业余巡天协作网络参与者共识声明》v1.0", "err");
+      return;
+    }
     const btn = registerForm.querySelector('button[type="submit"]');
     btn.disabled = true;
     setAuthHint("注册中…");
@@ -194,6 +199,7 @@ function bindAuth() {
         username: fd.get("username"),
         password: fd.get("password"),
         display_name: fd.get("display_name"),
+        agree: true,
       },
     });
     btn.disabled = false;
