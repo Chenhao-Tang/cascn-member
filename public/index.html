@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CASCN 成员中心</title>
+  <meta name="robots" content="noindex" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".35"/>
+        <path d="M16 3 L18.2 12.8 L28 16 L18.2 19.2 L16 29 L13.8 19.2 L4 16 L13.8 12.8 Z" fill="currentColor"/>
+      </svg>
+      <span class="brand-text">CASCN<small>成员中心</small></span>
+    </a>
+    <div class="topbar-right">
+      <a class="ghost-link" href="https://cascn.us.ci">返回官网</a>
+      <span id="user-chip" class="user-chip" hidden></span>
+      <button id="logout-btn" class="btn btn-small" type="button" hidden>退出</button>
+    </div>
+  </header>
+
+  <main class="page">
+    <section id="auth-view" class="auth-wrap">
+      <div class="auth-card">
+        <p class="eyebrow">CASCN MEMBER CENTER</p>
+        <h1>成员中心</h1>
+        <p class="muted">注册或登录后，可填写观测设备、查看观测目标，并与成员互发消息。</p>
+        <div class="auth-tabs" role="tablist">
+          <button id="tab-login" class="active" type="button">登录</button>
+          <button id="tab-register" type="button">注册</button>
+        </div>
+        <form id="login-form" class="stack" autocomplete="on">
+          <label class="field"><span>用户名</span><input name="username" required autocomplete="username" /></label>
+          <label class="field"><span>密码</span><input name="password" type="password" required autocomplete="current-password" /></label>
+          <button class="btn btn-primary" type="submit">登录</button>
+        </form>
+        <form id="register-form" class="stack" hidden autocomplete="on">
+          <label class="field"><span>用户名</span><input name="username" required pattern="[A-Za-z0-9_]{3,20}" placeholder="3–20 位字母、数字或下划线" autocomplete="username" /></label>
+          <label class="field"><span>显示名称（可选）</span><input name="display_name" maxlength="40" placeholder="其他成员看到的名字" /></label>
+          <label class="field"><span>密码</span><input name="password" type="password" required minlength="6" placeholder="至少 6 位" autocomplete="new-password" /></label>
+          <button class="btn btn-primary" type="submit">注册并登录</button>
+        </form>
+        <p id="auth-hint" class="hint" role="status"></p>
+      </div>
+    </section>
+
+    <section id="app-view" hidden>
+      <nav id="main-nav" class="main-nav" aria-label="成员中心导航"></nav>
+      <div id="view-root" class="view-root"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

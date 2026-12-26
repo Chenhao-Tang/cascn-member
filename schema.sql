@@ -1,0 +1,89 @@
+-- CASCN 成员中心 D1 schema
+
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'member',            -- system | admin | researcher | member
+  title TEXT NOT NULL DEFAULT '',                  -- 自定义头衔
+  perms TEXT NOT NULL DEFAULT '[]',                -- 额外权限 JSON 数组
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  telescope TEXT NOT NULL DEFAULT '',
+  aperture TEXT NOT NULL DEFAULT '',
+  camera TEXT NOT NULL DEFAULT '',
+  mount TEXT NOT NULL DEFAULT '',
+  filters TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  bortle TEXT NOT NULL DEFAULT '',
+  availability TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS targets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  ra TEXT NOT NULL DEFAULT '',
+  dec TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'low',           -- low | urgent | high_urgent
+  description TEXT NOT NULL DEFAULT '',
+  assigned_to INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending',         -- pending | assigned | done
+  created_by INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sender_id INTEGER NOT NULL,
+  recipient_id INTEGER,                            -- NULL = 群发全体成员
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  level TEXT NOT NULL DEFAULT 'low',              -- low | high
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_by INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,                             -- high_target | high_notice
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL DEFAULT '{}',
+  requested_by INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',         -- pending | approved | rejected
+  decided_by INTEGER,
+  decision_note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_id);
+CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);

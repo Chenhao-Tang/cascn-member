@@ -1,0 +1,976 @@
+/**
+ * CASCN 成员中心 Worker（member.cascn.us.ci）
+ *
+ * 静态页面：public/（单页应用）
+ * 动态接口：/api/*（由本 Worker 处理）
+ *
+ * 角色：
+ *   system     最高级用户（仅 chenhao 一个账号），拥有全部权限
+ *   admin      管理员：账号管理、发布低级通知、分配低级/紧急目标、请示高级目标/高级通知
+ *   researcher 研究员（头衔类角色，默认无管理权限，可由 system 另行赋权）
+ *   member     普通成员
+ *
+ * 权限（system 始终拥有全部）：
+ *   manage_accounts      添加 / 删除账号、重置密码
+ *   publish_low_notice   发布低级通知
+ *   assign_low_target    分配低级 / 紧急目标
+ *   request_high_target  请示最高级用户分配高级紧急目标
+ *   request_high_notice  请示发布高级通知
+ *   edit_homepage        修改首页描述与项目起止
+ *   appoint_roles        任命管理员 / 研究员 / 自定义头衔
+ *   grant_perms          赋予成员各种权限
+ */
+
+const ALL_PERMS = [
+  "manage_accounts",
+  "publish_low_notice",
+  "assign_low_target",
+  "request_high_target",
+  "request_high_notice",
+  "edit_homepage",
+  "appoint_roles",
+  "grant_perms",
+];
+
+const ROLE_PERMS = {
+  admin: [
+    "manage_accounts",
+    "publish_low_notice",
+    "assign_low_target",
+    "request_high_target",
+    "request_high_notice",
+  ],
+  researcher: [],
+  member: [],
+};
+
+const SETTING_DEFAULTS = {
+  meta_description:
+    "CASCN（China Amateur Sky Survey Collaboration Network，中国业余巡天协作网络）——依托公开巡天数据与成员自有设备，开展瞬变源与移动天体的搜寻、核验与联合观测。",
+  hero_tagline: "你的望远镜，值得用来做点不一样的事。",
+  about_text:
+    "CASCN（China Amateur Sky Survey Collaboration Network，中国业余巡天协作网络）致力于整合分散的业余观测资源，依托公开巡天数据与成员自有设备，开展超新星、新星等瞬变源及小行星、彗星等移动天体的搜寻、核验与联合观测。\n\n变星在脉动，超新星在爆发，小行星在掠过。这些现象并不需要顶级望远镜，只需要有人在合适的时间对准合适的天区，拍下合适的图像。",
+  work1_title: "运营自动化工具 · 搜寻瞬变源与移动源",
+  work1_desc:
+    "搭建并运营自动化搜寻工具，从公开巡天数据中筛选并核验候选，搜寻超新星、新星等瞬变源与小行星、彗星等移动天体。",
+  work2_title: "组织自己的巡天 · 分配观测任务",
+  work2_desc:
+    "组织成员利用自有设备开展联合巡天，根据设备、地点与天气匹配目标并分配观测任务；原始数据统一完成校准、叠加、分析与比对。",
+  project_start: "2026-08-12",
+  project_end: "",
+};
+const SETTING_KEYS = Object.keys(SETTING_DEFAULTS);
+const SETTING_MAX_LEN = {
+  meta_description: 300,
+  hero_tagline: 120,
+  about_text: 3000,
+  work1_title: 80,
+  work1_desc: 400,
+  work2_title: 80,
+  work2_desc: 400,
+  project_start: 10,
+  project_end: 10,
+};
+
+const SESSION_COOKIE = "cascn_session";
+const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+const PBKDF2_ITERATIONS = 10000;
+const DEVICE_FIELDS = [
+  "name",
+  "telescope",
+  "aperture",
+  "camera",
+  "mount",
+  "filters",
+  "location",
+  "bortle",
+  "availability",
+  "notes",
+];
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...headers,
+    },
+  });
+}
+
+function bad(message, status = 400, error = "bad_request") {
+  return json({ ok: false, error, message }, status);
+}
+
+// ---------- 基础工具 ----------
+
+function bytesToB64(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+function bytesToHex(bytes) {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function pbkdf2(password, salt, iterations) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+    key,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await pbkdf2(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToB64(salt)}$${bytesToB64(hash)}`;
+}
+
+async function verifyPassword(password, stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = parseInt(parts[1], 10);
+  if (!Number.isFinite(iterations) || iterations <= 0 || iterations > 1000000) return false;
+  const salt = b64ToBytes(parts[2]);
+  const expected = b64ToBytes(parts[3]);
+  const actual = await pbkdf2(password, salt, iterations);
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual[i] ^ expected[i];
+  return diff === 0;
+}
+
+function getCookie(request, name) {
+  const cookie = request.headers.get("Cookie") || "";
+  for (const part of cookie.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+async function createSession(env, userId) {
+  const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  const now = new Date();
+  const expires = new Date(now.getTime() + SESSION_TTL_MS);
+  await env.DB.prepare(
+    "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
+  )
+    .bind(token, userId, now.toISOString(), expires.toISOString())
+    .run();
+  return token;
+}
+
+function sessionCookie(token) {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${
+    SESSION_TTL_MS / 1000
+  }`;
+}
+function clearSessionCookie() {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+}
+
+async function getAuthUser(request, env) {
+  const token = getCookie(request, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await env.DB.prepare(
+    `SELECT u.id, u.username, u.display_name, u.role, u.title, u.perms, s.expires_at
+       FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token = ?`
+  )
+    .bind(token)
+    .first();
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+    return null;
+  }
+  return row;
+}
+
+function parsePerms(raw) {
+  try {
+    const arr = JSON.parse(raw || "[]");
+    return Array.isArray(arr) ? arr.filter((p) => ALL_PERMS.includes(p)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function effectivePerms(user) {
+  if (user.role === "system") return [...ALL_PERMS];
+  const base = ROLE_PERMS[user.role] || [];
+  return [...new Set([...base, ...parsePerms(user.perms)])];
+}
+
+function can(user, perm) {
+  return effectivePerms(user).includes(perm);
+}
+
+function meShape(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    display_name: user.display_name,
+    role: user.role,
+    title: user.title,
+    is_system: user.role === "system",
+    perms: effectivePerms(user),
+    extra_perms: user.role === "system" ? [] : parsePerms(user.perms),
+  };
+}
+
+const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
+
+function validUsername(v) {
+  return typeof v === "string" && USERNAME_RE.test(v);
+}
+function validPassword(v) {
+  return typeof v === "string" && v.length >= 6 && v.length <= 128;
+}
+function cleanStr(v, max = 200) {
+  return String(v ?? "").trim().slice(0, max);
+}
+
+async function findUserByUsername(env, username) {
+  return env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username).first();
+}
+async function findUserById(env, id) {
+  return env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(id).first();
+}
+
+async function getSettings(env) {
+  const out = { ...SETTING_DEFAULTS };
+  try {
+    const { results } = await env.DB.prepare("SELECT key, value FROM settings").all();
+    for (const row of results || []) {
+      if (SETTING_KEYS.includes(row.key)) out[row.key] = row.value;
+    }
+  } catch {
+    /* 表尚未初始化时回退默认值 */
+  }
+  return out;
+}
+
+// ---------- 业务处理 ----------
+
+async function handleRegister(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad("请求格式错误");
+  }
+  const username = String(body?.username ?? "").trim();
+  const password = String(body?.password ?? "");
+  const displayName = cleanStr(body?.display_name, 40) || username;
+
+  if (!validUsername(username)) {
+    return bad("用户名需为 3–20 位字母、数字或下划线");
+  }
+  if (!validPassword(password)) {
+    return bad("密码长度需为 6–128 位");
+  }
+  if (await findUserByUsername(env, username)) {
+    return bad("用户名已被使用", 409, "username_taken");
+  }
+  const hash = await hashPassword(password);
+  const now = new Date().toISOString();
+  const result = await env.DB.prepare(
+    "INSERT INTO users (username, password_hash, display_name, role, title, perms, created_at) VALUES (?, ?, ?, 'member', '', '[]', ?)"
+  )
+    .bind(username, hash, displayName, now)
+    .run();
+  const userId = result.meta.last_row_id;
+  const user = await findUserById(env, userId);
+  const token = await createSession(env, userId);
+  return json(
+    { ok: true, user: meShape(user) },
+    201,
+    { "Set-Cookie": sessionCookie(token) }
+  );
+}
+
+async function handleLogin(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad("请求格式错误");
+  }
+  const username = String(body?.username ?? "").trim();
+  const password = String(body?.password ?? "");
+  const user = await findUserByUsername(env, username);
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    return bad("用户名或密码错误", 401, "invalid_credentials");
+  }
+  const token = await createSession(env, user.id);
+  return json({ ok: true, user: meShape(user) }, 200, {
+    "Set-Cookie": sessionCookie(token),
+  });
+}
+
+async function handleLogout(request, env) {
+  const token = getCookie(request, SESSION_COOKIE);
+  if (token) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+  }
+  return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookie() });
+}
+
+async function handleDevices(request, env, user, path) {
+  // /api/devices
+  if (path === "/api/devices") {
+    if (request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        "SELECT * FROM devices WHERE user_id = ? ORDER BY id DESC"
+      )
+        .bind(user.id)
+        .all();
+      return json({ ok: true, devices: results || [] });
+    }
+    if (request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return bad("请求格式错误");
+      }
+      const values = DEVICE_FIELDS.map((f) => cleanStr(body?.[f], f === "notes" ? 500 : 120));
+      if (!values[0]) return bad("请填写设备名称");
+      const now = new Date().toISOString();
+      const result = await env.DB.prepare(
+        `INSERT INTO devices (user_id, name, telescope, aperture, camera, mount, filters, location, bortle, availability, notes, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(user.id, ...values, now)
+        .run();
+      const dev = await env.DB.prepare("SELECT * FROM devices WHERE id = ?")
+        .bind(result.meta.last_row_id)
+        .first();
+      return json({ ok: true, device: dev }, 201);
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+
+  const m = path.match(/^\/api\/devices\/(\d+)$/);
+  if (m) {
+    const id = Number(m[1]);
+    const dev = await env.DB.prepare("SELECT * FROM devices WHERE id = ? AND user_id = ?")
+      .bind(id, user.id)
+      .first();
+    if (!dev) return bad("设备不存在", 404, "not_found");
+    if (request.method === "PUT") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return bad("请求格式错误");
+      }
+      const values = DEVICE_FIELDS.map((f) =>
+        body?.[f] !== undefined ? cleanStr(body[f], f === "notes" ? 500 : 120) : dev[f]
+      );
+      if (!values[0]) return bad("请填写设备名称");
+      await env.DB.prepare(
+        `UPDATE devices SET name=?, telescope=?, aperture=?, camera=?, mount=?, filters=?, location=?, bortle=?, availability=?, notes=?, updated_at=? WHERE id=? AND user_id=?`
+      )
+        .bind(...values, new Date().toISOString(), id, user.id)
+        .run();
+      const updated = await env.DB.prepare("SELECT * FROM devices WHERE id = ?").bind(id).first();
+      return json({ ok: true, device: updated });
+    }
+    if (request.method === "DELETE") {
+      await env.DB.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?")
+        .bind(id, user.id)
+        .run();
+      return json({ ok: true });
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function handleTargets(request, env, user, path) {
+  if (path === "/api/targets/auto") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    // 自动分配算法待接入：预留接口
+    return json({
+      ok: true,
+      status: "pending",
+      message: "自动分配算法尚未接入（接口已预留）。",
+    });
+  }
+
+  if (path === "/api/targets") {
+    if (request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        `SELECT t.*, au.username AS assigned_username, au.display_name AS assigned_name,
+                cu.username AS creator_username, cu.display_name AS creator_name
+           FROM targets t
+           LEFT JOIN users au ON au.id = t.assigned_to
+           LEFT JOIN users cu ON cu.id = t.created_by
+          ORDER BY t.id DESC LIMIT 200`
+      ).all();
+      return json({ ok: true, targets: results || [] });
+    }
+    if (request.method === "POST") {
+      if (!can(user, "assign_low_target")) {
+        return bad("没有分配目标的权限", 403, "forbidden");
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return bad("请求格式错误");
+      }
+      const name = cleanStr(body?.name, 120);
+      if (!name) return bad("请填写目标名称");
+      let priority = String(body?.priority ?? "low");
+      const allowed = user.role === "system" ? ["low", "urgent", "high_urgent"] : ["low", "urgent"];
+      if (!allowed.includes(priority)) return bad("目标级别无效");
+      let assignedTo = null;
+      const assignedUsername = cleanStr(body?.assigned_to, 40);
+      if (assignedUsername) {
+        const targetUser = await findUserByUsername(env, assignedUsername);
+        if (!targetUser) return bad("指定的成员不存在");
+        assignedTo = targetUser.id;
+      }
+      const result = await env.DB.prepare(
+        `INSERT INTO targets (name, ra, dec, priority, description, assigned_to, status, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          name,
+          cleanStr(body?.ra, 40),
+          cleanStr(body?.dec, 40),
+          priority,
+          cleanStr(body?.description, 1000),
+          assignedTo,
+          assignedTo ? "assigned" : "pending",
+          user.id,
+          new Date().toISOString()
+        )
+        .run();
+      const target = await env.DB.prepare("SELECT * FROM targets WHERE id = ?")
+        .bind(result.meta.last_row_id)
+        .first();
+      return json({ ok: true, target }, 201);
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function handleMessages(request, env, user, path) {
+  if (path !== "/api/messages") return bad("接口不存在", 404, "not_found");
+  if (request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      `SELECT m.id, m.sender_id, m.recipient_id, m.body, m.created_at,
+              su.username AS sender_username, su.display_name AS sender_name,
+              ru.username AS recipient_username, ru.display_name AS recipient_name
+         FROM messages m
+         JOIN users su ON su.id = m.sender_id
+         LEFT JOIN users ru ON ru.id = m.recipient_id
+        WHERE m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?
+        ORDER BY m.id DESC LIMIT 200`
+    )
+      .bind(user.id, user.id)
+      .all();
+    return json({ ok: true, messages: results || [] });
+  }
+  if (request.method === "POST") {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const text = cleanStr(body?.body, 1000);
+    if (!text) return bad("消息内容不能为空");
+    const to = String(body?.to ?? "").trim();
+    let recipientId = null;
+    if (to && to !== "all") {
+      const target = await findUserByUsername(env, to);
+      if (!target) return bad("收件人不存在");
+      recipientId = target.id;
+    }
+    await env.DB.prepare(
+      "INSERT INTO messages (sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)"
+    )
+      .bind(user.id, recipientId, text, new Date().toISOString())
+      .run();
+    return json({ ok: true }, 201);
+  }
+  return bad("方法不允许", 405, "method_not_allowed");
+}
+
+async function handleNotices(request, env, user, path) {
+  if (path !== "/api/notices") return bad("接口不存在", 404, "not_found");
+  if (request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      `SELECT n.*, cu.username AS creator_username, cu.display_name AS creator_name
+         FROM notices n LEFT JOIN users cu ON cu.id = n.created_by
+        ORDER BY n.id DESC LIMIT 100`
+    ).all();
+    return json({ ok: true, notices: results || [] });
+  }
+  if (request.method === "POST") {
+    if (!can(user, "publish_low_notice")) {
+      return bad("没有发布通知的权限", 403, "forbidden");
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const title = cleanStr(body?.title, 120);
+    const text = cleanStr(body?.body, 2000);
+    if (!title || !text) return bad("请填写通知标题和内容");
+    const level = user.role === "system" && body?.level === "high" ? "high" : "low";
+    const result = await env.DB.prepare(
+      "INSERT INTO notices (level, title, body, created_by, created_at) VALUES (?, ?, ?, ?, ?)"
+    )
+      .bind(level, title, text, user.id, new Date().toISOString())
+      .run();
+    const notice = await env.DB.prepare("SELECT * FROM notices WHERE id = ?")
+      .bind(result.meta.last_row_id)
+      .first();
+    return json({ ok: true, notice }, 201);
+  }
+  return bad("方法不允许", 405, "method_not_allowed");
+}
+
+async function listRequests(env, user) {
+  const isSystem = user.role === "system";
+  const sql = `SELECT r.*, ru.username AS requester_username, ru.display_name AS requester_name,
+                      du.username AS decider_username
+                 FROM requests r
+                 JOIN users ru ON ru.id = r.requested_by
+                 LEFT JOIN users du ON du.id = r.decided_by
+                ${isSystem ? "" : "WHERE r.requested_by = ?"}
+                ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC
+                LIMIT 200`;
+  const stmt = isSystem ? env.DB.prepare(sql) : env.DB.prepare(sql).bind(user.id);
+  const { results } = await stmt.all();
+  return (results || []).map((r) => {
+    let payload = {};
+    try {
+      payload = JSON.parse(r.payload || "{}");
+    } catch {
+      payload = {};
+    }
+    return { ...r, payload };
+  });
+}
+
+async function handleRequests(request, env, user, path, url) {
+  if (path === "/api/requests") {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    return json({ ok: true, requests: await listRequests(env, user) });
+  }
+
+  if (path === "/api/requests/target") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    if (!can(user, "request_high_target")) {
+      return bad("没有请示高级紧急目标的权限", 403, "forbidden");
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const title = cleanStr(body?.title, 120);
+    if (!title) return bad("请填写目标名称");
+    const description = cleanStr(body?.description, 1000);
+    const payload = {
+      ra: cleanStr(body?.ra, 40),
+      dec: cleanStr(body?.dec, 40),
+      suggested_username: cleanStr(body?.suggested_username, 40),
+    };
+    const result = await env.DB.prepare(
+      "INSERT INTO requests (kind, title, body, payload, requested_by, status, created_at) VALUES ('high_target', ?, ?, ?, ?, 'pending', ?)"
+    )
+      .bind(title, description, JSON.stringify(payload), user.id, new Date().toISOString())
+      .run();
+    return json({ ok: true, id: result.meta.last_row_id }, 201);
+  }
+
+  if (path === "/api/requests/notice") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    if (!can(user, "request_high_notice")) {
+      return bad("没有请示发布高级通知的权限", 403, "forbidden");
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const title = cleanStr(body?.title, 120);
+    const text = cleanStr(body?.body, 2000);
+    if (!title || !text) return bad("请填写通知标题和内容");
+    const result = await env.DB.prepare(
+      "INSERT INTO requests (kind, title, body, payload, requested_by, status, created_at) VALUES ('high_notice', ?, ?, '{}', ?, 'pending', ?)"
+    )
+      .bind(title, text, user.id, new Date().toISOString())
+      .run();
+    return json({ ok: true, id: result.meta.last_row_id }, 201);
+  }
+
+  const m = path.match(/^\/api\/requests\/(\d+)\/(approve|reject)$/);
+  if (m) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    if (user.role !== "system") return bad("只有最高级用户可以审批", 403, "forbidden");
+    const id = Number(m[1]);
+    const action = m[2];
+    let body = {};
+    try {
+      body = (await request.json()) || {};
+    } catch {
+      body = {};
+    }
+    const req = await env.DB.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first();
+    if (!req) return bad("请示不存在", 404, "not_found");
+    if (req.status !== "pending") return bad("该请示已处理", 400, "already_decided");
+    let payload = {};
+    try {
+      payload = JSON.parse(req.payload || "{}");
+    } catch {
+      payload = {};
+    }
+    const now = new Date().toISOString();
+    const note = cleanStr(body?.note, 300);
+
+    if (action === "reject") {
+      await env.DB.prepare(
+        "UPDATE requests SET status='rejected', decided_by=?, decision_note=?, decided_at=? WHERE id=?"
+      )
+        .bind(user.id, note, now, id)
+        .run();
+      return json({ ok: true, status: "rejected" });
+    }
+
+    // approve
+    if (req.kind === "high_target") {
+      let assignedTo = null;
+      if (payload.suggested_username) {
+        const targetUser = await findUserByUsername(env, payload.suggested_username);
+        if (targetUser) assignedTo = targetUser.id;
+      }
+      await env.DB.prepare(
+        `INSERT INTO targets (name, ra, dec, priority, description, assigned_to, status, created_by, created_at)
+         VALUES (?, ?, ?, 'high_urgent', ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          req.title,
+          payload.ra || "",
+          payload.dec || "",
+          req.body || "",
+          assignedTo,
+          assignedTo ? "assigned" : "pending",
+          user.id,
+          now
+        )
+        .run();
+    } else if (req.kind === "high_notice") {
+      await env.DB.prepare(
+        "INSERT INTO notices (level, title, body, created_by, created_at) VALUES ('high', ?, ?, ?, ?)"
+      )
+        .bind(req.title, req.body, req.requested_by, now)
+        .run();
+    }
+    await env.DB.prepare(
+      "UPDATE requests SET status='approved', decided_by=?, decision_note=?, decided_at=? WHERE id=?"
+    )
+      .bind(user.id, note, now, id)
+      .run();
+    return json({ ok: true, status: "approved" });
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function handleAdmin(request, env, user, path) {
+  // 添加账号
+  if (path === "/api/admin/users") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    if (!can(user, "manage_accounts")) return bad("没有账号管理权限", 403, "forbidden");
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const username = String(body?.username ?? "").trim();
+    const password = String(body?.password ?? "");
+    const displayName = cleanStr(body?.display_name, 40) || username;
+    if (!validUsername(username)) return bad("用户名需为 3–20 位字母、数字或下划线");
+    if (!validPassword(password)) return bad("密码长度需为 6–128 位");
+    if (await findUserByUsername(env, username)) return bad("用户名已被使用", 409, "username_taken");
+    const hash = await hashPassword(password);
+    const result = await env.DB.prepare(
+      "INSERT INTO users (username, password_hash, display_name, role, title, perms, created_at) VALUES (?, ?, ?, 'member', '', '[]', ?)"
+    )
+      .bind(username, hash, displayName, new Date().toISOString())
+      .run();
+    const newUser = await findUserById(env, result.meta.last_row_id);
+    return json(
+      {
+        ok: true,
+        user: {
+          id: newUser.id,
+          username: newUser.username,
+          display_name: newUser.display_name,
+          role: newUser.role,
+          title: newUser.title,
+          created_at: newUser.created_at,
+        },
+      },
+      201
+    );
+  }
+
+  // 删除账号
+  let m = path.match(/^\/api\/admin\/users\/(\d+)$/);
+  if (m) {
+    if (request.method !== "DELETE") return bad("方法不允许", 405, "method_not_allowed");
+    if (!can(user, "manage_accounts")) return bad("没有账号管理权限", 403, "forbidden");
+    const id = Number(m[1]);
+    const target = await findUserById(env, id);
+    if (!target) return bad("账号不存在", 404, "not_found");
+    if (target.role === "system") return bad("不能删除最高级用户", 403, "forbidden");
+    if (target.id === user.id) return bad("不能删除自己的账号", 400, "bad_request");
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id),
+      env.DB.prepare("DELETE FROM devices WHERE user_id = ?").bind(id),
+      env.DB.prepare("DELETE FROM messages WHERE sender_id = ? OR recipient_id = ?").bind(id, id),
+      env.DB.prepare("UPDATE targets SET assigned_to = NULL WHERE assigned_to = ?").bind(id),
+      env.DB.prepare("DELETE FROM users WHERE id = ?").bind(id),
+    ]);
+    return json({ ok: true });
+  }
+
+  // 重置密码
+  m = path.match(/^\/api\/admin\/users\/(\d+)\/password$/);
+  if (m) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    if (!can(user, "manage_accounts")) return bad("没有账号管理权限", 403, "forbidden");
+    const id = Number(m[1]);
+    const target = await findUserById(env, id);
+    if (!target) return bad("账号不存在", 404, "not_found");
+    if (target.role === "system") return bad("不能重置最高级用户的密码", 403, "forbidden");
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const newPassword = String(body?.new_password ?? "");
+    if (!validPassword(newPassword)) return bad("密码长度需为 6–128 位");
+    const hash = await hashPassword(newPassword);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash, id),
+      env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id),
+    ]);
+    return json({ ok: true });
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function handleSystem(request, env, user, path, url) {
+  if (path === "/api/settings") {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    return json({ ok: true, settings: await getSettings(env) });
+  }
+
+  if (path === "/api/system/settings") {
+    if (request.method !== "PUT") return bad("方法不允许", 405, "method_not_allowed");
+    if (!can(user, "edit_homepage")) return bad("没有修改首页的权限", 403, "forbidden");
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const statements = [];
+    for (const key of SETTING_KEYS) {
+      if (body?.[key] === undefined) continue;
+      let value = String(body[key] ?? "").trim();
+      if (key === "project_start" || key === "project_end") {
+        value = value.slice(0, 10);
+        if (value && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+          return bad("日期格式应为 YYYY-MM-DD");
+        }
+      } else {
+        value = value.slice(0, SETTING_MAX_LEN[key]);
+      }
+      statements.push(
+        env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        ).bind(key, value)
+      );
+    }
+    if (statements.length) await env.DB.batch(statements);
+    return json({ ok: true, settings: await getSettings(env) });
+  }
+
+  // 任命角色 / 自定义头衔 / 赋权
+  let m = path.match(/^\/api\/system\/users\/(\d+)\/(role|title|perms)$/);
+  if (m) {
+    if (request.method !== "PUT") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(m[1]);
+    const field = m[2];
+    const permNeeded =
+      field === "perms" ? "grant_perms" : "appoint_roles";
+    if (!can(user, permNeeded)) return bad("没有该权限", 403, "forbidden");
+    const target = await findUserById(env, id);
+    if (!target) return bad("账号不存在", 404, "not_found");
+    if (target.role === "system") return bad("不能修改最高级用户的角色/权限", 403, "forbidden");
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+
+    if (field === "role") {
+      const role = String(body?.role ?? "");
+      if (!["admin", "researcher", "member"].includes(role)) return bad("角色无效");
+      await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(role, id).run();
+      return json({ ok: true });
+    }
+    if (field === "title") {
+      const title = cleanStr(body?.title, 40);
+      await env.DB.prepare("UPDATE users SET title = ? WHERE id = ?").bind(title, id).run();
+      return json({ ok: true });
+    }
+    if (field === "perms") {
+      const arr = Array.isArray(body?.perms) ? body.perms : [];
+      const perms = [...new Set(arr.filter((p) => ALL_PERMS.includes(p)))];
+      await env.DB.prepare("UPDATE users SET perms = ? WHERE id = ?")
+        .bind(JSON.stringify(perms), id)
+        .run();
+      return json({ ok: true, perms });
+    }
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function route(request, env, url) {
+  const path = url.pathname;
+  const method = request.method;
+
+  if (path === "/api/health" && method === "GET") {
+    return json({ ok: true, time: new Date().toISOString() });
+  }
+
+  if (path === "/api/auth/register" && method === "POST") return handleRegister(request, env);
+  if (path === "/api/auth/login" && method === "POST") return handleLogin(request, env);
+  if (path === "/api/auth/logout" && method === "POST") return handleLogout(request, env);
+
+  const user = await getAuthUser(request, env);
+  if (!user) return bad("请先登录", 401, "unauthorized");
+
+  if (path === "/api/me") {
+    if (method === "GET") return json({ ok: true, user: meShape(user) });
+    if (method === "PUT") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return bad("请求格式错误");
+      }
+      const displayName = cleanStr(body?.display_name, 40) || user.username;
+      await env.DB.prepare("UPDATE users SET display_name = ? WHERE id = ?")
+        .bind(displayName, user.id)
+        .run();
+      return json({ ok: true, user: meShape({ ...user, display_name: displayName }) });
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+
+  if (path === "/api/members" && method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT id, username, display_name, role, title, perms, created_at FROM users ORDER BY id ASC"
+    ).all();
+    const includePerms = can(user, "grant_perms");
+    const members = (results || []).map((m) => {
+      const base = {
+        id: m.id,
+        username: m.username,
+        display_name: m.display_name,
+        role: m.role,
+        title: m.title,
+        created_at: m.created_at,
+      };
+      if (includePerms) base.extra_perms = parsePerms(m.perms);
+      return base;
+    });
+    return json({ ok: true, members });
+  }
+
+  if (path === "/api/devices" || path.startsWith("/api/devices/")) {
+    return handleDevices(request, env, user, path);
+  }
+  if (path === "/api/targets" || path === "/api/targets/auto") {
+    return handleTargets(request, env, user, path);
+  }
+  if (path === "/api/messages") {
+    return handleMessages(request, env, user, path);
+  }
+  if (path === "/api/notices") {
+    return handleNotices(request, env, user, path);
+  }
+  if (path === "/api/requests" || path.startsWith("/api/requests/")) {
+    return handleRequests(request, env, user, path, url);
+  }
+  if (path === "/api/admin/users" || path.startsWith("/api/admin/users/")) {
+    return handleAdmin(request, env, user, path);
+  }
+  if (path === "/api/settings" || path.startsWith("/api/system/")) {
+    return handleSystem(request, env, user, path, url);
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/api/")) {
+      // 静态资源由 assets 处理；直接交给 ASSETS
+      return env.ASSETS.fetch(request);
+    }
+    try {
+      return await route(request, env, url);
+    } catch (err) {
+      console.error("API error:", err && err.stack ? err.stack : err);
+      return json({ ok: false, error: "internal_error", message: "服务器内部错误" }, 500);
+    }
+  },
+};

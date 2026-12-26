@@ -1,0 +1,51 @@
+# CASCN 成员中心（member.cascn.us.ci）
+
+CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储使用 Cloudflare D1。
+
+## 线上地址
+
+- 成员中心：https://member.cascn.us.ci
+- 官网：https://cascn.us.ci
+
+## 功能
+
+- 成员注册 / 登录（HttpOnly Cookie 会话，PBKDF2 密码哈希）
+- 成员面板：设备信息填写与管理
+- 观测目标：目标列表、自动分配入口（分配算法待接入，当前返回占位提示）、管理员分配低级/紧急目标、请示最高级用户分配高级紧急目标
+- 成员消息：成员间私信、群发全体成员
+- 通知：低级通知（管理员直接发布）、高级通知（管理员请示，最高级用户审批发布）
+- 账号管理：添加 / 删除账号、重置密码；最高级用户可任命管理员 / 研究员 / 自定义头衔、赋权
+- 首页设置：最高级用户可修改官网首页描述、项目起止日期
+- 观测数据收集：成员面板内附 WPS 表单《CASCN观测数据智能收集系统》入口
+
+## 角色与权限
+
+| 角色 | 默认权限 |
+| --- | --- |
+| `system`（最高级用户，仅 `chenhao` 一个账号） | 全部权限 |
+| `admin`（管理员） | 账号管理、发布低级通知、分配低级/紧急目标、请示高级紧急目标、请示发布高级通知 |
+| `researcher`（研究员） | 无默认管理权限（可由 system 另授） |
+| `member`（成员） | 基础成员功能 |
+
+额外权限可单独授予成员：`manage_accounts`、`publish_low_notice`、`assign_low_target`、`request_high_target`、`request_high_notice`、`edit_homepage`、`appoint_roles`、`grant_perms`。
+
+## 数据库
+
+D1 数据库：`cascn-member-db`，表结构见 `schema.sql`（`users`、`sessions`、`devices`、`targets`、`messages`、`notices`、`requests`、`settings`）。
+
+与官网 Worker 共用同一个 D1：官网 `/api/site` 读取 `settings` 表中的首页内容（`hero_tagline`、`about_text`、`meta_description`、`work1_*`、`work2_*`、`project_start`、`project_end`）。
+
+## 本地开发
+
+```bash
+npm install
+npm run db:local     # 初始化本地 D1 表结构
+npm run dev          # 本地启动
+```
+
+## 部署
+
+```bash
+npm run db:remote    # 初始化远端 D1 表结构（首次）
+npx wrangler deploy
+```

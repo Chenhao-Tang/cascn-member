@@ -1,0 +1,1041 @@
+"use strict";
+
+/* ============================================================
+ * CASCN 成员中心 前端脚本（member.cascn.us.ci）
+ * ============================================================ */
+
+const PERM_LABELS = {
+  manage_accounts: "账号管理（添加 / 删除账号、重置密码）",
+  publish_low_notice: "发布低级通知",
+  assign_low_target: "分配低级 / 紧急目标",
+  request_high_target: "请示高级紧急目标",
+  request_high_notice: "请示发布高级通知",
+  edit_homepage: "修改首页描述与项目起止",
+  appoint_roles: "任命管理员 / 研究员 / 自定义头衔",
+  grant_perms: "赋予成员各种权限",
+};
+
+const ROLE_LABELS = {
+  system: "最高级用户",
+  admin: "管理员",
+  researcher: "研究员",
+  member: "成员",
+};
+
+const PRIORITY_LABELS = {
+  low: ["低优先级", "badge-low"],
+  urgent: ["紧急", "badge-urgent"],
+  high_urgent: ["高级紧急", "badge-high"],
+};
+
+const STATUS_LABELS = {
+  pending: ["待处理", "badge-urgent"],
+  assigned: ["已分配", "badge-ok"],
+  done: ["已完成", "badge-ok"],
+  approved: ["已批准", "badge-ok"],
+  rejected: ["已驳回", "badge-muted"],
+};
+
+const REQUEST_KIND_LABELS = {
+  high_target: "高级紧急目标请示",
+  high_notice: "高级通知请示",
+};
+
+const WPS_FORM_URL = "https://f.wps.cn/g/6UQjtXFt/";
+
+const state = {
+  user: null,
+  view: "dashboard",
+  editingDeviceId: null,
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[c]));
+}
+
+function has(perm) {
+  return !!(state.user && Array.isArray(state.user.perms) && state.user.perms.includes(perm));
+}
+
+function fmtTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatPeriod(s, withLabel = false) {
+  const start = (s && s.project_start) || "";
+  const end = (s && s.project_end) || "";
+  if (!start && !end) return "";
+  const text = `${start || "未定"} 至 ${end || "长期"}`;
+  return withLabel ? `项目周期：${text}` : text;
+}
+
+let toastTimer = null;
+function toast(message, type = "") {
+  let el = $("#toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "toast";
+    document.body.appendChild(el);
+  }
+  el.textContent = message;
+  el.className = "toast show " + type;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.className = "toast";
+  }, 2800);
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    return { ok: false, status: 0, data: { message: "网络异常，请稍后重试" } };
+  }
+  let data = {};
+  try {
+    data = (await res.json()) || {};
+  } catch (e) {
+    data = {};
+  }
+  if (res.status === 401 && state.user) {
+    state.user = null;
+    showAuth();
+    toast(data.message || "登录已过期，请重新登录", "err");
+  }
+  return { ok: res.ok && data.ok !== false, status: res.status, data };
+}
+
+/* ---------- 登录 / 注册 ---------- */
+
+function setAuthHint(text, kind = "") {
+  const hint = $("#auth-hint");
+  hint.textContent = text || "";
+  hint.className = "hint" + (kind ? " " + kind : "");
+}
+
+function showAuth() {
+  $("#app-view").hidden = true;
+  $("#auth-view").hidden = false;
+  $("#user-chip").hidden = true;
+  $("#logout-btn").hidden = true;
+}
+
+function bindAuth() {
+  const tabLogin = $("#tab-login");
+  const tabRegister = $("#tab-register");
+  const loginForm = $("#login-form");
+  const registerForm = $("#register-form");
+
+  tabLogin.addEventListener("click", () => {
+    tabLogin.classList.add("active");
+    tabRegister.classList.remove("active");
+    loginForm.hidden = false;
+    registerForm.hidden = true;
+    setAuthHint("");
+  });
+  tabRegister.addEventListener("click", () => {
+    tabRegister.classList.add("active");
+    tabLogin.classList.remove("active");
+    registerForm.hidden = false;
+    loginForm.hidden = true;
+    setAuthHint("");
+  });
+
+  loginForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(loginForm);
+    const btn = loginForm.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    setAuthHint("登录中…");
+    const { ok, data } = await api("/api/auth/login", {
+      method: "POST",
+      body: { username: fd.get("username"), password: fd.get("password") },
+    });
+    btn.disabled = false;
+    if (!ok) {
+      setAuthHint(data.message || "登录失败", "err");
+      return;
+    }
+    state.user = data.user;
+    state.view = "dashboard";
+    loginForm.reset();
+    setAuthHint("");
+    await enterApp();
+  });
+
+  registerForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(registerForm);
+    const btn = registerForm.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    setAuthHint("注册中…");
+    const { ok, data } = await api("/api/auth/register", {
+      method: "POST",
+      body: {
+        username: fd.get("username"),
+        password: fd.get("password"),
+        display_name: fd.get("display_name"),
+      },
+    });
+    btn.disabled = false;
+    if (!ok) {
+      setAuthHint(data.message || "注册失败", "err");
+      return;
+    }
+    state.user = data.user;
+    state.view = "dashboard";
+    registerForm.reset();
+    setAuthHint("");
+    toast("注册成功，欢迎加入 CASCN！", "ok");
+    await enterApp();
+  });
+
+  $("#logout-btn").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" });
+    state.user = null;
+    state.view = "dashboard";
+    showAuth();
+  });
+}
+
+/* ---------- 应用外壳 ---------- */
+
+const NAV_ITEMS = [
+  { id: "dashboard", label: "总览" },
+  { id: "devices", label: "我的设备" },
+  { id: "targets", label: "观测目标" },
+  { id: "messages", label: "消息" },
+  { id: "notices", label: "通知" },
+  {
+    id: "accounts",
+    label: "账号管理",
+    visible: () => has("manage_accounts") || has("appoint_roles") || has("grant_perms"),
+  },
+  { id: "approvals", label: "审批", visible: () => state.user.role === "system" },
+  { id: "settings", label: "首页设置", visible: () => has("edit_homepage") },
+];
+
+function renderUserChip() {
+  const u = state.user;
+  const chip = $("#user-chip");
+  chip.hidden = false;
+  chip.innerHTML = `<span>${esc(u.display_name || u.username)}</span>
+    <span class="badge badge-${esc(u.role)}">${esc(ROLE_LABELS[u.role] || u.role)}</span>
+    ${u.title ? `<span class="badge badge-title">${esc(u.title)}</span>` : ""}`;
+}
+
+function buildNav() {
+  const nav = $("#main-nav");
+  nav.innerHTML = NAV_ITEMS.filter((n) => !n.visible || n.visible())
+    .map(
+      (n) =>
+        `<button type="button" data-view="${n.id}" class="${n.id === state.view ? "active" : ""}">${esc(n.label)}</button>`
+    )
+    .join("");
+  $$("button", nav).forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+}
+
+async function enterApp() {
+  $("#auth-view").hidden = true;
+  $("#app-view").hidden = false;
+  $("#logout-btn").hidden = false;
+  renderUserChip();
+  buildNav();
+  const fallback = NAV_ITEMS.find((n) => n.id === state.view && (!n.visible || n.visible()));
+  await switchView(fallback ? state.view : "dashboard");
+}
+
+const VIEW_RENDERERS = {
+  dashboard: renderDashboard,
+  devices: renderDevices,
+  targets: renderTargets,
+  messages: renderMessages,
+  notices: renderNotices,
+  accounts: renderAccounts,
+  approvals: renderApprovals,
+  settings: renderSettings,
+};
+
+async function switchView(view) {
+  state.view = view;
+  $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  const root = $("#view-root");
+  root.innerHTML = '<div class="loading">加载中…</div>';
+  try {
+    await VIEW_RENDERERS[view](root);
+  } catch (err) {
+    console.error(err);
+    root.innerHTML = '<div class="empty">加载失败，请刷新重试。</div>';
+  }
+}
+
+/* ---------- 总览 ---------- */
+
+async function renderDashboard(root) {
+  const u = state.user;
+  const [devRes, noticeRes, targetRes, settingsRes, reqRes] = await Promise.all([
+    api("/api/devices"),
+    api("/api/notices"),
+    api("/api/targets"),
+    api("/api/settings"),
+    u.role === "system" ? api("/api/requests") : Promise.resolve({ ok: false, data: {} }),
+  ]);
+  const devices = devRes.data.devices || [];
+  const notices = noticeRes.data.notices || [];
+  const targets = targetRes.data.targets || [];
+  const settings = settingsRes.data.settings || {};
+  const myTargets = targets.filter((t) => t.assigned_to === u.id && t.status !== "done");
+  const pendingReq = (reqRes.data.requests || []).filter((r) => r.status === "pending").length;
+  const period = formatPeriod(settings, true);
+
+  root.innerHTML = `
+    <section class="hero-card">
+      <h2>你好，${esc(u.display_name || u.username)}</h2>
+      <p class="muted">身份：${esc(ROLE_LABELS[u.role] || u.role)}${u.title ? ` · ${esc(u.title)}` : ""} · @${esc(u.username)}</p>
+      ${period ? `<p class="muted">${esc(period)}</p>` : ""}
+    </section>
+
+    <div class="stat-grid">
+      <div class="stat"><strong>${devices.length}</strong><span>我的设备</span></div>
+      <div class="stat"><strong>${myTargets.length}</strong><span>分配给我的目标</span></div>
+      <div class="stat"><strong>${notices.length}</strong><span>通知公告</span></div>
+      ${u.role === "system" ? `<div class="stat"><strong>${pendingReq}</strong><span>待审批请示</span></div>` : ""}
+    </div>
+
+    <section class="card highlight">
+      <h3>观测数据提交</h3>
+      <p class="muted">观测完成后，请通过 WPS 表单《CASCN观测数据智能收集系统》提交观测原始文件与相关记录。</p>
+      <a class="btn btn-primary" href="${WPS_FORM_URL}" target="_blank" rel="noopener" style="margin-top:8px">打开收集表单</a>
+    </section>
+
+    <section class="card">
+      <h3>快捷入口</h3>
+      <div class="quick-grid">
+        <button class="quick" type="button" data-go="devices">📷 填写设备信息</button>
+        <button class="quick" type="button" data-go="targets">🎯 查看观测目标</button>
+        <button class="quick" type="button" data-go="messages">✉️ 成员消息</button>
+        <button class="quick" type="button" data-go="notices">📢 通知公告</button>
+      </div>
+    </section>`;
+
+  $$("[data-go]", root).forEach((b) =>
+    b.addEventListener("click", () => switchView(b.dataset.go))
+  );
+}
+
+/* ---------- 我的设备 ---------- */
+
+function deviceCard(d) {
+  const rows = [
+    ["望远镜", d.telescope],
+    ["口径", d.aperture],
+    ["相机", d.camera],
+    ["赤道仪 / 支架", d.mount],
+    ["滤镜", d.filters],
+    ["观测地点", d.location],
+    ["光害等级", d.bortle],
+    ["可观测时段", d.availability],
+  ].filter(([, val]) => val);
+
+  return `<article class="item-card" style="margin-top:10px">
+    <div class="item-head">
+      <h4>${esc(d.name)}</h4>
+      <div class="member-actions">
+        <button class="btn btn-small" type="button" data-edit-device="${d.id}">编辑</button>
+        <button class="btn btn-small btn-danger" type="button" data-del-device="${d.id}">删除</button>
+      </div>
+    </div>
+    ${rows.length ? `<p class="muted" style="margin-top:8px">${rows.map(([k, val]) => `${esc(k)}：${esc(val)}`).join(" · ")}</p>` : ""}
+    ${d.notes ? `<p>${esc(d.notes).replace(/\n/g, "<br>")}</p>` : ""}
+    <p class="meta">更新于 ${fmtTime(d.updated_at)}</p>
+  </article>`;
+}
+
+async function renderDevices(root) {
+  const { data } = await api("/api/devices");
+  const devices = data.devices || [];
+  const editing = state.editingDeviceId ? devices.find((d) => d.id === state.editingDeviceId) : null;
+  const v = (k) => (editing ? esc(editing[k] || "") : "");
+
+  root.innerHTML = `
+    <section class="card">
+      <h3>${editing ? "编辑设备" : "添加设备"}</h3>
+      <p class="muted">填写你的观测设备信息，便于后续自动匹配观测目标。</p>
+      <form id="device-form" class="stack" style="margin-top:10px">
+        <div class="form-row">
+          <label class="field"><span>设备名称 *</span><input name="name" required maxlength="120" value="${v("name")}" placeholder="如：C8 + ASI533MC" /></label>
+          <label class="field"><span>望远镜</span><input name="telescope" maxlength="120" value="${v("telescope")}" placeholder="如：Celestron C8 EdgeHD" /></label>
+          <label class="field"><span>口径</span><input name="aperture" maxlength="120" value="${v("aperture")}" placeholder="如：203 mm / f/10" /></label>
+          <label class="field"><span>相机</span><input name="camera" maxlength="120" value="${v("camera")}" placeholder="如：ZWO ASI533MC Pro" /></label>
+          <label class="field"><span>赤道仪 / 支架</span><input name="mount" maxlength="120" value="${v("mount")}" placeholder="如：AM5 谐波赤道仪" /></label>
+          <label class="field"><span>滤镜</span><input name="filters" maxlength="120" value="${v("filters")}" placeholder="如：L / R / G / B / Ha / OIII" /></label>
+          <label class="field"><span>观测地点</span><input name="location" maxlength="120" value="${v("location")}" placeholder="城市 / 区域" /></label>
+          <label class="field"><span>光害等级（Bortle）</span><input name="bortle" maxlength="120" value="${v("bortle")}" placeholder="如：6" /></label>
+          <label class="field"><span>可观测时段</span><input name="availability" maxlength="120" value="${v("availability")}" placeholder="如：晴朗夜晚 20:00–24:00" /></label>
+        </div>
+        <label class="field"><span>备注</span><textarea name="notes" maxlength="500" placeholder="视场、导星、使用经验等">${v("notes")}</textarea></label>
+        <div class="member-actions">
+          <button class="btn btn-primary" type="submit">${editing ? "保存修改" : "添加设备"}</button>
+          ${editing ? '<button class="btn" type="button" id="cancel-edit-device">取消编辑</button>' : ""}
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h3>我的设备（${devices.length}）</h3>
+      ${devices.length ? devices.map(deviceCard).join("") : '<p class="empty">还没有填写设备信息。</p>'}
+    </section>`;
+
+  const form = $("#device-form", root);
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = Object.fromEntries(new FormData(form).entries());
+    const res = editing
+      ? await api(`/api/devices/${editing.id}`, { method: "PUT", body })
+      : await api("/api/devices", { method: "POST", body });
+    if (!res.ok) {
+      toast(res.data.message || "保存失败", "err");
+      return;
+    }
+    state.editingDeviceId = null;
+    toast(editing ? "设备已更新" : "设备已添加", "ok");
+    await switchView("devices");
+  });
+
+  const cancel = $("#cancel-edit-device", root);
+  if (cancel) {
+    cancel.addEventListener("click", () => {
+      state.editingDeviceId = null;
+      switchView("devices");
+    });
+  }
+  $$("[data-edit-device]", root).forEach((b) =>
+    b.addEventListener("click", () => {
+      state.editingDeviceId = Number(b.dataset.editDevice);
+      switchView("devices");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    })
+  );
+  $$("[data-del-device]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm("确定删除这台设备？")) return;
+      const r = await api(`/api/devices/${b.dataset.delDevice}`, { method: "DELETE" });
+      if (!r.ok) {
+        toast(r.data.message || "删除失败", "err");
+        return;
+      }
+      toast("已删除", "ok");
+      await switchView("devices");
+    })
+  );
+}
+
+/* ---------- 观测目标 ---------- */
+
+function targetCard(t) {
+  const pr = PRIORITY_LABELS[t.priority] || [t.priority, "badge-muted"];
+  const st = STATUS_LABELS[t.status] || [t.status, "badge-muted"];
+  const assigned =
+    t.assigned_name || t.assigned_username
+      ? `${esc(t.assigned_name || t.assigned_username)} (@${esc(t.assigned_username || "")})`
+      : "未分配";
+  return `<article class="item-card" style="margin-top:10px">
+    <div class="item-head">
+      <h4>${esc(t.name)}</h4>
+      <div class="badges"><span class="badge ${pr[1]}">${esc(pr[0])}</span><span class="badge ${st[1]}">${esc(st[0])}</span></div>
+    </div>
+    ${t.ra || t.dec ? `<p class="mono muted">RA ${esc(t.ra || "—")} · Dec ${esc(t.dec || "—")}</p>` : ""}
+    ${t.description ? `<p>${esc(t.description).replace(/\n/g, "<br>")}</p>` : ""}
+    <p class="meta">分配给：${assigned} · 由 ${esc(t.creator_name || t.creator_username || "—")} 创建 · ${fmtTime(t.created_at)}</p>
+  </article>`;
+}
+
+function requestCard(r) {
+  const kind = REQUEST_KIND_LABELS[r.kind] || r.kind;
+  const st = STATUS_LABELS[r.status] || [r.status, "badge-muted"];
+  const p = r.payload || {};
+  const details = [];
+  if (r.body) details.push(esc(r.body).replace(/\n/g, "<br>"));
+  if (r.kind === "high_target" && (p.ra || p.dec)) {
+    details.push(`<span class="mono">RA ${esc(p.ra || "—")} · Dec ${esc(p.dec || "—")}</span>`);
+  }
+  return `<article class="item-card" style="margin-top:10px">
+    <div class="item-head">
+      <h4>${esc(r.title)}</h4>
+      <div class="badges"><span class="badge badge-high">${esc(kind)}</span><span class="badge ${st[1]}">${esc(st[0])}</span></div>
+    </div>
+    ${details.length ? `<p>${details.join("<br>")}</p>` : ""}
+    <p class="meta">请示人：${esc(r.requester_name || r.requester_username || "—")} · ${fmtTime(r.created_at)}${r.decision_note ? ` · 审批备注：${esc(r.decision_note)}` : ""}</p>
+  </article>`;
+}
+
+async function renderTargets(root) {
+  const u = state.user;
+  const [tRes, rRes, mRes] = await Promise.all([
+    api("/api/targets"),
+    api("/api/requests"),
+    api("/api/members"),
+  ]);
+  const targets = tRes.data.targets || [];
+  const requests = rRes.data.requests || [];
+  const members = mRes.data.members || [];
+  const memberOptions = members
+    .map((m) => `<option value="${esc(m.username)}">${esc(m.display_name || m.username)} (@${esc(m.username)})</option>`)
+    .join("");
+  const priorityOptions = ["low", "urgent", ...(u.role === "system" ? ["high_urgent"] : [])]
+    .map((p) => `<option value="${p}">${PRIORITY_LABELS[p][0]}</option>`)
+    .join("");
+
+  root.innerHTML = `
+    <section class="card highlight">
+      <h3>自动分配目标</h3>
+      <p class="muted">根据成员设备与目标情况自动分配观测任务（分配算法待接入，当前为预留入口）。</p>
+      <button id="auto-assign-btn" class="btn btn-primary" type="button" style="margin-top:6px">自动分配目标</button>
+      <p id="auto-assign-msg" class="hint" role="status"></p>
+    </section>
+
+    ${has("assign_low_target") ? `<section class="card">
+      <h3>分配目标</h3>
+      <p class="muted">管理员可分配低级 / 紧急目标${u.role === "system" ? "；最高级用户可直接分配高级紧急目标" : "；高级紧急目标需向最高级用户请示"}。</p>
+      <form id="target-form" class="stack" style="margin-top:10px">
+        <div class="form-row">
+          <label class="field"><span>目标名称 *</span><input name="name" required maxlength="120" placeholder="如：SN 候选 / 小行星候选" /></label>
+          <label class="field"><span>级别</span><select name="priority">${priorityOptions}</select></label>
+          <label class="field"><span>RA（J2000）</span><input name="ra" maxlength="40" placeholder="如：12h 34m 56s" /></label>
+          <label class="field"><span>Dec（J2000）</span><input name="dec" maxlength="40" placeholder="如：+56° 12′ 34″" /></label>
+          <label class="field"><span>分配给</span><select name="assigned_to"><option value="">暂不分配</option>${memberOptions}</select></label>
+        </div>
+        <label class="field"><span>说明 / 观测要求</span><textarea name="description" maxlength="1000"></textarea></label>
+        <button class="btn btn-primary" type="submit">发布目标</button>
+      </form>
+    </section>` : ""}
+
+    ${has("request_high_target") && u.role !== "system" ? `<section class="card">
+      <h3>请示最高级用户分配高级紧急目标</h3>
+      <form id="high-target-request-form" class="stack" style="margin-top:8px">
+        <div class="form-row">
+          <label class="field"><span>目标名称 *</span><input name="title" required maxlength="120" /></label>
+          <label class="field"><span>RA（J2000）</span><input name="ra" maxlength="40" /></label>
+          <label class="field"><span>Dec（J2000）</span><input name="dec" maxlength="40" /></label>
+          <label class="field"><span>建议分配成员</span><select name="suggested_username"><option value="">不指定</option>${memberOptions}</select></label>
+        </div>
+        <label class="field"><span>说明 / 紧急理由</span><textarea name="description" maxlength="1000"></textarea></label>
+        <button class="btn btn-primary" type="submit">提交请示</button>
+      </form>
+      <p class="hint">提交后由最高级用户（system）审批，批准后自动生成高级紧急目标。</p>
+    </section>` : ""}
+
+    <section class="card">
+      <h3>观测目标（${targets.length}）</h3>
+      ${targets.length ? targets.map(targetCard).join("") : '<p class="empty">暂无观测目标。</p>'}
+    </section>
+
+    <section class="card">
+      <h3>${u.role === "system" ? "请示记录" : "我的请示"}</h3>
+      ${requests.length ? requests.map(requestCard).join("") : '<p class="empty">暂无请示记录。</p>'}
+    </section>`;
+
+  $("#auto-assign-btn", root).addEventListener("click", async () => {
+    const r = await api("/api/targets/auto", { method: "POST" });
+    const msg = $("#auto-assign-msg", root);
+    if (r.ok) {
+      msg.textContent = r.data.message || "自动分配算法待接入。";
+      msg.className = "hint ok";
+    } else {
+      msg.textContent = r.data.message || "操作失败";
+      msg.className = "hint err";
+    }
+  });
+
+  const targetForm = $("#target-form", root);
+  if (targetForm) {
+    targetForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const body = Object.fromEntries(new FormData(targetForm).entries());
+      const r = await api("/api/targets", { method: "POST", body });
+      if (!r.ok) {
+        toast(r.data.message || "发布失败", "err");
+        return;
+      }
+      toast("目标已发布", "ok");
+      await switchView("targets");
+    });
+  }
+
+  const highTargetForm = $("#high-target-request-form", root);
+  if (highTargetForm) {
+    highTargetForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const body = Object.fromEntries(new FormData(highTargetForm).entries());
+      const r = await api("/api/requests/target", { method: "POST", body });
+      if (!r.ok) {
+        toast(r.data.message || "提交失败", "err");
+        return;
+      }
+      toast("已提交请示，等待最高级用户审批", "ok");
+      await switchView("targets");
+    });
+  }
+}
+
+/* ---------- 消息 ---------- */
+
+function messageCard(m) {
+  const mine = m.sender_id === state.user.id;
+  const sender = `${esc(m.sender_name || m.sender_username || "—")}${mine ? "（我）" : ""}`;
+  const isBroadcast = m.recipient_id === null || m.recipient_id === undefined;
+  const recipient = isBroadcast
+    ? '<span class="badge badge-low">群发 · 全体成员</span>'
+    : `→ ${esc(m.recipient_name || m.recipient_username || "—")}`;
+  return `<article class="item-card msg-card ${mine ? "mine" : ""}" style="margin-top:10px">
+    <div class="msg-head">${sender} ${recipient}</div>
+    <div class="msg-body">${esc(m.body).replace(/\n/g, "<br>")}</div>
+    <p class="meta">${fmtTime(m.created_at)}</p>
+  </article>`;
+}
+
+async function renderMessages(root) {
+  const [mRes, memRes] = await Promise.all([api("/api/messages"), api("/api/members")]);
+  const messages = mRes.data.messages || [];
+  const members = (memRes.data.members || []).filter((m) => m.id !== state.user.id);
+  const options =
+    '<option value="all">全体成员（群发）</option>' +
+    members
+      .map((m) => `<option value="${esc(m.username)}">${esc(m.display_name || m.username)} (@${esc(m.username)})</option>`)
+      .join("");
+
+  root.innerHTML = `
+    <section class="card">
+      <h3>发送消息</h3>
+      <form id="message-form" class="stack" style="margin-top:8px">
+        <label class="field"><span>收件人</span><select name="to">${options}</select></label>
+        <label class="field"><span>内容</span><textarea name="body" required maxlength="1000" placeholder="输入消息内容…"></textarea></label>
+        <button class="btn btn-primary" type="submit">发送</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h3>消息记录（${messages.length}）</h3>
+      ${messages.length ? messages.map(messageCard).join("") : '<p class="empty">还没有消息，发一条试试。</p>'}
+    </section>`;
+
+  $("#message-form", root).addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = Object.fromEntries(new FormData(ev.target).entries());
+    const r = await api("/api/messages", { method: "POST", body });
+    if (!r.ok) {
+      toast(r.data.message || "发送失败", "err");
+      return;
+    }
+    toast("消息已发送", "ok");
+    await switchView("messages");
+  });
+}
+
+/* ---------- 通知 ---------- */
+
+function noticeCard(n) {
+  const high = n.level === "high";
+  return `<article class="item-card" style="margin-top:10px">
+    <div class="item-head">
+      <h4>${esc(n.title)}</h4>
+      <div class="badges"><span class="badge ${high ? "badge-high" : "badge-low"}">${high ? "高级通知" : "低级通知"}</span></div>
+    </div>
+    <p>${esc(n.body).replace(/\n/g, "<br>")}</p>
+    <p class="meta">发布人：${esc(n.creator_name || n.creator_username || "—")} · ${fmtTime(n.created_at)}</p>
+  </article>`;
+}
+
+async function renderNotices(root) {
+  const { data } = await api("/api/notices");
+  const notices = data.notices || [];
+  const u = state.user;
+
+  root.innerHTML = `
+    ${has("publish_low_notice") ? `<section class="card">
+      <h3>${u.role === "system" ? "发布通知" : "发布低级通知"}</h3>
+      <form id="notice-form" class="stack" style="margin-top:8px">
+        ${u.role === "system" ? '<label class="field"><span>级别</span><select name="level"><option value="low">低级通知</option><option value="high">高级通知</option></select></label>' : ""}
+        <label class="field"><span>标题 *</span><input name="title" required maxlength="120" /></label>
+        <label class="field"><span>内容 *</span><textarea name="body" required maxlength="2000"></textarea></label>
+        <button class="btn btn-primary" type="submit">发布通知</button>
+      </form>
+    </section>` : ""}
+
+    ${has("request_high_notice") && u.role !== "system" ? `<section class="card">
+      <h3>请示发布高级通知</h3>
+      <form id="high-notice-request-form" class="stack" style="margin-top:8px">
+        <label class="field"><span>标题 *</span><input name="title" required maxlength="120" /></label>
+        <label class="field"><span>内容 *</span><textarea name="body" required maxlength="2000"></textarea></label>
+        <button class="btn btn-primary" type="submit">提交请示</button>
+      </form>
+      <p class="hint">提交后由最高级用户（system）审批，批准后作为高级通知发布。</p>
+    </section>` : ""}
+
+    <section class="card">
+      <h3>通知公告（${notices.length}）</h3>
+      ${notices.length ? notices.map(noticeCard).join("") : '<p class="empty">暂无通知。</p>'}
+    </section>`;
+
+  const noticeForm = $("#notice-form", root);
+  if (noticeForm) {
+    noticeForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const body = Object.fromEntries(new FormData(noticeForm).entries());
+      const r = await api("/api/notices", { method: "POST", body });
+      if (!r.ok) {
+        toast(r.data.message || "发布失败", "err");
+        return;
+      }
+      toast("通知已发布", "ok");
+      await switchView("notices");
+    });
+  }
+
+  const requestForm = $("#high-notice-request-form", root);
+  if (requestForm) {
+    requestForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const body = Object.fromEntries(new FormData(requestForm).entries());
+      const r = await api("/api/requests/notice", { method: "POST", body });
+      if (!r.ok) {
+        toast(r.data.message || "提交失败", "err");
+        return;
+      }
+      toast("已提交请示，等待最高级用户审批", "ok");
+      await switchView("notices");
+    });
+  }
+}
+
+/* ---------- 账号管理 ---------- */
+
+async function renderAccounts(root) {
+  const { data } = await api("/api/members");
+  const members = data.members || [];
+  const u = state.user;
+  const canManage = has("manage_accounts");
+  const canAppoint = has("appoint_roles");
+  const canGrant = has("grant_perms");
+
+  const rows = members
+    .map((m) => {
+      const privileged = m.role !== "system";
+      const isSelf = m.id === u.id;
+      const extra = Array.isArray(m.extra_perms) ? m.extra_perms : [];
+      return `<div class="member-row" style="flex-direction:column;align-items:stretch">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+          <div class="member-main">
+            <strong>${esc(m.display_name || m.username)}</strong>
+            <span class="uname">@${esc(m.username)}</span>
+            <span class="badge badge-${esc(m.role)}">${esc(ROLE_LABELS[m.role] || m.role)}</span>
+            ${m.title ? `<span class="badge badge-title">${esc(m.title)}</span>` : ""}
+          </div>
+          <div class="member-actions">
+            ${
+              canManage && privileged && !isSelf
+                ? `<button class="btn btn-small" type="button" data-reset-pw="${m.id}" data-uname="${esc(m.username)}">重置密码</button>
+                   <button class="btn btn-small btn-danger" type="button" data-del-user="${m.id}" data-uname="${esc(m.username)}">删除</button>`
+                : ""
+            }
+          </div>
+        </div>
+        ${
+          privileged && (canAppoint || canGrant)
+            ? `<details class="manage-box">
+                <summary>角色 / 头衔 / 权限设置</summary>
+                <div class="manage-body">
+                  ${
+                    canAppoint
+                      ? `<div class="form-row">
+                          <label class="field"><span>角色</span><select data-role-select="${m.id}">
+                            ${["member", "researcher", "admin"]
+                              .map((r) => `<option value="${r}" ${m.role === r ? "selected" : ""}>${ROLE_LABELS[r]}</option>`)
+                              .join("")}
+                          </select></label>
+                          <label class="field"><span>自定义头衔</span><input data-title-input="${m.id}" maxlength="40" value="${esc(m.title || "")}" placeholder="如：观测组组长" /></label>
+                        </div>
+                        <div><button class="btn btn-small" type="button" data-save-role="${m.id}">保存角色与头衔</button></div>`
+                      : ""
+                  }
+                  ${
+                    canGrant
+                      ? `<div>
+                          <p class="muted" style="margin:0 0 6px">额外权限（角色默认权限之外）</p>
+                          <div class="perm-grid">
+                            ${Object.keys(PERM_LABELS)
+                              .map(
+                                (p) =>
+                                  `<label class="perm-item"><input type="checkbox" data-perm-user="${m.id}" value="${p}" ${extra.includes(p) ? "checked" : ""} /><span>${esc(PERM_LABELS[p])}</span></label>`
+                              )
+                              .join("")}
+                          </div>
+                          <button class="btn btn-small" type="button" data-save-perms="${m.id}" style="margin-top:8px">保存权限</button>
+                        </div>`
+                      : ""
+                  }
+                </div>
+              </details>`
+            : ""
+        }
+      </div>`;
+    })
+    .join("");
+
+  root.innerHTML = `
+    <section class="card">
+      <h3>成员列表（${members.length}）</h3>
+      ${rows || '<p class="empty">暂无成员。</p>'}
+    </section>
+
+    ${
+      canManage
+        ? `<section class="card">
+            <h3>添加账号</h3>
+            <form id="add-user-form" class="stack" style="margin-top:8px">
+              <div class="form-row">
+                <label class="field"><span>用户名 *</span><input name="username" required pattern="[A-Za-z0-9_]{3,20}" placeholder="3–20 位字母、数字或下划线" /></label>
+                <label class="field"><span>显示名称</span><input name="display_name" maxlength="40" /></label>
+                <label class="field"><span>初始密码 *</span><input name="password" type="password" required minlength="6" /></label>
+              </div>
+              <button class="btn btn-primary" type="submit">添加账号</button>
+            </form>
+            <p class="hint">通过此入口添加的账号默认为普通成员，角色与权限可在上方设置。</p>
+          </section>`
+        : ""
+    }`;
+
+  const addForm = $("#add-user-form", root);
+  if (addForm) {
+    addForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const body = Object.fromEntries(new FormData(addForm).entries());
+      const r = await api("/api/admin/users", { method: "POST", body });
+      if (!r.ok) {
+        toast(r.data.message || "添加失败", "err");
+        return;
+      }
+      toast("账号已添加", "ok");
+      await switchView("accounts");
+    });
+  }
+
+  $$("[data-reset-pw]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      const pw = prompt(`为 @${b.dataset.uname} 设置新密码（至少 6 位）：`, "");
+      if (pw === null) return;
+      if (pw.length < 6) {
+        toast("密码长度需为 6–128 位", "err");
+        return;
+      }
+      const r = await api(`/api/admin/users/${b.dataset.resetPw}/password`, {
+        method: "POST",
+        body: { new_password: pw },
+      });
+      if (!r.ok) {
+        toast(r.data.message || "重置失败", "err");
+        return;
+      }
+      toast("密码已重置", "ok");
+    })
+  );
+
+  $$("[data-del-user]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm(`确定删除账号 @${b.dataset.uname}？该成员的设备与消息也会被一并删除。`)) return;
+      const r = await api(`/api/admin/users/${b.dataset.delUser}`, { method: "DELETE" });
+      if (!r.ok) {
+        toast(r.data.message || "删除失败", "err");
+        return;
+      }
+      toast("账号已删除", "ok");
+      await switchView("accounts");
+    })
+  );
+
+  $$("[data-save-role]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      const id = b.dataset.saveRole;
+      const row = b.closest(".member-row");
+      const role = row.querySelector(`[data-role-select="${id}"]`).value;
+      const title = row.querySelector(`[data-title-input="${id}"]`).value.trim();
+      const r1 = await api(`/api/system/users/${id}/role`, { method: "PUT", body: { role } });
+      if (!r1.ok) {
+        toast(r1.data.message || "保存角色失败", "err");
+        return;
+      }
+      const r2 = await api(`/api/system/users/${id}/title`, { method: "PUT", body: { title } });
+      if (!r2.ok) {
+        toast(r2.data.message || "保存头衔失败", "err");
+        return;
+      }
+      toast("角色与头衔已保存", "ok");
+      await switchView("accounts");
+    })
+  );
+
+  $$("[data-save-perms]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      const id = b.dataset.savePerms;
+      const row = b.closest(".member-row");
+      const perms = $$(`input[data-perm-user="${id}"]:checked`, row).map((c) => c.value);
+      const r = await api(`/api/system/users/${id}/perms`, { method: "PUT", body: { perms } });
+      if (!r.ok) {
+        toast(r.data.message || "保存权限失败", "err");
+        return;
+      }
+      toast("权限已保存", "ok");
+      await switchView("accounts");
+    })
+  );
+}
+
+/* ---------- 审批（system） ---------- */
+
+function approvalCard(r, showActions) {
+  const kind = REQUEST_KIND_LABELS[r.kind] || r.kind;
+  const p = r.payload || {};
+  const st = STATUS_LABELS[r.status] || [r.status, "badge-muted"];
+  const extra = [];
+  if (r.kind === "high_target") {
+    const parts = [];
+    if (p.ra || p.dec) parts.push(`RA ${esc(p.ra || "—")} · Dec ${esc(p.dec || "—")}`);
+    if (p.suggested_username) parts.push(`建议分配：@${esc(p.suggested_username)}`);
+    if (parts.length) extra.push(parts.join(" · "));
+  }
+  return `<article class="item-card" style="margin-top:10px">
+    <div class="item-head">
+      <h4>${esc(r.title)}</h4>
+      <div class="badges"><span class="badge badge-high">${esc(kind)}</span><span class="badge ${st[1]}">${esc(st[0])}</span></div>
+    </div>
+    ${r.body ? `<p>${esc(r.body).replace(/\n/g, "<br>")}</p>` : ""}
+    ${extra.length ? `<p class="muted">${extra.join("<br>")}</p>` : ""}
+    <p class="meta">请示人：${esc(r.requester_name || r.requester_username || "—")} (@${esc(r.requester_username || "")}) · ${fmtTime(r.created_at)}${r.decision_note ? ` · 备注：${esc(r.decision_note)}` : ""}</p>
+    ${
+      showActions
+        ? `<div class="member-actions" style="margin-top:10px">
+            <button class="btn btn-small btn-primary" type="button" data-approve="${r.id}">批准</button>
+            <button class="btn btn-small btn-danger" type="button" data-reject="${r.id}">驳回</button>
+          </div>`
+        : ""
+    }
+  </article>`;
+}
+
+async function decideRequest(id, action) {
+  const note = prompt(action === "approve" ? "审批备注（可选）：" : "驳回理由（可选）：", "");
+  if (note === null) return;
+  const r = await api(`/api/requests/${id}/${action}`, { method: "POST", body: { note } });
+  if (!r.ok) {
+    toast(r.data.message || "操作失败", "err");
+    return;
+  }
+  toast(action === "approve" ? "已批准" : "已驳回", "ok");
+  await switchView("approvals");
+}
+
+async function renderApprovals(root) {
+  if (state.user.role !== "system") {
+    root.innerHTML = '<div class="empty">仅最高级用户可以访问审批。</div>';
+    return;
+  }
+  const { data } = await api("/api/requests");
+  const requests = data.requests || [];
+  const pending = requests.filter((r) => r.status === "pending");
+  const done = requests.filter((r) => r.status !== "pending");
+
+  root.innerHTML = `
+    <section class="card highlight">
+      <h3>待审批请示（${pending.length}）</h3>
+      ${pending.length ? pending.map((r) => approvalCard(r, true)).join("") : '<p class="empty">暂无待审批的请示。</p>'}
+    </section>
+    <section class="card">
+      <h3>已处理请示（${done.length}）</h3>
+      ${done.length ? done.map((r) => approvalCard(r, false)).join("") : '<p class="empty">暂无已处理记录。</p>'}
+    </section>`;
+
+  $$("[data-approve]", root).forEach((b) =>
+    b.addEventListener("click", () => decideRequest(Number(b.dataset.approve), "approve"))
+  );
+  $$("[data-reject]", root).forEach((b) =>
+    b.addEventListener("click", () => decideRequest(Number(b.dataset.reject), "reject"))
+  );
+}
+
+/* ---------- 首页设置 ---------- */
+
+async function renderSettings(root) {
+  const { data } = await api("/api/settings");
+  const s = data.settings || {};
+  root.innerHTML = `
+    <section class="card">
+      <h3>首页内容设置</h3>
+      <p class="muted">这里修改的内容会同步到官网首页（cascn.us.ci）。</p>
+      <form id="settings-form" class="stack" style="margin-top:10px">
+        <label class="field"><span>首页标语（首屏 tagline）</span><input name="hero_tagline" maxlength="120" value="${esc(s.hero_tagline || "")}" /></label>
+        <label class="field"><span>搜索引擎描述（meta description）</span><textarea name="meta_description" maxlength="300" style="min-height:64px">${esc(s.meta_description || "")}</textarea></label>
+        <label class="field"><span>关于 CASCN（段落之间空一行）</span><textarea name="about_text" maxlength="3000" style="min-height:140px">${esc(s.about_text || "")}</textarea></label>
+        <div class="form-row">
+          <label class="field"><span>方向一标题</span><input name="work1_title" maxlength="80" value="${esc(s.work1_title || "")}" /></label>
+          <label class="field"><span>方向二标题</span><input name="work2_title" maxlength="80" value="${esc(s.work2_title || "")}" /></label>
+        </div>
+        <label class="field"><span>方向一描述</span><textarea name="work1_desc" maxlength="400" style="min-height:64px">${esc(s.work1_desc || "")}</textarea></label>
+        <label class="field"><span>方向二描述</span><textarea name="work2_desc" maxlength="400" style="min-height:64px">${esc(s.work2_desc || "")}</textarea></label>
+        <div class="form-row">
+          <label class="field"><span>项目开始日期</span><input name="project_start" type="date" value="${esc(s.project_start || "")}" /></label>
+          <label class="field"><span>项目结束日期（留空表示长期）</span><input name="project_end" type="date" value="${esc(s.project_end || "")}" /></label>
+        </div>
+        <button class="btn btn-primary" type="submit">保存设置</button>
+      </form>
+      <p id="settings-hint" class="hint"></p>
+    </section>`;
+
+  $("#settings-form", root).addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = Object.fromEntries(new FormData(ev.target).entries());
+    const hint = $("#settings-hint", root);
+    const r = await api("/api/system/settings", { method: "PUT", body });
+    if (!r.ok) {
+      hint.textContent = r.data.message || "保存失败";
+      hint.className = "hint err";
+      return;
+    }
+    hint.textContent = "已保存，官网首页刷新后生效。";
+    hint.className = "hint ok";
+    toast("设置已保存", "ok");
+  });
+}
+
+/* ---------- 启动 ---------- */
+
+async function init() {
+  bindAuth();
+  const { ok, data } = await api("/api/me");
+  if (ok && data.user) {
+    state.user = data.user;
+    await enterApp();
+  } else {
+    showAuth();
+  }
+}
+
+init();

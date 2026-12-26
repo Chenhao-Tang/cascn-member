@@ -1,0 +1,15 @@
+{
+  "name": "cascn-member",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CASCN 成员中心 — member.cascn.us.ci | 成员注册登录、设备信息、观测目标、消息、通知、审批与权限管理",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 execute cascn-member-db --local --file=./schema.sql",
+    "db:remote": "wrangler d1 execute cascn-member-db --remote --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}
