@@ -15,6 +15,9 @@
 
 * { box-sizing: border-box; }
 
+/* 关键：确保 hidden 属性始终生效（否则 .auth-wrap/.stack/.btn 等的 display 会覆盖它，导致登录/注册/面板同时显示） */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
