@@ -3271,14 +3271,31 @@ def process_file(path, job, session=None, cache=None):
     sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
     # S_corr 的源噪声系数：science 用 header gain 估算 ADU 方差系数；
     # template HiPS 更深，按 flux_ratio 缩放等效增益；配准误差取对齐残差 RMS。
+    # 先读 EGAIN（e-/ADU，ZWO 头里的 GAIN=100 是增益档位不是 e-/ADU）。
+    # 原图若按 factor×factor 块平均降采样，单输出像素方差再除 factor^2。
+    egain = header.get("EGAIN", header.get("E-GAIN", None))
     try:
-        gain_adu = float(header.get("GAIN", 1.0) or 1.0)
+        egain = float(egain) if egain is not None else None
     except Exception:
-        gain_adu = 1.0
-    if not np.isfinite(gain_adu) or gain_adu <= 0.1 or gain_adu > 50.0:
-        gain_adu = 1.0
-    alpha_new = 1.0 / gain_adu
+        egain = None
+    if egain is not None and np.isfinite(egain) and egain > 1e-4:
+        alpha_new = 1.0 / (egain * (factor ** 2))
+        alpha_kind = "EGAIN"
+    else:
+        try:
+            gain_adu = float(header.get("GAIN", 1.0) or 1.0)
+        except Exception:
+            gain_adu = 1.0
+        if not np.isfinite(gain_adu) or gain_adu <= 0.1:
+            gain_adu = 1.0
+        alpha_new = 1.0 / (gain_adu * (factor ** 2))
+        alpha_kind = "GAIN"
     alpha_ref = alpha_new / max(float(flux_ratio), 1.0)
+    log(
+        f"S_corr source noise: alpha_new={alpha_new:.4g} ADU^2/ADU "
+        f"({alpha_kind}, factor={factor}), alpha_ref={alpha_ref:.4g}, "
+        f"astrom_sigma_px={astrom_sigma:.3f}"
+    )
     astrom_sigma = max(
         0.08,
         float(distort_info.get("after_rms_px", 0.10)) if isinstance(distort_info, dict) else 0.10,
