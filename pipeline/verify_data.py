@@ -2511,11 +2511,9 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
     ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
     if len(ps) < 4:
         return None, {"reason": "科学帧星点不足"}
-    # 以模板星表为位置基准，反查科学帧（模板星更均匀；WCS已对齐）
+    # 以科学帧 L 峰为选星基准（避免只选 r 亮红星的颜色选择偏差）：
+    # 在科学峰位置直接量各模板带的孔径流量，做非负线性合成拟合。
     r_idx = 1 if nbands > 1 else 0
-    pr = p_refs[r_idx].astype(float)
-    if len(pr) == 0:
-        return None, {"reason": "模板星点不足"}
     base_mask = band_masks[r_idx]
     base_img = band_arrays[r_idx]
     std_s = _robust_std_mask(sci, mask_sci)
@@ -2528,13 +2526,8 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
     area = math.pi * r_ap * r_ap
     psf = ps.astype(float)
     rows = []
-    used = set()
-    for rx, ry in pr:
-        dist = np.hypot(psf[:, 0] - float(rx), psf[:, 1] - float(ry))
-        k = int(np.argmin(dist))
-        if dist[k] > 2.8 or k in used:
-            continue
-        x, y = float(rx), float(ry)
+    for sx, sy in psf:
+        x, y = float(sx), float(sy)
         fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
         if fs is None or fs < 12.0 * std_s * math.sqrt(area) or fs <= 0:
             continue
@@ -2548,7 +2541,6 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
             fbs.append(max(float(fb), 0.0))
         if not ok or max(fbs) <= 0:
             continue
-        used.add(k)
         rows.append((float(fs), fbs))
         if len(rows) >= 110:
             break
