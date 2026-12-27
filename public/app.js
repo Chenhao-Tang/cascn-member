@@ -327,6 +327,18 @@ async function renderDashboard(root) {
       ${u.role === "system" ? `<div class="stat"><strong>${pendingReq}</strong><span>待审批请示</span></div>` : ""}
     </div>
 
+    <section class="card">
+      <h3>通知公告${notices.length ? `（${notices.length}）` : ""}</h3>
+      ${
+        notices.length
+          ? notices.slice(0, 5).map(noticeCard).join("") +
+            (notices.length > 5
+              ? '<div class="member-actions" style="margin-top:10px"><button class="btn btn-small" type="button" data-go="notices">查看全部通知</button></div>'
+              : "")
+          : '<p class="empty">暂无通知。</p>'
+      }
+    </section>
+
     <section class="card highlight">
       <h3>观测数据提交</h3>
       <p class="muted">观测完成后，请通过 WPS 表单《CASCN观测数据智能收集系统》提交观测原始文件与相关记录。</p>
