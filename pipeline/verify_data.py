@@ -2805,8 +2805,10 @@ def process_file(path, job, session=None, cache=None):
     log(f"Gaia point sources for PSF/photometry: {len(gaia_pt_sources)}{off_txt}")
 
     # 先测粗略 PSF，用于星点孔径
-    sigma_s_rough, _ = estimate_psf_sigma_single(data, sci_invalid, star_list=gaia_pt_sources)
-    sigma_r_rough, _ = estimate_psf_sigma_single(ref_bg, ref_mask_src, star_list=gaia_pt_sources)
+    # 文献做法：PSF 用未饱和、干净星点测，不能拿 Gaia 亮星硬拟合
+    # （模板亮星核心常饱和/展宽，会把模板 PSF 拉大）。Gaia 位置仅用于测光/平场。
+    sigma_s_rough, _ = estimate_psf_sigma_single(data, sci_invalid)
+    sigma_r_rough, _ = estimate_psf_sigma_single(ref_bg, ref_mask_src)
     flat_map, flat_info = fit_photometric_flat_v13(
         data, ref_bg, sci_invalid, ref_mask_src, sigma_s_rough, sigma_r_rough,
         star_list=gaia_pt_sources,
@@ -2852,7 +2854,7 @@ def process_file(path, job, session=None, cache=None):
     )
 
     psf_info = estimate_matched_psf_v13(
-        sci_bg, ref_bg, sci_invalid, ref_mask_src, star_list=gaia_pt_sources
+        sci_bg, ref_bg, sci_invalid, ref_mask_src, star_list=None
     )
     sigma_s = float(psf_info["sigma_s"])
     sigma_r = float(psf_info["sigma_r"])
