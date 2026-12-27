@@ -1481,6 +1481,52 @@ def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0,
     return mask
 
 
+def build_galaxy_core_mask(img, star_mask=None, sigma_px=16.0, peak_frac=0.30,
+                            noise_k=6.0):
+    """掩膜星系核/内盘等强延展面亮度区域。
+
+    先去掉亮星掩膜内的像素，再对 science 做 sigma=16px 高斯平滑找大尺度
+    延展峰；以 max(5*平滑图噪声, peak_frac*平滑峰值) 为阈值，只遮住最亮的
+    核区（约 1–6% 视场），避免把整个宿主星系和旋臂都遮掉导致漏掉 SN。
+    """
+    a = np.asarray(img, dtype=float)
+    work = np.where(np.isfinite(a), a, 0.0).copy()
+    if star_mask is not None and np.asarray(star_mask).any():
+        smask = np.asarray(star_mask, dtype=bool)
+        work[smask] = 0.0
+    # 去掉负背景
+    med = float(np.median(work))
+    work = np.clip(work - med, 0.0, None)
+    work[work > np.percentile(work, 99.95)] = 0.0
+    smooth = ndimage.gaussian_filter(work, float(sigma_px), mode="nearest")
+    valid = ~smask if star_mask is not None else np.ones_like(smooth, dtype=bool)
+    vals = smooth[valid]
+    if vals.size < 100:
+        return np.zeros_like(a, dtype=bool), {"applied": False, "reason": "too few valid"}
+    peak = float(np.percentile(vals, 99.99))
+    med_s = float(np.median(vals))
+    mad_s = 1.4826 * float(np.median(np.abs(vals - med_s)))
+    if not np.isfinite(peak) or peak <= med_s + 5.0 * max(mad_s, 1e-9):
+        return np.zeros_like(a, dtype=bool), {"applied": False, "reason": "no extended bright source"}
+    thresh = max(med_s + noise_k * max(mad_s, 1e-9), med_s + float(peak_frac) * (peak - med_s))
+    mask = smooth > thresh
+    frac = float(mask.mean())
+    info = {
+        "applied": bool(frac >= 0.001 and frac <= 0.35),
+        "sigma_px": float(sigma_px),
+        "peak_frac": float(peak_frac),
+        "threshold": float(thresh),
+        "smooth_peak": float(peak),
+        "smooth_mad": float(mad_s),
+        "fraction": round(frac, 5),
+    }
+    if frac < 0.001:
+        return np.zeros_like(a, dtype=bool), {**info, "reason": "mask too small"}
+    if frac > 0.35:
+        return np.zeros_like(a, dtype=bool), {**info, "reason": "mask too large"}
+    return mask, info
+
+
 def stretch_img(img):
     arr = np.asarray(img, dtype=float)
     finite = arr[np.isfinite(arr)]
@@ -3011,8 +3057,10 @@ def process_file(path, job, session=None, cache=None):
                 log(f"L composite fit failed: {winfo}; falling back to single-band")
                 pair = None
             else:
+                # 注意 PS1 不同带 HiPS 流量标度差异可达数个量级，归一化权重
+                # 可能很小（如 g≈8e-5）但乘以原图后贡献有效；不能用 >1e-4 截断。
                 active = [
-                    i for i, ww in enumerate(weights) if ww > 1e-4
+                    i for i, ww in enumerate(weights) if ww > 1e-12
                 ]
                 if not active:
                     active = [int(np.argmax(weights))]
@@ -3233,15 +3281,26 @@ def process_file(path, job, session=None, cache=None):
     bright_mask = build_gaia_bright_mask(
         wcs, gaia_all, h, w, mag_limit=17.0, radius_px=14.0, variable_radius=True
     )
+    galaxy_mask, galaxy_mask_info = build_galaxy_core_mask(
+        sci_bg, star_mask=bright_mask, sigma_px=16.0, peak_frac=0.30, noise_k=6.0
+    )
     comb_mask = (
         np.asarray(sci_invalid, dtype=bool)
         | np.asarray(ref_mask_src, dtype=bool)
         | bright_mask
+        | galaxy_mask
     )
     log(
         f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
-        f"(Gaia G<=17.0, variable r=6-26px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
+        f"(Gaia G<=17.0, variable r=6-26px); galaxy-core mask: "
+        f"{float(galaxy_mask.mean()) * 100:.3f}% (applied={galaxy_mask_info.get('applied')}); "
+        f"combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
+    if galaxy_mask_info.get("applied"):
+        notes.append(
+            f"星系核掩膜：大尺度平滑面亮度阈值掩膜，占视场 "
+            f"{float(galaxy_mask.mean()) * 100:.2f}%"
+        )
     # 经验 PSF：若星点足够则用经验 PSF，否则退回解析高斯
     psf_new_emp, emp_s_info = build_empirical_psf(
         sci_bg, sci_invalid, star_list=gaia_pt_sources
@@ -3359,6 +3418,8 @@ def process_file(path, job, session=None, cache=None):
             "template_hole_fraction": round(hole_frac, 5),
             "saturation_masked_fraction": round(sat_frac, 5),
             "bright_star_masked_fraction": round(float(bright_mask.mean()), 5),
+            "galaxy_core_masked_fraction": round(float(galaxy_mask.mean()), 5),
+            "galaxy_core_mask": galaxy_mask_info,
             "gaia_photometry_stars": len(gaia_pt_sources),
             "psf": psf_info,
             "empirical_psf": {
