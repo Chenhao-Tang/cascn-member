@@ -3021,9 +3021,14 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
             basis.append(ref.copy())
         else:
             basis.append(ndimage.gaussian_filter(ref, float(sig), mode="nearest").astype(np.float32))
-    # 训练像素：未饱和、有效、避开星系核/孔洞的 Gaia 星点 21x21 分钟
+    # 训练像素：未饱和、有效、避开星系核/孔洞的 Gaia 星点。
+    # 每颗星做星戳局部背景扣除（science 与每个核基底各自减边界中值），
+    # 只用星点显著像素拟合，避免星系/背景大尺度项把核系数压成 delta 分量。
     good_fit = ~np.asarray(fit_mask if fit_mask is not None else filled_mask, dtype=bool)
-    rows_idx = []
+    noise_sci = float(_robust_std_mask(sci, filled_mask))
+    noise_floor = max(noise_sci, 1e-6)
+    A_rows = []
+    target_rows = []
     r = 10
     used = 0
     for item in (star_list or []):
@@ -3036,17 +3041,39 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
         sub_good = good_fit[yi-r:yi+r+1, xi-r:xi+r+1]
         if int(sub_good.sum()) < 0.7 * (2*r+1)**2:
             continue
-        yy, xx = np.mgrid[yi-r:yi+r+1, xi-r:xi+r+1]
-        rows_idx.append((yy[sub_good].ravel(), xx[sub_good].ravel()))
+        sl = (slice(yi-r, yi+r+1), slice(xi-r, xi+r+1))
+        sst = np.asarray(sci[sl], dtype=np.float64)
+        if not np.all(np.isfinite(sst)):
+            continue
+        border = np.concatenate([sst[0, :], sst[-1, :], sst[:, 0], sst[:, -1]])
+        med_s = float(np.median(border))
+        target = sst - med_s
+        cols = []
+        ok = True
+        for b in basis:
+            bst = np.asarray(b[sl], dtype=np.float64)
+            if not np.all(np.isfinite(bst)):
+                ok = False
+                break
+            bb = np.concatenate([bst[0, :], bst[-1, :], bst[:, 0], bst[:, -1]])
+            cols.append(bst - float(np.median(bb)))
+        if not ok:
+            continue
+        # 只保留星点显著像素（>1.5σ 背景噪声，or 任一基底强响应）
+        bright = (np.abs(target) > 1.5 * noise_floor) | sub_good
+        # 更严格：目标或模板显著（避免纯背景噪声像素数压过星点）
+        bright = np.abs(target) > 1.5 * noise_floor
+        if int(bright.sum()) < 20:
+            continue
+        A_rows.append(np.stack([c[bright] for c in cols], axis=1))
+        target_rows.append(target[bright])
         used += 1
         if used >= max_stars:
             break
-    if len(rows_idx) < 8:
-        return None, None, {"applied": False, "reason": f"training stars too few ({len(rows_idx)})"}
-    ys_all = np.concatenate([q[0] for q in rows_idx])
-    xs_all = np.concatenate([q[1] for q in rows_idx])
-    target = sci[ys_all, xs_all].astype(np.float64)
-    A = np.stack([b[ys_all, xs_all].astype(np.float64) for b in basis], axis=1)
+    if len(A_rows) < 8:
+        return None, None, {"applied": False, "reason": f"training stars too few ({len(A_rows)})"}
+    A = np.concatenate(A_rows, axis=0)
+    target = np.concatenate(target_rows, axis=0)
     try:
         coef, _ = nnls(A, target)
     except Exception as e:
