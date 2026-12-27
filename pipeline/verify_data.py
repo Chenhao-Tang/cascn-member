@@ -2957,6 +2957,12 @@ def main():
                 str(local_path), job, session=session, cache=cache
             )
             meta = trim_meta(meta)
+            out_dir = workdir / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "triplet.png").write_bytes(png_bytes)
+            (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            for kind, blob in products.items():
+                (out_dir / f"{kind}.fits").write_bytes(blob)
             report_result(worker, check_id, args.secret, png_bytes, meta, products)
             log("done")
             return 0

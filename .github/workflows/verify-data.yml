@@ -97,3 +97,12 @@ jobs:
           else
             python pipeline/verify_data.py --check-id "${{ inputs.check_id }}"
           fi
+
+      - name: Upload verification products for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ inputs.check_id }}-${{ github.run_id }}
+          path: /tmp/cascn_verify/out
+          if-no-files-found: ignore
+          retention-days: 2
