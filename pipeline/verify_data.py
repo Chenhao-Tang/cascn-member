@@ -1319,18 +1319,27 @@ def refine_gaia_point_sources(image, wcs, stars, h, w, mag_lo=13.0, mag_hi=16.8,
     return out, offsets
 
 
-def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0):
-    """亮星掩膜：HiPS 模板亮星核心/翼部存在饱和与非线性，必须从差分中遮掉。"""
+def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0,
+                           variable_radius=False):
+    """亮星掩膜：HiPS 模板亮星核心/翼部存在饱和与非线性，必须从差分中遮掉。
+
+    variable_radius=True 时按星等给变半径：越亮半径越大（文献里 WISE/Pan-STARRS
+    的饱和星动态 mask 做法），避免用统一大圆遮掉过多有效天区。
+    """
     mask = np.zeros((h, w), dtype=bool)
-    pts = gaia_pixel_coords(
-        wcs, [s for s in (stars or []) if float(s.get("mag") or 99) <= mag_limit], h, w
-    )
-    r2 = float(radius_px) ** 2
-    for x, y, _s in pts:
-        x0 = max(0, int(math.floor(x - radius_px)))
-        x1 = min(w, int(math.ceil(x + radius_px)) + 1)
-        y0 = max(0, int(math.floor(y - radius_px)))
-        y1 = min(h, int(math.ceil(y + radius_px)) + 1)
+    sel = [(s, float(s.get("mag") or 99)) for s in (stars or [])
+           if float(s.get("mag") or 99) <= mag_limit]
+    pts = gaia_pixel_coords(wcs, [s for s, _m in sel], h, w)
+    for (x, y, _s), (_st, mag) in zip(pts, sel):
+        if variable_radius:
+            rad = min(24.0, max(7.0, 7.0 + 2.0 * (mag_limit - mag)))
+        else:
+            rad = float(radius_px)
+        r2 = rad * rad
+        x0 = max(0, int(math.floor(x - rad)))
+        x1 = min(w, int(math.ceil(x + rad)) + 1)
+        y0 = max(0, int(math.floor(y - rad)))
+        y1 = min(h, int(math.ceil(y + rad)) + 1)
         if x1 <= x0 or y1 <= y0:
             continue
         yy, xx = np.mgrid[y0:y1, x0:x1]
@@ -2465,6 +2474,7 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
         "rel_scatter": float(comp_scatter),
         "best_single_scatter": float(best_single),
         "comp_scale": float(comp_scale),
+        "raw_weights": [round(float(v), 5) for v in c.tolist()],
     }
 
 
@@ -2676,7 +2686,7 @@ def process_file(path, job, session=None, cache=None):
                 pair = None
             else:
                 active = [
-                    i for i, ww in enumerate(weights) if ww >= 0.03
+                    i for i, ww in enumerate(weights) if ww > 1e-4
                 ]
                 if not active:
                     active = [int(np.argmax(weights))]
@@ -2797,7 +2807,7 @@ def process_file(path, job, session=None, cache=None):
     gaia_all, gaia_release = fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=cache)
     log(f"Gaia {gaia_release} stars returned: {len(gaia_all)}")
     gaia_pt_sources, gaia_offsets = refine_gaia_point_sources(
-        data, wcs, gaia_all, h, w, mag_lo=13.0, mag_hi=16.8, max_n=220
+        data, wcs, gaia_all, h, w, mag_lo=13.5, mag_hi=16.5, max_n=240
     )
     off_txt = ""
     if gaia_offsets:
@@ -2875,7 +2885,9 @@ def process_file(path, job, session=None, cache=None):
         f"mad_frac={ratio_info.get('ratio_mad_frac', 0):.3f}, quads={ratio_info.get('quadrants')})"
     )
 
-    bright_mask = build_gaia_bright_mask(wcs, gaia_all, h, w, mag_limit=14.0, radius_px=12.0)
+    bright_mask = build_gaia_bright_mask(
+        wcs, gaia_all, h, w, mag_limit=14.5, radius_px=14.0, variable_radius=True
+    )
     comb_mask = (
         np.asarray(sci_invalid, dtype=bool)
         | np.asarray(ref_mask_src, dtype=bool)
@@ -2883,7 +2895,7 @@ def process_file(path, job, session=None, cache=None):
     )
     log(
         f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
-        f"(Gaia G<=14.0, r=12px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
+        f"(Gaia G<=14.5, variable r=7-24px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
     sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
     D, S_sigma, zdiag = zogy_difference_v13(
