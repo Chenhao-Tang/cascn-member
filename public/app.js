@@ -454,7 +454,7 @@ async function renderDashboard(root) {
           </select></label>
         </div>
         <label class="field"><span>备注（可选）</span><input name="note" maxlength="500" placeholder="如：目标名称、观测日期、使用设备" /></label>
-        <p class="hint">上传完成后会自动加入「在线查验」：优先读取 FITS 内 WCS；没有 WCS 的帧请填写中心 RA/Dec。</p>
+        <p class="hint">上传完成后会自动加入「在线查验」：优先读取 FITS 内 WCS；没有 WCS 时会自动调用离线 astrometry.net 解算。中心 RA/Dec 为可选提示，也可在解算失败时作为后备坐标。</p>
         <div class="member-actions">
           <button class="btn btn-primary" type="submit" id="upload-btn">上传数据</button>
           <span id="upload-hint" class="hint" role="status"></span>

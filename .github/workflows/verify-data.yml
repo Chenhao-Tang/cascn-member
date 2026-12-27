@@ -17,8 +17,8 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,9 +35,34 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r pipeline/requirements.txt
 
-      - name: Run SDSS9 align + ZOGY + Gaia DR4 verification
+      - name: Cache offline astrometry indexes
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/astrometry-index
+          key: astrometry-tycho2-4107-4119-v1
+
+      - name: Install astrometry.net and offline indexes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends astrometry.net
+          solve-field --version || true
+          mkdir -p /home/runner/astrometry-index
+          cd /home/runner/astrometry-index
+          for n in 4107 4108 4109 4110 4111 4112 4113 4114 4115 4116 4117 4118 4119; do
+            if [ ! -s "index-$n.fits" ]; then
+              echo "Downloading index-$n.fits ..."
+              curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+                -o "index-$n.fits.part" "https://data.astrometry.net/4100/index-$n.fits"
+              mv "index-$n.fits.part" "index-$n.fits"
+            fi
+          done
+          ls -lh
+
+      - name: Run offline WCS + SDSS9 align + ZOGY + Gaia DR4 verification
         env:
           VERIFY_WORKER_URL: ${{ vars.VERIFY_WORKER_URL || 'https://member.cascn.us.ci' }}
           VERIFY_SHARED_SECRET: ${{ secrets.VERIFY_SHARED_SECRET }}
+          ASTROMETRY_INDEX_DIR: /home/runner/astrometry-index
+          ASTROMETRY_TIMEOUT: "180"
         run: |
           python pipeline/verify_data.py --check-id "${{ inputs.check_id }}"

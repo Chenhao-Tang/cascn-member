@@ -3,7 +3,8 @@
 
 由 CASCN 成员中心 Worker 触发的 GitHub Actions 工作流调用：
   1. 从内部接口领取查验任务（含 B2 原图预签名下载链接）；
-  2. 读取 FITS 图像与 WCS（无 WCS 时使用上传时填写的中心 RA/Dec）；
+  2. 读取 FITS 图像与 WCS；无 WCS 时调用本地 astrometry.net 索引做离线 WCS 解算
+     （上传时填写的中心 RA/Dec 仅作为加速提示与解算失败时的后备）；
   3. 通过 CDS HiPS2FITS 获取同 WCS 的 SDSS DR9（HiPS9）历史模板；
   4. 星点投票精调平移对齐 + 流量定标；
   5. 按 Zackay/Ofek/Gal-Yam (2016) ZOGY 公式做差分与匹配滤波；
@@ -20,7 +21,10 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -204,20 +208,20 @@ def load_science_frame(path, job):
             wcs = None
 
     if wcs is None:
+        solved_wcs, solve_notes = solve_wcs_offline(fits_path, data, header, job)
+        notes.extend(solve_notes)
+        if solved_wcs is not None:
+            wcs = solved_wcs
+    if wcs is None:
         ra = parse_angle(job.get("ra"), True)
         dec = parse_angle(job.get("dec"), False)
         if ra is None or dec is None:
-            raise RuntimeError("FITS 缺少 WCS 定位信息，请在上传时填写中心 RA/Dec（J2000）")
+            raise RuntimeError(
+                "FITS 缺少 WCS，离线 astrometry.net 解算未成功；"
+                "请确认已配置本地索引文件，或在备注填写像素尺度并填写中心 RA/Dec（J2000）作为后备"
+            )
         note = (job.get("note") or "").lower()
-        scale_arcsec = 1.0
-        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:arcsec|as|角秒)\s*/?\s*(?:px|pix|pixel|像素)", note)
-        if m:
-            try:
-                val = float(m.group(1))
-                if 0.05 <= val <= 30:
-                    scale_arcsec = val
-            except ValueError:
-                pass
+        scale_arcsec = infer_pixel_scale_arcsec(header, job) or 1.0
         h, w = data.shape
         wcs = WCS(naxis=2)
         wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
@@ -226,8 +230,236 @@ def load_science_frame(path, job):
         s = scale_arcsec / 3600.0
         wcs.wcs.cd = np.array([[-s, 0.0], [0.0, s]], dtype=float)
         wcs.wcs.set()
-        notes.append(f"FITS 无 WCS，使用上传坐标（假设 {scale_arcsec:.2f} 角秒/像素，北向上东向左）")
+        notes.append(f"FITS 无 WCS 且离线解算失败，后备使用上传坐标（假设 {scale_arcsec:.2f} 角秒/像素，北向上东向左）")
     return data, wcs, header, notes
+
+
+def resolve_astrometry_index_dir():
+    """返回包含本地 astrometry.net 索引文件的目录；未配置时返回空字符串。"""
+    raw = str(os.environ.get("ASTROMETRY_INDEX_DIR", "") or "").strip()
+    candidates = []
+    if raw:
+        candidates.append(raw)
+    candidates.extend(["/usr/share/astrometry", "/usr/local/share/astrometry"])
+    for c in candidates:
+        p = Path(c)
+        try:
+            if p.is_dir() and any(p.glob("index-*.fits*")):
+                return str(p)
+        except OSError:
+            continue
+    return ""
+
+
+def infer_pixel_scale_arcsec(header, job):
+    """从备注或常见 FITS 头字段推断原始像素尺度（角秒/像素）。"""
+    note = (job.get("note") or "").lower()
+    m = re.search(
+        r"(\d+(?:\.\d+)?)\s*(?:arcsec|as|角秒)\s*/?\s*(?:px|pix|pixel|像素)", note
+    )
+    if m:
+        try:
+            val = float(m.group(1))
+            if 0.05 <= val <= 60:
+                return val
+        except ValueError:
+            pass
+    for key in ("PIXSCALE", "PIXSCALE1", "SECPIX", "SECPIX1", "PLATESCALE"):
+        if key in header:
+            try:
+                val = abs(float(header.get(key)))
+                if 0.05 <= val <= 60:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    try:
+        focal = header.get("FOCALLEN")
+        pixsz = header.get("XPIXSZ", header.get("PIXSIZE1"))
+        if focal is not None and pixsz is not None:
+            focal_mm = float(focal)
+            pix_um = float(pixsz)
+            if focal_mm > 1 and 0.5 <= pix_um <= 50:
+                val = 206.2648 * pix_um / focal_mm
+                if 0.05 <= val <= 60:
+                    return val
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _header_to_celestial_wcs(hdr):
+    try:
+        w = WCS(hdr)
+        if not w.has_celestial:
+            return None
+        wc = w.celestial
+        cd = np.asarray(wc.pixel_scale_matrix, dtype=float)
+        if not (np.all(np.isfinite(cd)) and np.all(np.isfinite(wc.wcs.crval))):
+            return None
+        return wc
+    except Exception:
+        return None
+
+
+def _unscale_wcs_for_factor(wcs, factor):
+    """把在降采样后的像素网格上解出的 WCS 还原到原始像素网格。"""
+    if factor <= 1:
+        return wcs
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = np.asarray(wcs.wcs.crval[:2], dtype=float)
+    crpix = np.asarray(wcs.wcs.crpix[:2], dtype=float)
+    w.wcs.crpix = crpix * float(factor) - (float(factor) - 1.0) / 2.0
+    w.wcs.cd = np.asarray(wcs.pixel_scale_matrix, dtype=float) / float(factor)
+    try:
+        w.wcs.radesys = wcs.wcs.radesys or "ICRS"
+    except Exception:
+        w.wcs.radesys = "ICRS"
+    w.wcs.set()
+    return w
+
+
+def solve_wcs_offline(fits_path, data, header, job):
+    """调用本机 astrometry.net（solve-field + 本地索引）做离线盲解 WCS。
+
+    返回 (wcs 或 None, notes)。无 WCS 的 FITS 会按 MAX_DIM 降采样后送入
+    solve-field，避免大图处理过慢；解出的线性 WCS 再还原到原始像素尺度。
+    未找到 solve-field 或索引目录时返回 (None, ...)，由调用方决定是否用 RA/Dec 后备。
+    """
+    notes = []
+    tool = shutil.which("solve-field")
+    if not tool:
+        notes.append("未找到 astrometry.net 的 solve-field，跳过离线 WCS 解算")
+        return None, notes
+    index_dir = resolve_astrometry_index_dir()
+    if not index_dir:
+        notes.append("未找到本地 astrometry.net 索引目录（ASTROMETRY_INDEX_DIR），跳过离线 WCS 解算")
+        return None, notes
+    if data.ndim != 2:
+        notes.append("图像不是二维数据，跳过离线 WCS 解算")
+        return None, notes
+    h0, w0 = data.shape
+    factor = max(1, int(math.ceil(max(h0, w0) / MAX_DIM)))
+    small = downsample_image(data, factor)
+    small = np.asarray(small, dtype=float)
+    finite = small[np.isfinite(small)]
+    if finite.size < 100:
+        notes.append("图像有效像素不足，跳过离线 WCS 解算")
+        return None, notes
+    med = float(np.median(finite))
+    small = np.where(np.isfinite(small), small - med, 0.0)
+    # 去掉单像素坏值，避免影响源提取
+    sigma = robust_std(small)
+    if sigma > 0:
+        small = np.clip(small, -10.0 * sigma, 20000.0 * sigma)
+    try:
+        timeout = int(os.environ.get("ASTROMETRY_TIMEOUT", "180") or "180")
+    except ValueError:
+        timeout = 180
+    tmpdir = tempfile.mkdtemp(prefix="cascn_astro_")
+    try:
+        solve_file = Path(tmpdir) / "input.fits"
+        fits.PrimaryHDU(data=small.astype(np.float32)).writeto(solve_file, overwrite=True)
+        cmd = [
+            tool,
+            "--dir",
+            tmpdir,
+            "--overwrite",
+            "--no-plots",
+            "--index-dir",
+            index_dir,
+            "--downsample",
+            "1",
+            "--tweak-order",
+            "1",
+            "--timeout",
+            str(timeout),
+            "input.fits",
+        ]
+        ra = parse_angle(job.get("ra"), True)
+        dec = parse_angle(job.get("dec"), False)
+        if ra is not None and dec is not None:
+            cmd += [
+                "--center-ra",
+                f"{ra:.6f}",
+                "--center-dec",
+                f"{dec:.6f}",
+                "--radius",
+                "15",
+            ]
+        scale_hint = infer_pixel_scale_arcsec(header, job)
+        if scale_hint is not None:
+            scale_small = scale_hint * factor
+            cmd += [
+                "--scale-units",
+                "arcsecperpix",
+                "--scale-low",
+                f"{scale_small * 0.65:.4f}",
+                "--scale-high",
+                f"{scale_small * 1.55:.4f}",
+            ]
+        t0 = time.time()
+        log(f"running offline astrometry solve ({w0}x{h0} -> {small.shape[1]}x{small.shape[0]})")
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=tmpdir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout + 60,
+            )
+            out = proc.stdout or ""
+            rc = proc.returncode
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+            rc = -9
+            notes.append(f"astrometry.net 离线解算超时（>{timeout}s）")
+        elapsed = time.time() - t0
+        if rc != 0:
+            tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-6:]
+            log(f"offline solve failed rc={rc}: {' | '.join(tail)}")
+            notes.append(f"astrometry.net 离线解算未成功（返回码 {rc}）")
+            return None, notes
+        solved_header = None
+        candidates = list(Path(tmpdir).glob("*.new")) + list(Path(tmpdir).glob("*.wcs.fits"))
+        for cand in candidates:
+            try:
+                hdr = fits.getheader(cand)
+                if _header_to_celestial_wcs(hdr) is not None:
+                    solved_header = hdr
+                    break
+            except Exception:
+                continue
+        if solved_header is None:
+            wcs_txt = Path(tmpdir) / "input.wcs"
+            if wcs_txt.exists():
+                try:
+                    hdr = fits.Header.fromtextfile(str(wcs_txt))
+                    if _header_to_celestial_wcs(hdr) is not None:
+                        solved_header = hdr
+                except Exception:
+                    solved_header = None
+        if solved_header is None:
+            notes.append("astrometry.net 未返回可用的 WCS")
+            log("offline solve produced no WCS header")
+            return None, notes
+        w_small = _header_to_celestial_wcs(solved_header)
+        w_orig = _unscale_wcs_for_factor(w_small, factor)
+        ra_c = float(w_orig.wcs.crval[0]) % 360.0
+        dec_c = float(w_orig.wcs.crval[1])
+        scale_orig = math.sqrt(abs(float(np.linalg.det(w_orig.pixel_scale_matrix)))) * 3600.0
+        log(
+            f"offline WCS solved in {elapsed:.1f}s: center RA={ra_c:.5f} Dec={dec_c:+.5f}, "
+            f"scale={scale_orig:.3f} arcsec/px"
+        )
+        notes.append(
+            f"FITS 无 WCS，已用离线 astrometry.net 解算（{elapsed:.1f}s，{w0}x{h0} 原图，"
+            f"{scale_orig:.3f}″/px，中心 {ra_c:.5f}° {dec_c:+.5f}°）"
+        )
+        return w_orig, notes
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def pick_band(job_band, header):
