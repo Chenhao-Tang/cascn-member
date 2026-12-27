@@ -3,3 +3,5 @@ node_modules/
 .dev.vars
 *.log
 seed-system.sql
+__pycache__/
+*.pyc
