@@ -360,19 +360,29 @@ def solve_wcs_offline(fits_path, data, header, job):
     try:
         solve_file = Path(tmpdir) / "input.fits"
         fits.PrimaryHDU(data=small.astype(np.float32)).writeto(solve_file, overwrite=True)
+        # solve-field 没有 --index-dir/--timeout/--center-ra 参数；
+        # 索引目录通过 astrometry-engine 配置文件指定，限时用 --cpulimit。
+        cfg_file = Path(tmpdir) / "astrometry.cfg"
+        cfg_file.write_text(
+            "inparallel\n"
+            f"add_path {index_dir}\n"
+            "autoindex\n"
+            f"cpulimit {int(timeout)}\n",
+            encoding="utf-8",
+        )
         cmd = [
             tool,
             "--dir",
             tmpdir,
             "--overwrite",
             "--no-plots",
-            "--index-dir",
-            index_dir,
+            "--config",
+            str(cfg_file),
             "--downsample",
             "1",
             "--tweak-order",
             "1",
-            "--timeout",
+            "--cpulimit",
             str(timeout),
             "input.fits",
         ]
@@ -380,9 +390,9 @@ def solve_wcs_offline(fits_path, data, header, job):
         dec = parse_angle(job.get("dec"), False)
         if ra is not None and dec is not None:
             cmd += [
-                "--center-ra",
+                "--ra",
                 f"{ra:.6f}",
-                "--center-dec",
+                "--dec",
                 f"{dec:.6f}",
                 "--radius",
                 "15",
@@ -417,8 +427,9 @@ def solve_wcs_offline(fits_path, data, header, job):
             notes.append(f"astrometry.net 离线解算超时（>{timeout}s）")
         elapsed = time.time() - t0
         if rc != 0:
-            tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-6:]
-            log(f"offline solve failed rc={rc}: {' | '.join(tail)}")
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            tail = lines[-12:]
+            log(f"offline solve failed rc={rc}: {' | '.join(tail)[:1200]}")
             notes.append(f"astrometry.net 离线解算未成功（返回码 {rc}）")
             return None, notes
         solved_header = None
