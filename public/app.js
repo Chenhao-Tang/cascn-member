@@ -907,7 +907,7 @@ function autoResultCard(r) {
           <div class="item-head">
             <h4>${idx + 1}. ${esc(it.name)}</h4>
             <div class="badges">
-              ${it.reused ? '<span class="badge badge-muted">待拍摄保留</span>' : '<span class="badge badge-ok">新分配</span>'}
+              <span class="badge badge-urgent">待拍摄</span>
               <span class="badge badge-ok">综合 ${Number(it.score).toFixed(1)}</span>
             </div>
           </div>
@@ -970,7 +970,7 @@ async function renderTargets(root) {
             <option value="2">加强（2）</option>
           </select></label>
         </div>
-        <p class="hint">只有按下「已拍摄」的目标才算拍摄完成，之后自动分配会跳过它；尚未拍摄的自动目标会继续保留、不会重复生成。自动分配的目标不计入优先级。观测窗口开始时间按北京时间（UTC+8）换算。</p>
+        <p class="hint">每次自动分配前会清理你名下尚未点击「已拍摄」的旧自动目标；已拍摄和手动添加的目标会保留。自动分配的目标不计入优先级。观测窗口开始时间按北京时间（UTC+8）换算。</p>
         <div class="member-actions">
           <button id="auto-assign-btn" class="btn btn-primary" type="submit">自动分配目标</button>
         </div>
