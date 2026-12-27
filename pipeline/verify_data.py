@@ -3002,6 +3002,108 @@ def find_candidates_v13(S_sigma, wcs, stars, exclude_mask=None, max_out=10):
             break
     return out
 
+def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask,
+                            star_list, galaxy_alpha=None, max_stars=140):
+    """Alard-Lupton / HOTPANTS 风格 PSF 匹配相减（空间常数高斯核基底）。
+
+    用未饱和 Gaia 星戳的最小二乘拟合非负高斯核线性组合 K=sum c_i G_i，
+    将模板卷积到科学帧 PSF 后相减：D = science - K⊗template；
+    再对 D 做 science PSF 尺度匹配滤波并用背景 MAD 归一化得到显著性。
+    """
+    from scipy.optimize import nnls
+    sci = np.asarray(sci, dtype=np.float32)
+    ref = np.asarray(ref, dtype=np.float32)
+    h, w = sci.shape
+    sigmas = [0.0, 0.6, 1.0, 1.6, 2.6, 4.2, 7.0]  # 0 表示不卷积（delta 分量）
+    basis = []
+    for sig in sigmas:
+        if sig <= 0:
+            basis.append(ref.copy())
+        else:
+            basis.append(gaussian_filter(ref, float(sig), mode="nearest").astype(np.float32))
+    # 训练像素：未饱和、有效、避开星系核/孔洞的 Gaia 星点 21x21 分钟
+    good_fit = ~np.asarray(filled_mask, dtype=bool)
+    rows_idx = []
+    r = 10
+    used = 0
+    for item in (star_list or []):
+        sx, sy = float(item[0]), float(item[1])
+        xi, yi = int(round(sx)), int(round(sy))
+        if xi < r + 2 or yi < r + 2 or xi >= w - r - 2 or yi >= h - r - 2:
+            continue
+        if galaxy_alpha is not None and float(np.max(galaxy_alpha[yi-r:yi+r+1, xi-r:xi+r+1])) > 0.15:
+            continue
+        sub_good = good_fit[yi-r:yi+r+1, xi-r:xi+r+1]
+        if int(sub_good.sum()) < 0.7 * (2*r+1)**2:
+            continue
+        yy, xx = np.mgrid[yi-r:yi+r+1, xi-r:xi+r+1]
+        rows_idx.append((yy[sub_good].ravel(), xx[sub_good].ravel()))
+        used += 1
+        if used >= max_stars:
+            break
+    if len(rows_idx) < 8:
+        return None, None, {"applied": False, "reason": f"training stars too few ({len(rows_idx)})"}
+    ys_all = np.concatenate([q[0] for q in rows_idx])
+    xs_all = np.concatenate([q[1] for q in rows_idx])
+    target = sci[ys_all, xs_all].astype(np.float64)
+    A = np.stack([b[ys_all, xs_all].astype(np.float64) for b in basis], axis=1)
+    try:
+        coef, _ = nnls(A, target)
+    except Exception as e:
+        return None, None, {"applied": False, "reason": f"nnls failed: {type(e).__name__}: {e}"}
+    for _ in range(2):
+        res = target - A @ coef
+        med = float(np.median(res))
+        mad = 1.4826 * float(np.median(np.abs(res - med)))
+        keep = np.abs(res - med) <= 3.0 * max(mad, 1e-6)
+        if int(keep.sum()) < max(50, A.shape[1] * 5):
+            break
+        try:
+            coef, _ = nnls(A[keep], target[keep])
+        except Exception:
+            break
+    if not np.isfinite(coef).all() or float(coef.sum()) <= 0:
+        return None, None, {"applied": False, "reason": "invalid kernel coefficients"}
+    matched = np.zeros((h, w), dtype=np.float32)
+    for c, b in zip(coef, basis):
+        if c != 0:
+            matched += np.float32(c) * b
+    del basis
+    residual = sci - matched
+    D = np.where(np.asarray(filled_mask, dtype=bool), 0.0, residual).astype(np.float32)
+    if galaxy_alpha is not None:
+        D *= (1.0 - np.clip(galaxy_alpha, 0.0, 1.0)).astype(np.float32)
+    D[np.asarray(stat_mask, dtype=bool)] = 0.0
+    M = gaussian_filter(D, float(sigma_s), mode="nearest").astype(np.float32)
+    vm = ~np.asarray(valid_mask, dtype=bool)
+    if int(vm.sum()) < 1000:
+        vm = np.ones((h, w), dtype=bool)
+    vals_all = M[vm & np.isfinite(M)]
+    med_m = float(np.median(vals_all))
+    mad_m = 1.4826 * float(np.median(np.abs(vals_all - med_m)))
+    if not np.isfinite(mad_m) or mad_m <= 0:
+        return None, None, {"applied": False, "reason": "invalid matched-filter noise"}
+    S_match = (M - med_m) / mad_m
+    S_match = np.where(np.asarray(stat_mask, dtype=bool), 0.0, S_match).astype(np.float32)
+    sv = S_match[vm & np.isfinite(S_match)]
+    noise_sci = _robust_std_mask(sci, filled_mask)
+    diag = {
+        "applied": True,
+        "n_training_stars": int(len(rows_idx)),
+        "n_training_pixels": int(A.shape[0]),
+        "kernel_sigmas": [float(x) for x in sigmas],
+        "kernel_coef": [float(x) for x in coef],
+        "kernel_flux_sum": float(coef.sum()),
+        "noise_science": float(noise_sci),
+        "matched_filter_mad": float(mad_m),
+        "s_p001": float(np.percentile(sv, 0.1)) if sv.size else 0.0,
+        "s_p50": float(np.percentile(sv, 50.0)) if sv.size else 0.0,
+        "s_p999": float(np.percentile(sv, 99.9)) if sv.size else 0.0,
+        "s_abs_gt5_frac": float(np.mean(np.abs(sv) > 5.0)) if sv.size else 0.0,
+    }
+    return S_match, D, diag
+
+
 def process_file(path, job, session=None, cache=None):
     session = session or requests.Session()
     notes = []
@@ -3397,6 +3499,24 @@ def process_file(path, job, session=None, cache=None):
         f"(raw S |S|>5={zdiag.get('s_raw_abs_gt5_frac', 0) * 100:.3f}%) "
         f"D_std={zdiag['d_std']:.3g} s_corr={zdiag.get('s_corr')}"
     )
+    # 对照：PSF 匹配相减（Alard-Lupton/HOTPANTS 风格核卷积）
+    try:
+        S_pm, D_pm, pm_diag = psf_match_subtract_v14(
+            sci_bg, ref_bg, sigma_s, fill_mask, zogy_mask, comb_mask,
+            gaia_pt_sources, galaxy_alpha=galaxy_alpha,
+        )
+    except Exception as e:
+        S_pm = None
+        pm_diag = {"applied": False, "reason": f"{type(e).__name__}: {str(e)[:160]}"}
+    if pm_diag.get("applied"):
+        log(
+            f"PSF-match subtraction: p0.1={pm_diag['s_p001']:.1f} p99.9={pm_diag['s_p999']:.1f} "
+            f"|S|>5 frac={pm_diag['s_abs_gt5_frac'] * 100:.3f}% "
+            f"kernel_flux_sum={pm_diag['kernel_flux_sum']:.2f} "
+            f"stars={pm_diag['n_training_stars']} coef={[round(x, 3) for x in pm_diag['kernel_coef']]}"
+        )
+    else:
+        log(f"PSF-match subtraction unavailable: {pm_diag}")
 
     gaia_draw = sorted(gaia_all, key=lambda s: (0 if s.get("variable") else 1, s["mag"]))[:280]
     gaia_var_count = sum(1 for s in gaia_all if s.get("variable"))
@@ -3461,6 +3581,7 @@ def process_file(path, job, session=None, cache=None):
             },
             "flux_ratio": ratio_info,
             "zogy": zdiag,
+            "psf_match": pm_diag,
         },
         "gaia_source": gaia_release,
         "gaia_count": len(gaia_all),
