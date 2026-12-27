@@ -2622,29 +2622,46 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
     }
 
 
-def build_empirical_psf(img, mask=None, max_stars=80, rad=10):
+def build_empirical_psf(img, mask=None, star_list=None, max_stars=80, rad=10):
     """从未饱和孤立星点中值叠加经验 PSF（支持非高斯翼/像素响应差异）。
 
-    文献（ZTF/LSST/PTF）在用 ZOGY 时都强调必须用准确的 PSF；单高斯无法描述
-    真实 PSF 的翼部，亮/中等亮度星会留下环状残差。这里直接由图像里的未饱和
-    星点构造经验 PSF 供 ZOGY 使用。
+    优先使用已对齐/精化的 Gaia 星位；检查峰值与饱和平台后构堆叠。若没有
+    star_list，则退化为从图中检测峰。
     """
     a = np.asarray(img, dtype=float)
     h, w = a.shape
     noise = float(_robust_std_mask(a, mask))
     if not np.isfinite(noise) or noise <= 0:
         return None, {"reason": "noise invalid"}
-    peaks = detect_peaks_v13(a, max_peaks=4000, thresh_sigma=5.0, mask=mask)
-    if len(peaks) < 12:
-        return None, {"reason": f"peaks too few ({len(peaks)})"}
-    pa = np.asarray(peaks, dtype=float)
+    if star_list:
+        src = [(float(s[0]), float(s[1])) for s in star_list]
+        source_mode = "gaia"
+    else:
+        peaks = detect_peaks_v13(a, max_peaks=20000, thresh_sigma=5.0, mask=mask)
+        if len(peaks) < 12:
+            return None, {"reason": f"peaks too few ({len(peaks)})"}
+        src = [(float(p[0]), float(p[1])) for p in peaks]
+        source_mode = "peaks"
+    # 隔离性：星表内 16px 内有别的星则跳过（峰模式跳过邻居密集）
+    suppress = set()
+    if len(src) > 1:
+        arr_src = np.asarray(src, dtype=float)
+        try:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(arr_src)
+            for i0 in range(len(src)):
+                nb = tree.query_ball_point(arr_src[i0], r=16.0)
+                if len(nb) > 1:
+                    suppress.add(i0)
+        except Exception:
+            pass
     stacks = []
-    used = 0
     yy_st, xx_st = np.mgrid[0:2 * rad + 1, 0:2 * rad + 1]
     dist_c = np.hypot(yy_st - rad, xx_st - rad)
-    for idx in range(len(pa)):
-        x, y = float(pa[idx, 0]), float(pa[idx, 1])
-        xi, yi = int(round(x)), int(round(y))
+    for idx, (sx, sy) in enumerate(src):
+        if idx in suppress:
+            continue
+        xi, yi = int(round(sx)), int(round(sy))
         if xi < rad + 2 or yi < rad + 2 or xi >= w - rad - 2 or yi >= h - rad - 2:
             continue
         if mask is not None and np.asarray(mask)[yi - rad - 1: yi + rad + 2,
@@ -2657,15 +2674,20 @@ def build_empirical_psf(img, mask=None, max_stars=80, rad=10):
         bkg = float(np.median(border))
         sub = st - bkg
         peak = float(np.max(sub))
-        if peak < 9.0 * noise or peak > 26.0 * noise:
+        if peak < 8.0 * noise:
             continue
-        # 3x3 质心后把峰值对到 stamp 中心
+        # 饱和/平台检查：真实未饱和星点高像素很少；饱和核心呈平台
+        n_flat = int(np.sum(sub > 0.90 * peak))
+        if n_flat > 4:
+            continue
         iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
         if iy < 1 or ix < 1 or iy >= st.shape[0] - 1 or ix >= st.shape[1] - 1:
             continue
-        # 孤立性：stamp 内 5 px 外没有明显次峰
+        # 与 Gaia 预测位置偏差过大则跳过（防止错配到邻居）
+        if source_mode == "gaia" and math.hypot((xi - rad + ix) - sx, (yi - rad + iy) - sy) > 3.0:
+            continue
         other = sub[dist_c > 5.0]
-        if other.size and float(np.max(other)) > 0.18 * peak:
+        if other.size and float(np.max(other)) > 0.25 * peak:
             continue
         patch = sub[iy - 1: iy + 2, ix - 1: ix + 2]
         wgt = np.clip(patch, 0.0, None)
@@ -2678,20 +2700,15 @@ def build_empirical_psf(img, mask=None, max_stars=80, rad=10):
         if abs(cy - rad) > rad - 1 or abs(cx - rad) > rad - 1:
             continue
         shifted = ndimage.shift(sub, (rad - cy, rad - cx), order=3, mode="constant", cval=0.0)
-        total = float(shifted.sum())
-        if total <= 0 or not np.isfinite(total):
-            continue
-        # 每个星点归一化到总流量 1，再中值叠加
         shifted = np.clip(shifted, 0.0, None)
         tt = float(shifted.sum())
-        if tt <= 0:
+        if tt <= 0 or not np.isfinite(tt):
             continue
         stacks.append(shifted / tt)
-        used += 1
         if len(stacks) >= max_stars:
             break
     if len(stacks) < 10:
-        return None, {"reason": f"stars too few ({len(stacks)})"}
+        return None, {"reason": f"stars too few ({len(stacks)})", "mode": source_mode}
     psf = np.median(np.asarray(stacks, dtype=float), axis=0)
     psf = np.clip(psf, 0.0, None)
     inc = 0.25 * rad
@@ -2702,7 +2719,8 @@ def build_empirical_psf(img, mask=None, max_stars=80, rad=10):
     win[edge] = 0.5 * (1.0 + np.cos(math.pi * (rr[edge] - (rad - inc)) / inc))
     psf *= win
     psf /= max(float(psf.sum()), 1e-20)
-    return psf, {"n_stars": int(len(stacks)), "rad": int(rad), "stamp": int(2 * rad + 1)}
+    return psf, {"n_stars": int(len(stacks)), "rad": int(rad),
+                 "stamp": int(2 * rad + 1), "mode": source_mode}
 
 
 def _psf_otf(psf, h, w):
@@ -3159,8 +3177,12 @@ def process_file(path, job, session=None, cache=None):
         f"(Gaia G<=14.5, variable r=7-24px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
     # 经验 PSF：若星点足够则用经验 PSF，否则退回解析高斯
-    psf_new_emp, emp_s_info = build_empirical_psf(sci_bg, sci_invalid)
-    psf_ref_emp, emp_r_info = build_empirical_psf(ref_bg, ref_mask_src)
+    psf_new_emp, emp_s_info = build_empirical_psf(
+        sci_bg, sci_invalid, star_list=gaia_pt_sources
+    )
+    psf_ref_emp, emp_r_info = build_empirical_psf(
+        ref_bg, ref_mask_src, star_list=gaia_pt_sources
+    )
     use_emp = psf_new_emp is not None and psf_ref_emp is not None
     if use_emp:
         log(
