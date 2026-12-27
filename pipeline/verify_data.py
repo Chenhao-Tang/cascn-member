@@ -3031,12 +3031,32 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
     target_rows = []
     r = 10
     used = 0
-    for item in (star_list or []):
+    # 用科学帧自身的中等亮度未饱和峰（8σ–250σ）作为 PSF 拟合星，
+    # 避免只靠 Gaia 星表位置在色差/混合星场里拟合不稳。
+    try:
+        peaks_sci = detect_peaks_v13(
+            np.asarray(sci, dtype=float), max_peaks=800, thresh_sigma=7.0,
+            mask=(fit_mask if fit_mask is None else ~good_fit),
+        )
+    except Exception:
+        peaks_sci = np.zeros((0, 2), dtype=float)
+    train_candidates = []
+    for px, py in np.asarray(peaks_sci, dtype=float).reshape(-1, 2):
+        xi0, yi0 = int(round(float(px))), int(round(float(py)))
+        if xi0 < r + 2 or yi0 < r + 2 or xi0 >= w - r - 2 or yi0 >= h - r - 2:
+            continue
+        pv = float(np.max(sci[yi0 - 2: yi0 + 3, xi0 - 2: xi0 + 3]))
+        if pv < 8.0 * noise_floor or pv > 250.0 * noise_floor:
+            continue
+        if galaxy_alpha is not None and float(np.max(galaxy_alpha[yi0-r:yi0+r+1, xi0-r:xi0+r+1])) > 0.15:
+            continue
+        train_candidates.append((float(px), float(py)))
+    if len(train_candidates) < 12 and star_list:
+        train_candidates = [(float(it[0]), float(it[1])) for it in star_list]
+    for item in train_candidates:
         sx, sy = float(item[0]), float(item[1])
         xi, yi = int(round(sx)), int(round(sy))
         if xi < r + 2 or yi < r + 2 or xi >= w - r - 2 or yi >= h - r - 2:
-            continue
-        if galaxy_alpha is not None and float(np.max(galaxy_alpha[yi-r:yi+r+1, xi-r:xi+r+1])) > 0.15:
             continue
         sub_good = good_fit[yi-r:yi+r+1, xi-r:xi+r+1]
         if int(sub_good.sum()) < 0.7 * (2*r+1)**2:
@@ -3118,6 +3138,7 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
         "applied": True,
         "n_training_stars": int(used),
         "n_training_pixels": int(A.shape[0]),
+        "training_source": "science_peaks",
         "kernel_sigmas": [float(x) for x in sigmas],
         "kernel_coef": [float(x) for x in coef],
         "kernel_flux_sum": float(coef.sum()),
