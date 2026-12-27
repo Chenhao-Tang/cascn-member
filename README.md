@@ -37,7 +37,10 @@ KV 命名空间：`UPLOADS`（旧版分块存储，仅作历史文件兼容）�
 对象存储：Backblaze B2 私有桶 `cascn-astro`（region `us-west-004`，免费额度 10 GB），Worker Secrets：`B2_KEY_ID`、`B2_APP_KEY`、`B2_BUCKET`、`B2_BUCKET_ID`、`B2_REGION`。
 注：上传文件不再存 KV；浏览器的跨域直传通过桶的 CORS 规则（仅允许 `https://member.cascn.us.ci`）完成。
 
+数据保留策略：上传文件默认只保存 15 天，每小时由 Cron Trigger（`0 * * * *`）自动清理到期且未获长期保存批准的文件（B2 彻底删除全部版本 / KV 删除分块 / 删除 D1 记录，并自动关闭关联的待审批申请）。成员可在文件卡片上提交「申请长期保存」并填写理由，管理员或最高级用户在「审批」中批准后文件永久保留；高级目标、高级通知请示仍仅最高级用户可审批。
+
 与官网 Worker 共用同一个 D1：官网 `/api/site` 读取 `settings` 表中的首页内容（`hero_tagline`、`about_text`、`meta_description`、`work1_*`、`work2_*`、`project_start`、`project_end`）。
+登录 Cookie 的 Domain 为 `cascn.us.ci`，官网据此识别已登录的管理员 / 最高级用户，在官网留言板显示删除按钮（`DELETE /api/guestbook/:id`，仅管理员与最高级用户可调用）。
 
 ## 本地开发
 

@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS notices (
 
 CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL,                             -- high_target | high_notice
+  kind TEXT NOT NULL,                             -- high_target | high_notice | keep_upload
   title TEXT NOT NULL,
   body TEXT NOT NULL DEFAULT '',
   payload TEXT NOT NULL DEFAULT '{}',
@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS requests (
   decided_by INTEGER,
   decision_note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
-  decided_at TEXT
+  decided_at TEXT,
+  ref_id INTEGER                                  -- keep_upload 关联的 uploads.id
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -96,7 +97,8 @@ CREATE TABLE IF NOT EXISTS uploads (
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   storage TEXT NOT NULL DEFAULT 'kv',
-  remote_id TEXT
+  remote_id TEXT,
+  keep INTEGER NOT NULL DEFAULT 0                 -- 1 = 已批准长期保存，不参与 15 天自动清理
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);

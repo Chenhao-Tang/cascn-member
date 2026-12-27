@@ -184,13 +184,24 @@ async function createSession(env, userId) {
   return token;
 }
 
-function sessionCookie(token) {
+function sessionCookieDomain(request) {
+  try {
+    const host = new URL(request.url).hostname.toLowerCase();
+    if (host === "cascn.us.ci" || host.endsWith(".cascn.us.ci")) return "; Domain=cascn.us.ci";
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+function sessionCookie(token, request) {
   return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${
     SESSION_TTL_MS / 1000
-  }`;
+  }${sessionCookieDomain(request)}`;
 }
-function clearSessionCookie() {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+function clearSessionCookie(request) {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0${sessionCookieDomain(
+    request
+  )}`;
 }
 
 async function getAuthUser(request, env) {
@@ -319,7 +330,7 @@ async function handleRegister(request, env) {
   return json(
     { ok: true, user: meShape(user) },
     201,
-    { "Set-Cookie": sessionCookie(token) }
+    { "Set-Cookie": sessionCookie(token, request) }
   );
 }
 
@@ -338,7 +349,7 @@ async function handleLogin(request, env) {
   }
   const token = await createSession(env, user.id);
   return json({ ok: true, user: meShape(user) }, 200, {
-    "Set-Cookie": sessionCookie(token),
+    "Set-Cookie": sessionCookie(token, request),
   });
 }
 
@@ -347,7 +358,7 @@ async function handleLogout(request, env) {
   if (token) {
     await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
   }
-  return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookie() });
+  return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookie(request) });
 }
 
 async function handleDevices(request, env, user, path) {
@@ -574,16 +585,16 @@ async function handleNotices(request, env, user, path) {
 }
 
 async function listRequests(env, user) {
-  const isSystem = user.role === "system";
+  const isPrivileged = user.role === "system" || user.role === "admin";
   const sql = `SELECT r.*, ru.username AS requester_username, ru.display_name AS requester_name,
                       du.username AS decider_username
                  FROM requests r
                  JOIN users ru ON ru.id = r.requested_by
                  LEFT JOIN users du ON du.id = r.decided_by
-                ${isSystem ? "" : "WHERE r.requested_by = ?"}
+                ${isPrivileged ? "" : "WHERE r.requested_by = ?"}
                 ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC
                 LIMIT 200`;
-  const stmt = isSystem ? env.DB.prepare(sql) : env.DB.prepare(sql).bind(user.id);
+  const stmt = isPrivileged ? env.DB.prepare(sql) : env.DB.prepare(sql).bind(user.id);
   const { results } = await stmt.all();
   return (results || []).map((r) => {
     let payload = {};
@@ -654,7 +665,6 @@ async function handleRequests(request, env, user, path, url) {
   const m = path.match(/^\/api\/requests\/(\d+)\/(approve|reject)$/);
   if (m) {
     if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
-    if (user.role !== "system") return bad("只有最高级用户可以审批", 403, "forbidden");
     const id = Number(m[1]);
     const action = m[2];
     let body = {};
@@ -665,6 +675,15 @@ async function handleRequests(request, env, user, path, url) {
     }
     const req = await env.DB.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first();
     if (!req) return bad("请示不存在", 404, "not_found");
+    // 最高级用户可审批全部请示；管理员只能审批长期保存申请
+    const canDecide = user.role === "system" || (user.role === "admin" && req.kind === "keep_upload");
+    if (!canDecide) {
+      return bad(
+        user.role === "admin" ? "只有最高级用户可以审批该类请示" : "只有最高级用户可以审批",
+        403,
+        "forbidden"
+      );
+    }
     if (req.status !== "pending") return bad("该请示已处理", 400, "already_decided");
     let payload = {};
     try {
@@ -712,6 +731,22 @@ async function handleRequests(request, env, user, path, url) {
       )
         .bind(req.title, req.body, req.requested_by, now)
         .run();
+    } else if (req.kind === "keep_upload") {
+      const uploadId = Number(req.ref_id || payload.upload_id || 0);
+      const up = uploadId
+        ? await env.DB.prepare("SELECT id, user_id FROM uploads WHERE id = ?").bind(uploadId).first()
+        : null;
+      if (!up) {
+        await env.DB.prepare(
+          "UPDATE requests SET status='rejected', decided_by=?, decision_note=?, decided_at=? WHERE id=?"
+        )
+          .bind(user.id, "文件不存在或已到期删除", now, id)
+          .run();
+        return bad("对应文件不存在或已到期删除，无法长期保存", 404, "upload_missing");
+      }
+      await env.DB.prepare("UPDATE uploads SET keep = 1 WHERE id = ?").bind(uploadId).run();
+    } else {
+      return bad("未知的请示类型", 400, "unknown_kind");
     }
     await env.DB.prepare(
       "UPDATE requests SET status='approved', decided_by=?, decision_note=?, decided_at=? WHERE id=?"
@@ -923,6 +958,7 @@ async function handleSystem(request, env, user, path, url) {
 const UPLOAD_CHUNK_SIZE = 20 * 1024 * 1024; // 旧版 KV 单块 20 MB
 const UPLOAD_MAX_TOTAL = 50 * 1024 * 1024; // 旧版接口单次总计上限
 const UPLOAD_MAX_FILES = 10;
+const UPLOAD_RETENTION_DAYS = 15; // 默认保留 15 天，到期自动删除；获长期保存批准的文件除外
 const B2_MAX_FILE_SIZE = 5 * 1024 * 1024 * 1024; // 单文件上限 5 GB（B2 单次 PUT 上限）
 const B2_PRESIGN_TTL = 1800; // 预签名上传链接有效期（秒）
 
@@ -1180,11 +1216,24 @@ async function handleUploads(request, env, user, path) {
   if (path === "/api/uploads") {
     if (request.method === "GET") {
       const { results } = await env.DB.prepare(
-        "SELECT id, filename, size, content_type, note, created_at FROM uploads WHERE user_id = ? ORDER BY id DESC LIMIT 100"
+        `SELECT u.id, u.filename, u.size, u.content_type, u.note, u.created_at, u.keep,
+                (SELECT r.status FROM requests r
+                  WHERE r.kind = 'keep_upload' AND r.ref_id = u.id
+                  ORDER BY r.id DESC LIMIT 1) AS keep_request_status
+           FROM uploads u
+          WHERE u.user_id = ?
+          ORDER BY u.id DESC LIMIT 100`
       )
         .bind(user.id)
         .all();
-      return json({ ok: true, uploads: results || [] });
+      const uploads = (results || []).map((r) => ({
+        ...r,
+        keep: r.keep ? 1 : 0,
+        expires_at: r.keep
+          ? null
+          : new Date(Date.parse(r.created_at) + UPLOAD_RETENTION_DAYS * 86400000).toISOString(),
+      }));
+      return json({ ok: true, uploads, retention_days: UPLOAD_RETENTION_DAYS });
     }
     if (request.method === "POST") {
       const cfg = getB2Config(env);
@@ -1267,6 +1316,46 @@ async function handleUploads(request, env, user, path) {
       return json({ ok: true, uploads: saved }, 201);
     }
     return bad("方法不允许", 405, "method_not_allowed");
+  }
+
+  // 申请长期保存（提交给管理员或超级管理员审批）
+  const km = path.match(/^\/api\/uploads\/(\d+)\/keep-request$/);
+  if (km) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const rec = await env.DB.prepare("SELECT * FROM uploads WHERE id = ?").bind(Number(km[1])).first();
+    if (!rec) return bad("文件不存在", 404, "not_found");
+    if (rec.user_id !== user.id && user.role !== "system" && user.role !== "admin") {
+      return bad("无权操作该文件", 403, "forbidden");
+    }
+    if (rec.keep) return bad("该文件已获长期保存");
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const reason = cleanStr(body?.reason, 500);
+    if (!reason) return bad("请填写长期保存的理由");
+    const pending = await env.DB.prepare(
+      "SELECT id FROM requests WHERE kind = 'keep_upload' AND ref_id = ? AND status = 'pending'"
+    )
+      .bind(rec.id)
+      .first();
+    if (pending) return bad("该文件已有待审批的长期保存申请，请耐心等待", 409, "already_pending");
+    const payload = { upload_id: rec.id, filename: rec.filename, size: rec.size };
+    const result = await env.DB.prepare(
+      "INSERT INTO requests (kind, title, body, payload, requested_by, status, created_at, ref_id) VALUES ('keep_upload', ?, ?, ?, ?, 'pending', ?, ?)"
+    )
+      .bind(
+        `长期保存申请：${rec.filename}`,
+        reason,
+        JSON.stringify(payload),
+        user.id,
+        new Date().toISOString(),
+        rec.id
+      )
+      .run();
+    return json({ ok: true, id: result.meta.last_row_id }, 201);
   }
 
   // 下载
@@ -1365,6 +1454,44 @@ async function handleUploads(request, env, user, path) {
   return bad("接口不存在", 404, "not_found");
 }
 
+// 定时清理：删除超过 15 天且未获长期保存批准的上传文件（B2 版本 / KV 分块 + D1 记录）
+async function cleanupExpiredUploads(env) {
+  const cutoff = new Date(Date.now() - UPLOAD_RETENTION_DAYS * 86400000).toISOString();
+  const { results } = await env.DB.prepare(
+    "SELECT id, object_key, chunks, storage, remote_id FROM uploads WHERE keep = 0 AND created_at < ? ORDER BY id ASC LIMIT 12"
+  )
+    .bind(cutoff)
+    .all();
+  const cfg = getB2Config(env);
+  let deleted = 0;
+  for (const rec of results || []) {
+    try {
+      if (rec.storage === "b2" || rec.remote_id) {
+        if (!cfg) {
+          console.error("cleanupExpiredUploads skipped (B2 not configured)", rec.id);
+          continue;
+        }
+        await b2PurgeKey(cfg, rec.object_key);
+      } else if (env.UPLOADS) {
+        for (let i = 0; i < (rec.chunks || 1); i++) {
+          await env.UPLOADS.delete(`${rec.object_key}.part${i}`);
+        }
+      }
+      const now = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM uploads WHERE id = ?").bind(rec.id),
+        env.DB.prepare(
+          "UPDATE requests SET status='rejected', decision_note=?, decided_at=? WHERE kind='keep_upload' AND ref_id = ? AND status='pending'"
+        ).bind("文件已到期自动删除", now, rec.id),
+      ]);
+      deleted += 1;
+    } catch (e) {
+      console.error("cleanupExpiredUploads failed", rec.id, e && e.message ? e.message : e);
+    }
+  }
+  return deleted;
+}
+
 async function route(request, env, url) {
   const path = url.pathname;
   const method = request.method;
@@ -1459,5 +1586,12 @@ export default {
       console.error("API error:", err && err.stack ? err.stack : err);
       return json({ ok: false, error: "internal_error", message: "服务器内部错误" }, 500);
     }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      cleanupExpiredUploads(env).catch((err) =>
+        console.error("scheduled cleanup error:", err && err.stack ? err.stack : err)
+      )
+    );
   },
 };

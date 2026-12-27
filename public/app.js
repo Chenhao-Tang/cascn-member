@@ -39,6 +39,7 @@ const STATUS_LABELS = {
 const REQUEST_KIND_LABELS = {
   high_target: "高级紧急目标请示",
   high_notice: "高级通知请示",
+  keep_upload: "数据长期保存申请",
 };
 
 const WPS_FORM_URL = "https://f.wps.cn/g/6UQjtXFt/";
@@ -236,7 +237,11 @@ const NAV_ITEMS = [
     label: "账号管理",
     visible: () => has("manage_accounts") || has("appoint_roles") || has("grant_perms"),
   },
-  { id: "approvals", label: "审批", visible: () => state.user.role === "system" },
+  {
+    id: "approvals",
+    label: "审批",
+    visible: () => state.user.role === "system" || state.user.role === "admin",
+  },
   { id: "settings", label: "首页设置", visible: () => has("edit_homepage") },
 ];
 
@@ -320,16 +325,35 @@ function putFileWithProgress(url, headers, file, onProgress) {
 }
 
 function uploadCard(u) {
+  const keepStatus = u.keep ? "keep" : u.keep_request_status || "";
+  let retention = "";
+  if (u.keep) {
+    retention = '<span class="badge badge-ok">已获长期保存</span>';
+  } else if (u.expires_at) {
+    retention = `<span class="badge badge-muted">保存至 ${esc(fmtTime(u.expires_at))}</span>`;
+  }
+  let keepHint = "";
+  if (keepStatus === "pending") {
+    keepHint = '<span class="badge badge-urgent">长期保存申请待审批</span>';
+  } else if (keepStatus === "rejected" && !u.keep) {
+    keepHint = '<span class="muted">长期保存申请被驳回，可重新申请</span>';
+  }
+  const canApply = !u.keep && keepStatus !== "pending";
   return `<article class="item-card" style="margin-top:10px">
     <div class="item-head">
       <h4>${esc(u.filename)}</h4>
       <div class="member-actions">
+        ${
+          canApply
+            ? `<button class="btn btn-small" type="button" data-keep-upload="${u.id}">申请长期保存</button>`
+            : ""
+        }
         <a class="btn btn-small" href="/api/uploads/${u.id}/download">下载</a>
         <button class="btn btn-small btn-danger" type="button" data-del-upload="${u.id}">删除</button>
       </div>
     </div>
     ${u.note ? `<p class="muted" style="margin-top:6px">备注：${esc(u.note)}</p>` : ""}
-    <p class="meta">${formatSize(u.size)} · ${fmtTime(u.created_at)}</p>
+    <p class="meta">${formatSize(u.size)} · ${fmtTime(u.created_at)} ${retention} ${keepHint}</p>
   </article>`;
 }
 
@@ -340,7 +364,7 @@ async function renderDashboard(root) {
     api("/api/notices"),
     api("/api/targets"),
     api("/api/settings"),
-    u.role === "system" ? api("/api/requests") : Promise.resolve({ ok: false, data: {} }),
+    u.role === "system" || u.role === "admin" ? api("/api/requests") : Promise.resolve({ ok: false, data: {} }),
     api("/api/uploads"),
   ]);
   const devices = devRes.data.devices || [];
@@ -349,7 +373,9 @@ async function renderDashboard(root) {
   const settings = settingsRes.data.settings || {};
   const uploads = uploadRes.data.uploads || [];
   const myTargets = targets.filter((t) => t.assigned_to === u.id && t.status !== "done");
-  const pendingReq = (reqRes.data.requests || []).filter((r) => r.status === "pending").length;
+  const pendingReq = (reqRes.data.requests || []).filter(
+    (r) => r.status === "pending" && (u.role === "system" || r.kind === "keep_upload")
+  ).length;
   const period = formatPeriod(settings, true);
 
   root.innerHTML = `
@@ -364,7 +390,7 @@ async function renderDashboard(root) {
       <div class="stat"><strong>${myTargets.length}</strong><span>分配给我的目标</span></div>
       <div class="stat"><strong>${uploads.length}</strong><span>我的上传</span></div>
       <div class="stat"><strong>${notices.length}</strong><span>通知公告</span></div>
-      ${u.role === "system" ? `<div class="stat"><strong>${pendingReq}</strong><span>待审批请示</span></div>` : ""}
+      ${u.role === "system" || u.role === "admin" ? `<div class="stat"><strong>${pendingReq}</strong><span>待审批请示</span></div>` : ""}
     </div>
 
     <section class="card">
@@ -381,7 +407,7 @@ async function renderDashboard(root) {
 
     <section class="card highlight">
       <h3>数据上传</h3>
-      <p class="muted">直接把观测数据文件上传到成员中心；支持一次选择多个文件，单个文件最大 5 GB。大文件直传云端存储，上传期间请保持页面打开。</p>
+      <p class="muted">直接把观测数据文件上传到成员中心；支持一次选择多个文件，单个文件最大 5 GB。大文件直传云端存储，上传期间请保持页面打开。数据默认只保存 15 天，到期自动删除；如需长期储存，请在下方文件列表中向管理员或超级管理员申请。</p>
       <form id="upload-form" class="stack" style="margin-top:8px">
         <label class="field"><span>选择文件</span><input id="upload-files" name="files" type="file" multiple /></label>
         <label class="field"><span>备注（可选）</span><input name="note" maxlength="500" placeholder="如：目标名称、观测日期、使用设备" /></label>
@@ -504,6 +530,27 @@ async function renderDashboard(root) {
         return;
       }
       toast("已删除", "ok");
+      await switchView("dashboard");
+    })
+  );
+
+  $$("[data-keep-upload]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      const reason = prompt("请填写需要长期保存的理由（如：重要观测数据、需长期归档等）：", "");
+      if (reason === null) return;
+      if (!reason.trim()) {
+        toast("请填写申请理由", "err");
+        return;
+      }
+      const r = await api(`/api/uploads/${b.dataset.keepUpload}/keep-request`, {
+        method: "POST",
+        body: { reason: reason.trim() },
+      });
+      if (!r.ok) {
+        toast(r.data.message || "申请失败", "err");
+        return;
+      }
+      toast("长期保存申请已提交，等待管理员或超级管理员审批", "ok");
       await switchView("dashboard");
     })
   );
@@ -717,7 +764,7 @@ async function renderTargets(root) {
     </section>
 
     <section class="card">
-      <h3>${u.role === "system" ? "请示记录" : "我的请示"}</h3>
+      <h3>${u.role === "system" || u.role === "admin" ? "请示记录" : "我的请示"}</h3>
       ${requests.length ? requests.map(requestCard).join("") : '<p class="empty">暂无请示记录。</p>'}
     </section>`;
 
@@ -1112,7 +1159,7 @@ async function renderAccounts(root) {
   );
 }
 
-/* ---------- 审批（system） ---------- */
+/* ---------- 审批（system / admin 的长期保存申请） ---------- */
 
 function approvalCard(r, showActions) {
   const kind = REQUEST_KIND_LABELS[r.kind] || r.kind;
@@ -1124,6 +1171,9 @@ function approvalCard(r, showActions) {
     if (p.ra || p.dec) parts.push(`RA ${esc(p.ra || "—")} · Dec ${esc(p.dec || "—")}`);
     if (p.suggested_username) parts.push(`建议分配：@${esc(p.suggested_username)}`);
     if (parts.length) extra.push(parts.join(" · "));
+  }
+  if (r.kind === "keep_upload" && (p.filename || p.upload_id)) {
+    extra.push(`关联文件：${esc(p.filename || "—")}${p.upload_id ? `（#${esc(p.upload_id)}）` : ""}`);
   }
   return `<article class="item-card" style="margin-top:10px">
     <div class="item-head">
@@ -1157,18 +1207,26 @@ async function decideRequest(id, action) {
 }
 
 async function renderApprovals(root) {
-  if (state.user.role !== "system") {
-    root.innerHTML = '<div class="empty">仅最高级用户可以访问审批。</div>';
+  const role = state.user.role;
+  if (role !== "system" && role !== "admin") {
+    root.innerHTML = '<div class="empty">仅管理员和最高级用户可以访问审批。</div>';
     return;
   }
   const { data } = await api("/api/requests");
-  const requests = data.requests || [];
+  const all = data.requests || [];
+  // 管理员只能审批“数据长期保存申请”，只展示该类；最高级用户查看全部请示
+  const requests = role === "system" ? all : all.filter((r) => r.kind === "keep_upload");
   const pending = requests.filter((r) => r.status === "pending");
   const done = requests.filter((r) => r.status !== "pending");
 
   root.innerHTML = `
     <section class="card highlight">
       <h3>待审批请示（${pending.length}）</h3>
+      ${
+        role === "system"
+          ? ""
+          : '<p class="muted" style="margin-top:6px">管理员可审批成员的数据长期保存申请；其他高级请示由最高级用户审批。</p>'
+      }
       ${pending.length ? pending.map((r) => approvalCard(r, true)).join("") : '<p class="empty">暂无待审批的请示。</p>'}
     </section>
     <section class="card">
