@@ -296,19 +296,42 @@ async function switchView(view) {
 
 /* ---------- 总览 ---------- */
 
+function formatSize(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${(v / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function uploadCard(u) {
+  return `<article class="item-card" style="margin-top:10px">
+    <div class="item-head">
+      <h4>${esc(u.filename)}</h4>
+      <div class="member-actions">
+        <a class="btn btn-small" href="/api/uploads/${u.id}/download">下载</a>
+        <button class="btn btn-small btn-danger" type="button" data-del-upload="${u.id}">删除</button>
+      </div>
+    </div>
+    ${u.note ? `<p class="muted" style="margin-top:6px">备注：${esc(u.note)}</p>` : ""}
+    <p class="meta">${formatSize(u.size)} · ${fmtTime(u.created_at)}</p>
+  </article>`;
+}
+
 async function renderDashboard(root) {
   const u = state.user;
-  const [devRes, noticeRes, targetRes, settingsRes, reqRes] = await Promise.all([
+  const [devRes, noticeRes, targetRes, settingsRes, reqRes, uploadRes] = await Promise.all([
     api("/api/devices"),
     api("/api/notices"),
     api("/api/targets"),
     api("/api/settings"),
     u.role === "system" ? api("/api/requests") : Promise.resolve({ ok: false, data: {} }),
+    api("/api/uploads"),
   ]);
   const devices = devRes.data.devices || [];
   const notices = noticeRes.data.notices || [];
   const targets = targetRes.data.targets || [];
   const settings = settingsRes.data.settings || {};
+  const uploads = uploadRes.data.uploads || [];
   const myTargets = targets.filter((t) => t.assigned_to === u.id && t.status !== "done");
   const pendingReq = (reqRes.data.requests || []).filter((r) => r.status === "pending").length;
   const period = formatPeriod(settings, true);
@@ -323,6 +346,7 @@ async function renderDashboard(root) {
     <div class="stat-grid">
       <div class="stat"><strong>${devices.length}</strong><span>我的设备</span></div>
       <div class="stat"><strong>${myTargets.length}</strong><span>分配给我的目标</span></div>
+      <div class="stat"><strong>${uploads.length}</strong><span>我的上传</span></div>
       <div class="stat"><strong>${notices.length}</strong><span>通知公告</span></div>
       ${u.role === "system" ? `<div class="stat"><strong>${pendingReq}</strong><span>待审批请示</span></div>` : ""}
     </div>
@@ -340,9 +364,22 @@ async function renderDashboard(root) {
     </section>
 
     <section class="card highlight">
-      <h3>观测数据提交</h3>
-      <p class="muted">观测完成后，请通过 WPS 表单《CASCN观测数据智能收集系统》提交观测原始文件与相关记录。</p>
-      <a class="btn btn-primary" href="${WPS_FORM_URL}" target="_blank" rel="noopener" style="margin-top:8px">打开收集表单</a>
+      <h3>数据上传</h3>
+      <p class="muted">直接把观测数据文件上传到成员中心；支持一次选择多个文件，单个 / 单次总计不超过 50 MB。</p>
+      <form id="upload-form" class="stack" style="margin-top:8px">
+        <label class="field"><span>选择文件</span><input id="upload-files" name="files" type="file" multiple /></label>
+        <label class="field"><span>备注（可选）</span><input name="note" maxlength="500" placeholder="如：目标名称、观测日期、使用设备" /></label>
+        <div class="member-actions">
+          <button class="btn btn-primary" type="submit" id="upload-btn">上传数据</button>
+          <span id="upload-hint" class="hint" role="status"></span>
+        </div>
+      </form>
+      <p class="muted" style="margin-top:8px">也可以通过 WPS 表单《CASCN观测数据智能收集系统》提交：<a href="${WPS_FORM_URL}" target="_blank" rel="noopener">打开收集表单</a></p>
+    </section>
+
+    <section class="card">
+      <h3>我的上传（${uploads.length}）</h3>
+      ${uploads.length ? uploads.map(uploadCard).join("") : '<p class="empty">还没有上传过数据。</p>'}
     </section>
 
     <section class="card">
@@ -357,6 +394,66 @@ async function renderDashboard(root) {
 
   $$("[data-go]", root).forEach((b) =>
     b.addEventListener("click", () => switchView(b.dataset.go))
+  );
+
+  const uploadForm = $("#upload-form", root);
+  if (uploadForm) {
+    uploadForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const input = $("#upload-files", root);
+      const hint = $("#upload-hint", root);
+      const btn = $("#upload-btn", root);
+      const files = input && input.files ? input.files : [];
+      if (!files.length) {
+        hint.textContent = "请先选择要上传的文件";
+        hint.className = "hint err";
+        return;
+      }
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f, f.name);
+      const noteInput = uploadForm.querySelector('input[name="note"]');
+      fd.append("note", noteInput ? noteInput.value : "");
+      btn.disabled = true;
+      hint.textContent = "上传中…";
+      hint.className = "hint";
+      let res;
+      let data = {};
+      try {
+        res = await fetch("/api/uploads", { method: "POST", credentials: "same-origin", body: fd });
+        data = await res.json().catch(() => ({}));
+      } catch (e) {
+        btn.disabled = false;
+        hint.textContent = "上传失败，请检查网络后重试";
+        hint.className = "hint err";
+        return;
+      }
+      btn.disabled = false;
+      if (!res.ok || data.ok === false) {
+        if (res.status === 401) {
+          state.user = null;
+          showAuth();
+          return;
+        }
+        hint.textContent = data.message || "上传失败";
+        hint.className = "hint err";
+        return;
+      }
+      toast(`已上传 ${data.uploads ? data.uploads.length : 1} 个文件`, "ok");
+      await switchView("dashboard");
+    });
+  }
+
+  $$("[data-del-upload]", root).forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm("确定删除这个上传文件？")) return;
+      const r = await api(`/api/uploads/${b.dataset.delUpload}`, { method: "DELETE" });
+      if (!r.ok) {
+        toast(r.data.message || "删除失败", "err");
+        return;
+      }
+      toast("已删除", "ok");
+      await switchView("dashboard");
+    })
   );
 }
 
@@ -757,8 +854,11 @@ async function renderAccounts(root) {
 
   const rows = members
     .map((m) => {
-      const privileged = m.role !== "system";
+      const isSystemRow = m.role === "system";
+      const privileged = !isSystemRow;
       const isSelf = m.id === u.id;
+      const canEditThisRow =
+        (privileged && (canAppoint || canGrant)) || (isSystemRow && canAppoint && isSelf);
       const extra = Array.isArray(m.extra_perms) ? m.extra_perms : [];
       return `<div class="member-row" style="flex-direction:column;align-items:stretch">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
@@ -778,25 +878,34 @@ async function renderAccounts(root) {
           </div>
         </div>
         ${
-          privileged && (canAppoint || canGrant)
+          canEditThisRow
             ? `<details class="manage-box">
-                <summary>角色 / 头衔 / 权限设置</summary>
+                <summary>${isSystemRow ? "头衔设置" : "角色 / 头衔 / 权限设置"}</summary>
                 <div class="manage-body">
                   ${
-                    canAppoint
-                      ? `<div class="form-row">
-                          <label class="field"><span>角色</span><select data-role-select="${m.id}">
-                            ${["member", "researcher", "admin"]
-                              .map((r) => `<option value="${r}" ${m.role === r ? "selected" : ""}>${ROLE_LABELS[r]}</option>`)
-                              .join("")}
-                          </select></label>
-                          <label class="field"><span>自定义头衔</span><input data-title-input="${m.id}" maxlength="40" value="${esc(m.title || "")}" placeholder="如：观测组组长" /></label>
-                        </div>
-                        <div><button class="btn btn-small" type="button" data-save-role="${m.id}">保存角色与头衔</button></div>`
+                    isSystemRow
+                      ? '<p class="muted" style="margin:0">最高级用户（system）的角色不可更改，可修改自定义头衔。</p>'
                       : ""
                   }
                   ${
-                    canGrant
+                    canAppoint
+                      ? `<div class="form-row">
+                          ${
+                            isSystemRow
+                              ? ""
+                              : `<label class="field"><span>角色</span><select data-role-select="${m.id}">
+                            ${["member", "researcher", "admin"]
+                              .map((r) => `<option value="${r}" ${m.role === r ? "selected" : ""}>${ROLE_LABELS[r]}</option>`)
+                              .join("")}
+                          </select></label>`
+                          }
+                          <label class="field"><span>自定义头衔</span><input data-title-input="${m.id}" maxlength="40" value="${esc(m.title || "")}" placeholder="如：观测组组长" /></label>
+                        </div>
+                        <div><button class="btn btn-small" type="button" data-save-role="${m.id}">${isSystemRow ? "保存头衔" : "保存角色与头衔"}</button></div>`
+                      : ""
+                  }
+                  ${
+                    canGrant && !isSystemRow
                       ? `<div>
                           <p class="muted" style="margin:0 0 6px">额外权限（角色默认权限之外）</p>
                           <div class="perm-grid">
@@ -894,19 +1003,36 @@ async function renderAccounts(root) {
     b.addEventListener("click", async () => {
       const id = b.dataset.saveRole;
       const row = b.closest(".member-row");
-      const role = row.querySelector(`[data-role-select="${id}"]`).value;
-      const title = row.querySelector(`[data-title-input="${id}"]`).value.trim();
-      const r1 = await api(`/api/system/users/${id}/role`, { method: "PUT", body: { role } });
-      if (!r1.ok) {
-        toast(r1.data.message || "保存角色失败", "err");
-        return;
+      const roleEl = row.querySelector(`[data-role-select="${id}"]`);
+      const titleEl = row.querySelector(`[data-title-input="${id}"]`);
+      if (roleEl) {
+        const r1 = await api(`/api/system/users/${id}/role`, {
+          method: "PUT",
+          body: { role: roleEl.value },
+        });
+        if (!r1.ok) {
+          toast(r1.data.message || "保存角色失败", "err");
+          return;
+        }
       }
-      const r2 = await api(`/api/system/users/${id}/title`, { method: "PUT", body: { title } });
-      if (!r2.ok) {
-        toast(r2.data.message || "保存头衔失败", "err");
-        return;
+      if (titleEl) {
+        const r2 = await api(`/api/system/users/${id}/title`, {
+          method: "PUT",
+          body: { title: titleEl.value.trim() },
+        });
+        if (!r2.ok) {
+          toast(r2.data.message || "保存头衔失败", "err");
+          return;
+        }
       }
-      toast("角色与头衔已保存", "ok");
+      if (Number(id) === state.user.id) {
+        const meRes = await api("/api/me");
+        if (meRes.ok && meRes.data.user) {
+          state.user = meRes.data.user;
+          renderUserChip();
+        }
+      }
+      toast(roleEl ? "角色与头衔已保存" : "头衔已保存", "ok");
       await switchView("accounts");
     })
   );
@@ -920,6 +1046,13 @@ async function renderAccounts(root) {
       if (!r.ok) {
         toast(r.data.message || "保存权限失败", "err");
         return;
+      }
+      if (Number(id) === state.user.id) {
+        const meRes = await api("/api/me");
+        if (meRes.ok && meRes.data.user) {
+          state.user = meRes.data.user;
+          renderUserChip();
+        }
       }
       toast("权限已保存", "ok");
       await switchView("accounts");

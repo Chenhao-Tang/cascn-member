@@ -772,9 +772,27 @@ async function handleAdmin(request, env, user, path) {
     if (!target) return bad("账号不存在", 404, "not_found");
     if (target.role === "system") return bad("不能删除最高级用户", 403, "forbidden");
     if (target.id === user.id) return bad("不能删除自己的账号", 400, "bad_request");
+    // 清理该成员上传的文件（KV 分块 + D1 记录）
+    try {
+      const { results: ups } = await env.DB.prepare(
+        "SELECT object_key, chunks FROM uploads WHERE user_id = ?"
+      )
+        .bind(id)
+        .all();
+      if (env.UPLOADS) {
+        for (const up of ups || []) {
+          for (let i = 0; i < (up.chunks || 1); i++) {
+            await env.UPLOADS.delete(`${up.object_key}.part${i}`);
+          }
+        }
+      }
+    } catch (e) {
+      /* 清理失败不阻塞账号删除 */
+    }
     await env.DB.batch([
       env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id),
       env.DB.prepare("DELETE FROM devices WHERE user_id = ?").bind(id),
+      env.DB.prepare("DELETE FROM uploads WHERE user_id = ?").bind(id),
       env.DB.prepare("DELETE FROM messages WHERE sender_id = ? OR recipient_id = ?").bind(id, id),
       env.DB.prepare("UPDATE targets SET assigned_to = NULL WHERE assigned_to = ?").bind(id),
       env.DB.prepare("DELETE FROM users WHERE id = ?").bind(id),
@@ -858,7 +876,12 @@ async function handleSystem(request, env, user, path, url) {
     if (!can(user, permNeeded)) return bad("没有该权限", 403, "forbidden");
     const target = await findUserById(env, id);
     if (!target) return bad("账号不存在", 404, "not_found");
-    if (target.role === "system") return bad("不能修改最高级用户的角色/权限", 403, "forbidden");
+    if (target.role === "system") {
+      // 最高级用户：仅允许本人修改自己的自定义头衔；角色与权限不可修改
+      if (field !== "title" || user.role !== "system" || target.id !== user.id) {
+        return bad("不能修改最高级用户的角色/权限", 403, "forbidden");
+      }
+    }
     let body;
     try {
       body = await request.json();
@@ -885,6 +908,146 @@ async function handleSystem(request, env, user, path, url) {
         .run();
       return json({ ok: true, perms });
     }
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+// ---------- 数据上传（KV 分块存储） ----------
+
+const UPLOAD_CHUNK_SIZE = 20 * 1024 * 1024; // 单块 20 MB（KV 单值上限 25 MB）
+const UPLOAD_MAX_TOTAL = 50 * 1024 * 1024; // 单次上传总计 50 MB
+const UPLOAD_MAX_FILES = 10;
+
+function sanitizeFilename(name) {
+  let base = String(name || "file").split(/[\\/]/).pop() || "file";
+  base = base.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120) || "file";
+  return base;
+}
+
+async function handleUploads(request, env, user, path) {
+  if (path === "/api/uploads") {
+    if (request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        "SELECT id, filename, size, content_type, note, created_at FROM uploads WHERE user_id = ? ORDER BY id DESC LIMIT 100"
+      )
+        .bind(user.id)
+        .all();
+      return json({ ok: true, uploads: results || [] });
+    }
+    if (request.method === "POST") {
+      if (!env.UPLOADS) return bad("上传存储服务未配置", 503, "storage_not_configured");
+      const ct = (request.headers.get("content-type") || "").toLowerCase();
+      if (!ct.startsWith("multipart/form-data")) return bad("请使用表单上传文件");
+      let form;
+      try {
+        form = await request.formData();
+      } catch {
+        return bad("上传数据解析失败");
+      }
+      const files = [...form.getAll("files"), ...form.getAll("file")].filter(
+        (f) => f && typeof f === "object" && typeof f.arrayBuffer === "function" && f.name
+      );
+      if (!files.length) return bad("请选择要上传的文件");
+      if (files.length > UPLOAD_MAX_FILES) return bad(`一次最多上传 ${UPLOAD_MAX_FILES} 个文件`);
+      const note = cleanStr(form.get("note"), 500);
+      let total = 0;
+      for (const f of files) total += f.size || 0;
+      if (total <= 0) return bad("上传的文件为空");
+      if (total > UPLOAD_MAX_TOTAL) return bad("单次上传总大小不能超过 50 MB");
+
+      const saved = [];
+      const now = new Date().toISOString();
+      for (const f of files) {
+        if (!f.size) continue;
+        const filename = sanitizeFilename(f.name);
+        const key = `uploads/u${user.id}/${Date.now()}-${bytesToHex(
+          crypto.getRandomValues(new Uint8Array(6))
+        )}-${filename}`;
+        const buf = new Uint8Array(await f.arrayBuffer());
+        const chunkCount = Math.max(1, Math.ceil(buf.length / UPLOAD_CHUNK_SIZE));
+        for (let i = 0; i < chunkCount; i++) {
+          const part = buf.slice(i * UPLOAD_CHUNK_SIZE, (i + 1) * UPLOAD_CHUNK_SIZE);
+          await env.UPLOADS.put(`${key}.part${i}`, part.buffer, {
+            metadata: { userId: user.id, filename, part: i },
+          });
+        }
+        const contentType = f.type || "application/octet-stream";
+        const result = await env.DB.prepare(
+          "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+          .bind(user.id, key, filename, buf.length, contentType, chunkCount, note, now)
+          .run();
+        saved.push({
+          id: result.meta.last_row_id,
+          filename,
+          size: buf.length,
+          content_type: contentType,
+          note,
+          created_at: now,
+        });
+      }
+      if (!saved.length) return bad("上传的文件为空");
+      return json({ ok: true, uploads: saved }, 201);
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+
+  // 下载
+  const dm = path.match(/^\/api\/uploads\/(\d+)\/download$/);
+  if (dm) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const rec = await env.DB.prepare("SELECT * FROM uploads WHERE id = ?").bind(Number(dm[1])).first();
+    if (!rec) return bad("文件不存在", 404, "not_found");
+    if (rec.user_id !== user.id && user.role !== "system") {
+      return bad("无权访问该文件", 403, "forbidden");
+    }
+    if (!env.UPLOADS) return bad("上传存储服务未配置", 503, "storage_not_configured");
+    const totalChunks = rec.chunks || 1;
+    let idx = 0;
+    const stream = new ReadableStream({
+      async pull(controller) {
+        if (idx >= totalChunks) {
+          controller.close();
+          return;
+        }
+        const ab = await env.UPLOADS.get(`${rec.object_key}.part${idx}`, "arrayBuffer");
+        idx += 1;
+        if (!ab) {
+          controller.error(new Error("missing upload chunk"));
+          return;
+        }
+        controller.enqueue(new Uint8Array(ab));
+      },
+    });
+    const headers = new Headers();
+    headers.set("Content-Type", rec.content_type || "application/octet-stream");
+    headers.set("Content-Length", String(rec.size || 0));
+    headers.set(
+      "Content-Disposition",
+      `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(rec.filename)}`
+    );
+    headers.set("Cache-Control", "private, no-store");
+    return new Response(stream, { status: 200, headers });
+  }
+
+  // 删除
+  const m = path.match(/^\/api\/uploads\/(\d+)$/);
+  if (m) {
+    if (request.method !== "DELETE") return bad("方法不允许", 405, "method_not_allowed");
+    const rec = await env.DB.prepare("SELECT * FROM uploads WHERE id = ?").bind(Number(m[1])).first();
+    if (!rec) return bad("文件不存在", 404, "not_found");
+    if (rec.user_id !== user.id && user.role !== "system") {
+      return bad("无权删除该文件", 403, "forbidden");
+    }
+    const totalChunks = rec.chunks || 1;
+    if (env.UPLOADS) {
+      for (let i = 0; i < totalChunks; i++) {
+        await env.UPLOADS.delete(`${rec.object_key}.part${i}`);
+      }
+    }
+    await env.DB.prepare("DELETE FROM uploads WHERE id = ?").bind(rec.id).run();
+    return json({ ok: true });
   }
 
   return bad("接口不存在", 404, "not_found");
@@ -945,6 +1108,9 @@ async function route(request, env, url) {
 
   if (path === "/api/devices" || path.startsWith("/api/devices/")) {
     return handleDevices(request, env, user, path);
+  }
+  if (path === "/api/uploads" || path.startsWith("/api/uploads/")) {
+    return handleUploads(request, env, user, path);
   }
   if (path === "/api/targets" || path === "/api/targets/auto") {
     return handleTargets(request, env, user, path);
