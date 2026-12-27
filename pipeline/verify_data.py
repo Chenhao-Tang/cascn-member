@@ -3003,7 +3003,8 @@ def find_candidates_v13(S_sigma, wcs, stars, exclude_mask=None, max_out=10):
     return out
 
 def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask,
-                            star_list, galaxy_alpha=None, max_stars=140, fit_mask=None):
+                            star_list, galaxy_alpha=None, max_stars=140, fit_mask=None,
+                            sigma_r=0.0, flux_ratio=None):
     """Alard-Lupton / HOTPANTS 风格 PSF 匹配相减（空间常数高斯核基底）。
 
     用未饱和 Gaia 星戳的最小二乘拟合非负高斯核线性组合 K=sum c_i G_i，
@@ -3111,10 +3112,24 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
             break
     if not np.isfinite(coef).all() or float(coef.sum()) <= 0:
         return None, None, {"applied": False, "reason": "invalid kernel coefficients"}
-    matched = np.zeros((h, w), dtype=np.float32)
-    for c, b in zip(coef, basis):
-        if c != 0:
-            matched += np.float32(c) * b
+    # 若 NNLS 只选 delta（核卷积退化），回退到按实测 PSF 宽度的解析高斯匹配：
+    # sigma_match = sqrt(sigma_s^2 - sigma_r^2)，整体流量缩放用 flux_ratio。
+    analytic_fallback = False
+    if float(np.sum(coef[1:])) < 0.01 * max(float(np.sum(coef)), 1e-9):
+        if sigma_r > 0 and flux_ratio is not None and sigma_s > sigma_r:
+            sig_match = math.sqrt(max(sigma_s ** 2 - sigma_r ** 2, 0.05 ** 2))
+            matched = (float(flux_ratio) * ndimage.gaussian_filter(
+                ref, float(sig_match), mode="nearest")).astype(np.float32)
+            analytic_fallback = True
+            coef_for_diag = [float(flux_ratio)] + [0.0] * (len(coef) - 1)
+            kernel_flux_sum = float(flux_ratio)
+    if not analytic_fallback:
+        matched = np.zeros((h, w), dtype=np.float32)
+        for c, b in zip(coef, basis):
+            if c != 0:
+                matched += np.float32(c) * b
+        coef_for_diag = [float(x) for x in coef]
+        kernel_flux_sum = float(coef.sum())
     del basis
     residual = sci - matched
     D = np.where(np.asarray(filled_mask, dtype=bool), 0.0, residual).astype(np.float32)
@@ -3140,8 +3155,9 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
         "n_training_pixels": int(A.shape[0]),
         "training_source": "science_peaks",
         "kernel_sigmas": [float(x) for x in sigmas],
-        "kernel_coef": [float(x) for x in coef],
-        "kernel_flux_sum": float(coef.sum()),
+        "kernel_coef": coef_for_diag,
+        "kernel_flux_sum": float(kernel_flux_sum),
+        "analytic_fallback": bool(analytic_fallback),
         "noise_science": float(noise_sci),
         "matched_filter_mad": float(mad_m),
         "s_p001": float(np.percentile(sv, 0.1)) if sv.size else 0.0,
@@ -3557,6 +3573,7 @@ def process_file(path, job, session=None, cache=None):
         S_pm, D_pm, pm_diag = psf_match_subtract_v14(
             sci_bg, ref_bg, sigma_s, fill_mask, zogy_mask, comb_mask,
             gaia_pt_sources, galaxy_alpha=galaxy_alpha, fit_mask=fit_bad,
+            sigma_r=sigma_r, flux_ratio=flux_ratio,
         )
     except Exception as e:
         S_pm = None
@@ -3566,7 +3583,9 @@ def process_file(path, job, session=None, cache=None):
             f"PSF-match subtraction: p0.1={pm_diag['s_p001']:.1f} p99.9={pm_diag['s_p999']:.1f} "
             f"|S|>5 frac={pm_diag['s_abs_gt5_frac'] * 100:.3f}% "
             f"kernel_flux_sum={pm_diag['kernel_flux_sum']:.2f} "
-            f"stars={pm_diag['n_training_stars']} coef={[round(x, 3) for x in pm_diag['kernel_coef']]}"
+            f"stars={pm_diag['n_training_stars']} mode="
+            f"{'analytic_gaussian' if pm_diag.get('analytic_fallback') else 'nnls_kernel'} "
+            f"coef={[round(x, 3) for x in pm_diag['kernel_coef']]}"
         )
     else:
         log(f"PSF-match subtraction unavailable: {pm_diag}")
