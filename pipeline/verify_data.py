@@ -910,6 +910,8 @@ def _fetch_hips_template(session, hips, params, width, height, label, attempts=2
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
             log(f"template {label} attempt {attempt + 1}/{attempts} failed after {time.time() - _T0:.1f}s: {last[:160]}")
+            if "无有效覆盖" in last or "无有效像素" in last:
+                break
         if attempt + 1 < attempts:
             time.sleep(1.5 + attempt * 2.0)
     raise RuntimeError(last or "未知错误")
@@ -1503,7 +1505,8 @@ def _fit_background_surface(arr, good_mask=None, degree=2):
             sel = block[gm & np.isfinite(block)]
             if sel.size < max(24, int(0.12 * max(1, gm.size))):
                 continue
-            q = float(np.percentile(sel, 35.0))
+            # 用块中位数：对零均值噪声模板无偏，对正天空背景也稳健；星系亮块靠后续 clip 剔除
+            q = float(np.median(sel))
             if not np.isfinite(q):
                 continue
             xc.append((x0 + x1 - 1) / 2.0)
@@ -1572,10 +1575,9 @@ def repair_template_holes(raw):
     """修复 HiPS 模板的零值/NaN 孔洞，避免后续 FFT 出现 Gibbs 振铃。"""
     arr = np.asarray(raw, dtype=float).copy()
     finite = np.isfinite(arr)
-    pos = arr[finite & (arr > 0)]
-    invalid = ~finite
-    if pos.size >= max(64, int(0.25 * max(1, int(finite.sum())))):
-        invalid |= arr <= 0
+    # HiPS 模板通常已经做过天空扣除，背景噪声在 0 附近对称分布，约一半像素为负值；
+    # 绝不能把 <=0 当作孔洞。HiPS 的无数据孔洞表现为 NaN 或精确的 0。
+    invalid = (~finite) | (arr == 0.0)
     if not invalid.any():
         return arr, invalid
     if (~invalid).sum() < 16:
