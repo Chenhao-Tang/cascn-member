@@ -134,6 +134,7 @@ function setAuthHint(text, kind = "") {
 }
 
 function showAuth() {
+  stopChatPolling();
   $("#app-view").hidden = true;
   $("#auth-view").hidden = false;
   $("#user-chip").hidden = true;
@@ -287,6 +288,7 @@ const VIEW_RENDERERS = {
 };
 
 async function switchView(view) {
+  stopChatPolling();
   state.view = view;
   $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const root = $("#view-root");
@@ -811,58 +813,382 @@ async function renderTargets(root) {
   }
 }
 
-/* ---------- 消息 ---------- */
+/* ---------- 消息（微信式对话） ---------- */
 
-function messageCard(m) {
-  const mine = m.sender_id === state.user.id;
-  const sender = `${esc(m.sender_name || m.sender_username || "—")}${mine ? "（我）" : ""}`;
-  const isBroadcast = m.recipient_id === null || m.recipient_id === undefined;
-  const recipient = isBroadcast
-    ? '<span class="badge badge-low">群发 · 全体成员</span>'
-    : `→ ${esc(m.recipient_name || m.recipient_username || "—")}`;
-  return `<article class="item-card msg-card ${mine ? "mine" : ""}" style="margin-top:10px">
-    <div class="msg-head">${sender} ${recipient}</div>
-    <div class="msg-body">${esc(m.body).replace(/\n/g, "<br>")}</div>
-    <p class="meta">${fmtTime(m.created_at)}</p>
-  </article>`;
+let chatPollTimer = null;
+const CHAT_GROUP_KEY = "group";
+
+function stopChatPolling() {
+  if (chatPollTimer) {
+    clearInterval(chatPollTimer);
+    chatPollTimer = null;
+  }
+}
+
+function chatConvKey(m, meId) {
+  if (m.recipient_id === null || m.recipient_id === undefined) return CHAT_GROUP_KEY;
+  const otherId = m.sender_id === meId ? m.recipient_id : m.sender_id;
+  return `u:${otherId}`;
+}
+
+function parseMsgDate(v) {
+  const d = new Date(v);
+  return isNaN(d) ? null : d;
+}
+
+function sameLocalDay(a, b) {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function chatClock(d) {
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function fmtChatListTime(v) {
+  const d = parseMsgDate(v);
+  if (!d) return "";
+  const now = new Date();
+  if (sameLocalDay(d, now)) return chatClock(d);
+  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameLocalDay(d, yest)) return "昨天";
+  const diff = now.getTime() - d.getTime();
+  if (diff >= 0 && diff < 6 * 86400000) {
+    return ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
+  }
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function fmtChatSepTime(v) {
+  const d = parseMsgDate(v);
+  if (!d) return "";
+  const now = new Date();
+  if (sameLocalDay(d, now)) return chatClock(d);
+  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameLocalDay(d, yest)) return `昨天 ${chatClock(d)}`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${chatClock(d)}`;
+  }
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${chatClock(d)}`;
+}
+
+function chatReadStorageKey() {
+  return `cascn_chat_read_${state.user ? state.user.id : 0}`;
+}
+function chatReadMap() {
+  try {
+    const raw = localStorage.getItem(chatReadStorageKey());
+    const map = raw ? JSON.parse(raw) : {};
+    return map && typeof map === "object" ? map : {};
+  } catch {
+    return {};
+  }
+}
+function markChatRead(conv) {
+  if (!conv || !conv.last) return;
+  const map = chatReadMap();
+  if ((Number(map[conv.key]) || 0) >= conv.last.id) return;
+  map[conv.key] = conv.last.id;
+  try {
+    localStorage.setItem(chatReadStorageKey(), JSON.stringify(map));
+  } catch {
+    /* 无痕模式等忽略 */
+  }
+}
+function chatUnread(conv) {
+  const readId = Number(chatReadMap()[conv.key] || 0);
+  return conv.list.filter((m) => m.sender_id !== state.user.id && m.id > readId).length;
+}
+
+function buildChatConversations(messages, members, meId) {
+  const map = new Map();
+  map.set(CHAT_GROUP_KEY, {
+    key: CHAT_GROUP_KEY,
+    name: "全体成员",
+    sub: "群发 · 所有成员可见",
+    isGroup: true,
+    avatar: "群",
+    tone: "group",
+    member: null,
+    list: [],
+    last: null,
+  });
+  for (const m of members) {
+    if (m.id === meId) continue;
+    const display = m.display_name || m.username;
+    map.set(`u:${m.id}`, {
+      key: `u:${m.id}`,
+      name: display,
+      sub: `@${m.username}${m.title ? ` · ${m.title}` : ""}`,
+      isGroup: false,
+      avatar: String(display || "?").trim().slice(0, 1).toUpperCase(),
+      tone: `t${Number(m.id) % 6}`,
+      member: m,
+      list: [],
+      last: null,
+    });
+  }
+  const sorted = [...messages].sort((a, b) => a.id - b.id);
+  for (const m of sorted) {
+    const key = chatConvKey(m, meId);
+    let conv = map.get(key);
+    if (!conv) {
+      const otherId = m.sender_id === meId ? m.recipient_id : m.sender_id;
+      const name =
+        m.sender_id === meId
+          ? m.recipient_name || m.recipient_username || `成员 #${otherId}`
+          : m.sender_name || m.sender_username || `成员 #${otherId}`;
+      conv = {
+        key,
+        name,
+        sub: otherId ? `成员 #${otherId}` : "",
+        isGroup: false,
+        avatar: String(name || "?").trim().slice(0, 1).toUpperCase(),
+        tone: `t${(Number(otherId) || 0) % 6}`,
+        member: null,
+        list: [],
+        last: null,
+      };
+      map.set(key, conv);
+    }
+    conv.list.push(m);
+    conv.last = m;
+  }
+  const arr = [...map.values()];
+  arr.sort((a, b) => {
+    const ai = a.last ? a.last.id : 0;
+    const bi = b.last ? b.last.id : 0;
+    if (ai !== bi) return bi - ai;
+    if (a.key === CHAT_GROUP_KEY) return -1;
+    if (b.key === CHAT_GROUP_KEY) return 1;
+    return String(a.name).localeCompare(String(b.name), "zh");
+  });
+  return arr;
 }
 
 async function renderMessages(root) {
   const [mRes, memRes] = await Promise.all([api("/api/messages"), api("/api/members")]);
-  const messages = mRes.data.messages || [];
-  const members = (memRes.data.members || []).filter((m) => m.id !== state.user.id);
-  const options =
-    '<option value="all">全体成员（群发）</option>' +
-    members
-      .map((m) => `<option value="${esc(m.username)}">${esc(m.display_name || m.username)} (@${esc(m.username)})</option>`)
-      .join("");
+  if (!mRes.ok) {
+    root.innerHTML = '<div class="empty">消息加载失败，请刷新重试。</div>';
+    return;
+  }
+  const members = memRes.data.members || [];
+  let messages = mRes.data.messages || [];
+  let convs = [];
+  let activeKey = state.chatActiveKey || CHAT_GROUP_KEY;
 
   root.innerHTML = `
-    <section class="card">
-      <h3>发送消息</h3>
-      <form id="message-form" class="stack" style="margin-top:8px">
-        <label class="field"><span>收件人</span><select name="to">${options}</select></label>
-        <label class="field"><span>内容</span><textarea name="body" required maxlength="1000" placeholder="输入消息内容…"></textarea></label>
-        <button class="btn btn-primary" type="submit">发送</button>
-      </form>
-    </section>
-
-    <section class="card">
-      <h3>消息记录（${messages.length}）</h3>
-      ${messages.length ? messages.map(messageCard).join("") : '<p class="empty">还没有消息，发一条试试。</p>'}
+    <section class="chat-shell" id="chat-shell">
+      <aside class="chat-sidebar">
+        <div class="chat-sidebar-head">
+          <h3>消息</h3>
+          <p class="muted chat-side-sub">私聊与全体成员群发</p>
+        </div>
+        <div class="chat-conv-list" id="chat-conv-list"></div>
+      </aside>
+      <section class="chat-main">
+        <header class="chat-head">
+          <button type="button" class="chat-back" id="chat-back" aria-label="返回会话列表">‹</button>
+          <div class="chat-head-text">
+            <strong id="chat-title"></strong>
+            <span id="chat-sub" class="muted"></span>
+          </div>
+        </header>
+        <div class="chat-messages" id="chat-messages"></div>
+        <form class="chat-input-bar" id="chat-form">
+          <textarea id="chat-input" rows="1" maxlength="1000" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）" aria-label="消息内容"></textarea>
+          <button class="btn btn-primary chat-send-btn" type="submit" id="chat-send-btn">发送</button>
+        </form>
+      </section>
     </section>`;
 
-  $("#message-form", root).addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const body = Object.fromEntries(new FormData(ev.target).entries());
-    const r = await api("/api/messages", { method: "POST", body });
-    if (!r.ok) {
-      toast(r.data.message || "发送失败", "err");
+  const shell = $("#chat-shell", root);
+  const listEl = $("#chat-conv-list", root);
+  const msgBox = $("#chat-messages", root);
+  const input = $("#chat-input", root);
+  const sendForm = $("#chat-form", root);
+  const sendBtn = $("#chat-send-btn", root);
+
+  const isMobile = () => window.matchMedia("(max-width: 760px)").matches;
+  const chatVisible = () => !isMobile() || shell.classList.contains("chat-open");
+
+  function renderConvList() {
+    listEl.innerHTML = convs
+      .map((conv) => {
+        const last = conv.last;
+        let preview = "暂无消息";
+        if (last) {
+          const mine = last.sender_id === state.user.id;
+          const text = String(last.body || "").replace(/\s+/g, " ").trim();
+          if (mine) preview = `我：${text}`;
+          else if (conv.isGroup) preview = `${last.sender_name || last.sender_username || "成员"}：${text}`;
+          else preview = text;
+        }
+        const unread = chatUnread(conv);
+        const timeText = last ? fmtChatListTime(last.created_at) : "";
+        return `<button type="button" class="conv-item ${conv.key === activeKey ? "active" : ""}" data-conv="${esc(conv.key)}">
+          <div class="chat-avatar conv-avatar avatar-${esc(conv.tone)}">${esc(conv.avatar)}</div>
+          <div class="conv-body">
+            <div class="conv-top"><span class="conv-name">${esc(conv.name)}</span><span class="conv-time">${esc(timeText)}</span></div>
+            <div class="conv-bottom">
+              <span class="conv-preview">${esc(preview)}</span>
+              ${unread ? `<span class="conv-unread">${unread > 99 ? "99+" : unread}</span>` : ""}
+            </div>
+          </div>
+        </button>`;
+      })
+      .join("");
+    $$("[data-conv]", listEl).forEach((btn) =>
+      btn.addEventListener("click", () => openConv(btn.dataset.conv, true))
+    );
+  }
+
+  function renderChatMessages(forceBottom) {
+    const conv = convs.find((c) => c.key === activeKey);
+    $("#chat-title", root).textContent = conv ? conv.name : "消息";
+    $("#chat-sub", root).textContent = conv ? conv.sub || "" : "";
+    if (!conv) {
+      msgBox.innerHTML = "";
       return;
     }
-    toast("消息已发送", "ok");
-    await switchView("messages");
+    const nearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 90;
+    let html = "";
+    if (!conv.list.length) {
+      html = `<div class="chat-empty">
+        <div class="chat-empty-icon">💬</div>
+        <p>${conv.isGroup ? "还没有群发消息，发一条消息通知大家吧" : `还没有和 ${esc(conv.name)} 的聊天记录，发条消息打个招呼吧`}</p>
+      </div>`;
+    } else {
+      let prevDate = null;
+      for (const m of conv.list) {
+        const mine = m.sender_id === state.user.id;
+        const d = parseMsgDate(m.created_at);
+        if (!prevDate || !d || d.getTime() - prevDate.getTime() > 5 * 60 * 1000) {
+          html += `<div class="chat-time-sep">${esc(fmtChatSepTime(m.created_at))}</div>`;
+        }
+        if (d) prevDate = d;
+        const senderName = mine
+          ? state.user.display_name || state.user.username
+          : m.sender_name || m.sender_username || "成员";
+        const senderId = mine ? state.user.id : m.sender_id;
+        const initial = String(senderName || "?").trim().slice(0, 1).toUpperCase();
+        const showName = conv.isGroup && !mine;
+        html += `<div class="chat-row ${mine ? "mine" : ""}">
+          <div class="chat-avatar avatar-t${Number(senderId) % 6}" title="${esc(senderName)}">${esc(initial)}</div>
+          <div class="chat-bubble-wrap">
+            ${showName ? `<div class="chat-sender-name">${esc(senderName)}</div>` : ""}
+            <div class="chat-bubble">${esc(m.body).replace(/\n/g, "<br>")}</div>
+          </div>
+        </div>`;
+      }
+    }
+    msgBox.innerHTML = html;
+    if (forceBottom || nearBottom) msgBox.scrollTop = msgBox.scrollHeight;
+  }
+
+  function applyMessages(nextMessages, scrollBottom) {
+    messages = nextMessages;
+    convs = buildChatConversations(messages, members, state.user.id);
+    if (!convs.some((c) => c.key === activeKey)) activeKey = CHAT_GROUP_KEY;
+    const activeConv = convs.find((c) => c.key === activeKey);
+    if (activeConv && chatVisible()) markChatRead(activeConv);
+    renderConvList();
+    renderChatMessages(!!scrollBottom);
+  }
+
+  function openConv(key, focus) {
+    if (!convs.some((c) => c.key === key)) return;
+    activeKey = key;
+    state.chatActiveKey = key;
+    shell.classList.add("chat-open");
+    applyMessages(messages, true);
+    if (focus && !isMobile() && input) input.focus();
+  }
+
+  async function reloadMessages(scrollBottom) {
+    const res = await api("/api/messages");
+    if (!res.ok) return;
+    applyMessages(res.data.messages || [], scrollBottom);
+  }
+
+  $("#chat-back", root).addEventListener("click", () => {
+    shell.classList.remove("chat-open");
+    renderConvList();
   });
+
+  input.addEventListener("input", () => {
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 110)}px`;
+  });
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      if (typeof sendForm.requestSubmit === "function") sendForm.requestSubmit();
+      else sendForm.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  });
+
+  sendForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const conv = convs.find((c) => c.key === activeKey);
+    if (!conv) return;
+    const text = input.value.replace(/\r\n/g, "\n").trim();
+    if (!text) {
+      toast("消息内容不能为空", "err");
+      input.focus();
+      return;
+    }
+    const to = conv.isGroup ? "all" : conv.member ? conv.member.username : "";
+    if (!to) {
+      toast("无法确定收件人", "err");
+      return;
+    }
+    sendBtn.disabled = true;
+    try {
+      const r = await api("/api/messages", { method: "POST", body: { to, body: text } });
+      if (!r.ok) {
+        toast(r.data.message || "发送失败", "err");
+        return;
+      }
+      input.value = "";
+      input.style.height = "auto";
+      await reloadMessages(true);
+      if (!isMobile()) input.focus();
+    } finally {
+      sendBtn.disabled = false;
+    }
+  });
+
+  // 首次渲染：桌面端默认打开会话，移动端先显示会话列表
+  convs = buildChatConversations(messages, members, state.user.id);
+  if (!convs.some((c) => c.key === activeKey)) activeKey = CHAT_GROUP_KEY;
+  state.chatActiveKey = activeKey;
+  applyMessages(messages, true);
+
+  // 轮询新消息：只在消息页且页面可见时刷新，离开页面自动停止
+  stopChatPolling();
+  let lastSig = messages
+    .map((m) => `${m.id}:${m.sender_id}:${m.recipient_id ?? ""}:${m.body}`)
+    .join("|");
+  chatPollTimer = setInterval(async () => {
+    if (state.view !== "messages" || document.hidden) return;
+    try {
+      const res = await api("/api/messages");
+      if (!res.ok) return;
+      const next = res.data.messages || [];
+      const sig = next
+        .map((m) => `${m.id}:${m.sender_id}:${m.recipient_id ?? ""}:${m.body}`)
+        .join("|");
+      if (sig === lastSig) return;
+      lastSig = sig;
+      applyMessages(next, false);
+    } catch {
+      /* 网络抖动忽略，下个周期再试 */
+    }
+  }, 6000);
 }
 
 /* ---------- 通知 ---------- */
