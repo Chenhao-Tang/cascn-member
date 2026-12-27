@@ -3003,7 +3003,7 @@ def find_candidates_v13(S_sigma, wcs, stars, exclude_mask=None, max_out=10):
     return out
 
 def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask,
-                            star_list, galaxy_alpha=None, max_stars=140):
+                            star_list, galaxy_alpha=None, max_stars=140, fit_mask=None):
     """Alard-Lupton / HOTPANTS 风格 PSF 匹配相减（空间常数高斯核基底）。
 
     用未饱和 Gaia 星戳的最小二乘拟合非负高斯核线性组合 K=sum c_i G_i，
@@ -3022,7 +3022,7 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
         else:
             basis.append(ndimage.gaussian_filter(ref, float(sig), mode="nearest").astype(np.float32))
     # 训练像素：未饱和、有效、避开星系核/孔洞的 Gaia 星点 21x21 分钟
-    good_fit = ~np.asarray(filled_mask, dtype=bool)
+    good_fit = ~np.asarray(fit_mask if fit_mask is not None else filled_mask, dtype=bool)
     rows_idx = []
     r = 10
     used = 0
@@ -3501,9 +3501,14 @@ def process_file(path, job, session=None, cache=None):
     )
     # 对照：PSF 匹配相减（Alard-Lupton/HOTPANTS 风格核卷积）
     try:
+        fit_bad = (
+            np.asarray(sci_invalid, dtype=bool)
+            | np.asarray(ref_mask_src, dtype=bool)
+            | np.asarray(galaxy_mask, dtype=bool)
+        )
         S_pm, D_pm, pm_diag = psf_match_subtract_v14(
             sci_bg, ref_bg, sigma_s, fill_mask, zogy_mask, comb_mask,
-            gaia_pt_sources, galaxy_alpha=galaxy_alpha,
+            gaia_pt_sources, galaxy_alpha=galaxy_alpha, fit_mask=fit_bad,
         )
     except Exception as e:
         S_pm = None
