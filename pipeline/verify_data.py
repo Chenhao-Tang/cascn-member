@@ -1319,6 +1319,138 @@ def refine_gaia_point_sources(image, wcs, stars, h, w, mag_lo=13.0, mag_hi=16.8,
     return out, offsets
 
 
+def _poly_design(x, y, order, h, w):
+    u = (np.asarray(x, dtype=float) - w / 2.0) / max(w / 2.0, 1.0)
+    v = (np.asarray(y, dtype=float) - h / 2.0) / max(h / 2.0, 1.0)
+    cols = []
+    for total in range(order + 1):
+        for a in range(total + 1):
+            b = total - a
+            cols.append((u ** a) * (v ** b))
+    return np.stack(cols, axis=1)
+
+
+def correct_reference_distortion(sci, ref, mask_ref, star_list, max_search=3.5):
+    """用 Gaia 星在科学帧/模板的局部峰拟合平滑畸变场并重采样模板。
+
+    此前 pipeline 只做了整幅平移+亚像素修正，但实测去掉平移后仍有约 0.9 px
+    的三次多项式畸变残差（视场边缘尤甚），会产生亮星偶极/环状残差。
+    这里拟合 dx(x,y), dy(x,y)（1/2/3 阶多项式）并用三次插值重采样模板。
+    """
+    h, w = ref.shape
+    if not star_list:
+        return ref, mask_ref, {"applied": False, "reason": "无可用 Gaia 星"}
+    arr = np.asarray(ref, dtype=float)
+    noise = float(_robust_std_mask(arr, mask_ref))
+    if not np.isfinite(noise) or noise <= 0:
+        return ref, mask_ref, {"applied": False, "reason": "模板噪声无效"}
+    rad = int(math.ceil(max_search))
+    pairs = []
+    for sx, sy, _mag in star_list:
+        xi, yi = int(round(float(sx))), int(round(float(sy)))
+        if xi < rad + 3 or yi < rad + 3 or xi >= w - rad - 3 or yi >= h - rad - 3:
+            continue
+        if mask_ref is not None and np.asarray(mask_ref)[yi - rad - 1: yi + rad + 2,
+                                                       xi - rad - 1: xi + rad + 2].any():
+            continue
+        box = arr[yi - rad: yi + rad + 1, xi - rad: xi + rad + 1]
+        if not np.all(np.isfinite(box)):
+            continue
+        sub = box - float(np.median(box))
+        iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        if float(sub[iy, ix]) < 6.0 * noise:
+            continue
+        px = xi - rad + int(ix)
+        py = yi - rad + int(iy)
+        patch = arr[py - 1: py + 2, px - 1: px + 2]
+        if patch.shape != (3, 3) or not np.all(np.isfinite(patch)):
+            continue
+        wgt = np.clip(patch - float(np.percentile(patch, 20.0)), 0.0, None)
+        tot = float(wgt.sum())
+        if tot <= 0:
+            continue
+        yy3, xx3 = np.mgrid[-1:2, -1:2]
+        xr = px + float((wgt * xx3).sum() / tot)
+        yr = py + float((wgt * yy3).sum() / tot)
+        if math.hypot(xr - float(sx), yr - float(sy)) > max_search + 1.0:
+            continue
+        pairs.append((float(sx), float(sy), xr, yr))
+    n = len(pairs)
+    if n < 12:
+        return ref, mask_ref, {"applied": False, "reason": f"模板匹配星仅 {n} 颗"}
+    P = np.asarray(pairs, dtype=float)
+    xs, ys, xr, yr = P[:, 0], P[:, 1], P[:, 2], P[:, 3]
+    dx = xs - xr
+    dy = ys - yr
+    order = 3 if n >= 60 else (2 if n >= 30 else 1)
+    keep = np.ones(n, dtype=bool)
+    cx = cy = None
+    rx = dx.copy()
+    ry = dy.copy()
+    for _ in range(5):
+        if int(keep.sum()) < max(10, order + 4):
+            break
+        A = _poly_design(xs[keep], ys[keep], order, h, w)
+        cx = np.linalg.lstsq(A, dx[keep], rcond=None)[0]
+        cy = np.linalg.lstsq(A, dy[keep], rcond=None)[0]
+        A_all = _poly_design(xs, ys, order, h, w)
+        rx = dx - A_all @ cx
+        ry = dy - A_all @ cy
+        rr = np.hypot(rx, ry)
+        med = float(np.median(rr[keep]))
+        mad = 1.4826 * float(np.median(np.abs(rr[keep] - med)))
+        nk = rr <= max(0.18, med + 3.0 * max(mad, 0.08))
+        if int(nk.sum()) < max(10, order + 4):
+            break
+        if np.array_equal(nk, keep):
+            keep = nk
+            break
+        keep = nk
+    if cx is None:
+        return ref, mask_ref, {"applied": False, "reason": "畸变拟合失败"}
+    rx = dx - _poly_design(xs, ys, order, h, w) @ cx
+    ry = dy - _poly_design(xs, ys, order, h, w) @ cy
+    before = float(np.sqrt(np.mean((dx[keep] ** 2 + dy[keep] ** 2))))
+    after = float(np.sqrt(np.mean((rx[keep] ** 2 + ry[keep] ** 2))))
+    info = {
+        "applied": False,
+        "order": int(order),
+        "pairs_total": int(n),
+        "pairs_used": int(keep.sum()),
+        "before_rms_px": round(before, 4),
+        "after_rms_px": round(after, 4),
+        "before_median_px": round(float(np.median(np.hypot(dx[keep], dy[keep]))), 4),
+        "after_median_px": round(float(np.median(np.hypot(rx[keep], ry[keep]))), 4),
+    }
+    if after >= before * 0.75:
+        info["reason"] = "多项式校正改善不足，保持原对齐"
+        return ref, mask_ref, info
+    out = np.empty_like(arr, dtype=np.float64)
+    out_mask = np.zeros((h, w), dtype=bool) if mask_ref is not None else None
+    mask_f = np.asarray(mask_ref, dtype=float) if mask_ref is not None else None
+    chunk = 256
+    for y0 in range(0, h, chunk):
+        y1 = min(h, y0 + chunk)
+        yy, xx = np.mgrid[y0:y1, 0:w]
+        A = _poly_design(xx.ravel(), yy.ravel(), order, h, w)
+        ddx = (A @ cx).reshape(yy.shape)
+        ddy = (A @ cy).reshape(yy.shape)
+        sx = (xx - ddx).astype(np.float32)
+        sy = (yy - ddy).astype(np.float32)
+        samp = ndimage.map_coordinates(
+            arr, [sy, sx], order=3, mode="nearest", prefilter=True
+        )
+        samp[~np.isfinite(samp)] = 0.0
+        out[y0:y1] = samp
+        if mask_f is not None:
+            ms = ndimage.map_coordinates(
+                mask_f, [sy, sx], order=0, mode="nearest", prefilter=False
+            )
+            out_mask[y0:y1] = ms > 0.5
+    info["applied"] = True
+    return out, out_mask if out_mask is not None else mask_ref, info
+
+
 def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0,
                            variable_radius=False):
     """亮星掩膜：HiPS 模板亮星核心/翼部存在饱和与非线性，必须从差分中遮掉。
@@ -2814,6 +2946,25 @@ def process_file(path, job, session=None, cache=None):
         off_txt = f", median refinement={float(np.median(gaia_offsets)):.2f}px"
     log(f"Gaia point sources for PSF/photometry: {len(gaia_pt_sources)}{off_txt}")
 
+    # 局部畸变校正：全局平移+亚像素后，用亮星拟合 2/3 阶平滑位移场并重采样模板
+    ref_bg, ref_mask_src, distort_info = correct_reference_distortion(
+        data, ref_bg, ref_mask_src, gaia_pt_sources
+    )
+    if distort_info.get("applied"):
+        log(
+            f"distortion alignment applied: order={distort_info['order']} "
+            f"pairs={distort_info['pairs_used']}/{distort_info['pairs_total']} "
+            f"rms {distort_info['before_rms_px']:.3f}->{distort_info['after_rms_px']:.3f} px "
+            f"(median {distort_info['before_median_px']:.3f}->{distort_info['after_median_px']:.3f} px)"
+        )
+        notes.append(
+            f"局部对齐：{distort_info['order']} 阶多项式畸变校正，"
+            f"{distort_info['pairs_used']} 星，残差 RMS "
+            f"{distort_info['before_rms_px']:.2f}→{distort_info['after_rms_px']:.2f} px"
+        )
+    else:
+        log(f"distortion alignment skipped: {distort_info}")
+
     # 先测粗略 PSF，用于星点孔径
     # 文献做法：PSF 用未饱和、干净星点测，不能拿 Gaia 亮星硬拟合
     # （模板亮星核心常饱和/展宽，会把模板 PSF 拉大）。Gaia 位置仅用于测光/平场。
@@ -2937,6 +3088,7 @@ def process_file(path, job, session=None, cache=None):
         "shift": {
             "dx": round(dx, 3), "dy": round(dy, 3),
             "votes": int(votes), "subpixel_centroids": int(sub_n),
+            "distortion": distort_info,
         },
         "flux_ratio": float(flux_ratio),
         "template": {
