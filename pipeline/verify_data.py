@@ -44,8 +44,11 @@ from astropy.wcs import WCS
 from matplotlib.patches import Circle
 from scipy import ndimage
 from scipy.interpolate import RectBivariateSpline
+from scipy.optimize import nnls
 
-MAX_DIM = 1100
+MAX_DIM = 3200
+SOLVE_MAX_DIM = 1100
+SAT_DILATE_WORK = 3
 GAIA_TOP = 1500
 UA = {"User-Agent": "CASCN-Verify/1.0 (online data verification)"}
 HIPS_URL = "https://alasky.cds.unistra.fr/hips-image-services/hips2fits"
@@ -182,9 +185,42 @@ def extract_first_fits(path):
     return str(p)
 
 
+def _raw_saturation_mask(raw, header):
+    """在降采样前从原始像素识别饱和/溢出像素。
+
+    常见科研相机输出 uint16（或 BITPIX=16 + BZERO=32768，astropy 读作 uint16），
+    全井值 65535 及其邻近非线性区不能用于 PSF/差分，必须先建立 mask。
+    """
+    arr = np.asarray(raw)
+    try:
+        if np.issubdtype(arr.dtype, np.integer):
+            maxv = float(np.iinfo(arr.dtype).max)
+            if maxv >= 1000:
+                thr = maxv - min(512.0, max(16.0, 0.01 * maxv))
+                return np.asarray(arr, dtype=float) >= thr
+        farr = np.asarray(arr, dtype=float)
+        sat = header.get("SATURATE") if header is not None else None
+        if sat is not None:
+            try:
+                return np.isfinite(farr) & (farr >= float(sat))
+            except (TypeError, ValueError):
+                pass
+        finite = farr[np.isfinite(farr)]
+        if finite.size:
+            mx = float(finite.max())
+            med = float(np.median(finite))
+            sig = robust_std(finite)
+            if mx > med + 20.0 * sig and int(np.sum(finite >= mx * (1.0 - 1e-5))) >= 20:
+                return np.isfinite(farr) & (farr >= mx * (1.0 - 0.002))
+    except Exception:
+        pass
+    return np.zeros(arr.shape, dtype=bool)
+
+
 def load_science_frame(path, job):
     fits_path = extract_first_fits(path)
     notes = []
+    sat_raw = None
     with fits.open(fits_path, memmap=False) as hdul:
         picked = None
         for idx, hdu in enumerate(hdul):
@@ -193,18 +229,20 @@ def load_science_frame(path, job):
                 continue
             if max(data.shape[-2:]) < 32:
                 continue
-            picked = (idx, hdu, np.asarray(data, dtype=float), hdu.header.copy())
+            picked = (idx, hdu, np.asarray(data), hdu.header.copy())
             break
         if picked is None:
             raise RuntimeError("FITS 文件中没有可用的二维图像数据")
-        idx, hdu, data, header = picked
-        if data.ndim == 3:
-            notes.append(f"三维数据取第 1 层（原始形状 {list(data.shape)}）")
-            data = data[0]
-        elif data.ndim > 3:
-            data = np.squeeze(data)
-            while data.ndim > 2:
-                data = data[0]
+        idx, hdu, raw_data, header = picked
+        if raw_data.ndim == 3:
+            notes.append(f"三维数据取第 1 层（原始形状 {list(raw_data.shape)}）")
+            raw_data = raw_data[0]
+        elif raw_data.ndim > 3:
+            raw_data = np.squeeze(raw_data)
+            while raw_data.ndim > 2:
+                raw_data = raw_data[0]
+        sat_raw = _raw_saturation_mask(raw_data, header)
+        data = np.asarray(raw_data, dtype=float)
         wcs = None
         try:
             w = WCS(header)
@@ -240,7 +278,7 @@ def load_science_frame(path, job):
         wcs.wcs.cd = np.array([[-s, 0.0], [0.0, s]], dtype=float)
         wcs.wcs.set()
         notes.append(f"FITS 无 WCS 且离线解算失败，后备使用上传坐标（假设 {scale_arcsec:.2f} 角秒/像素，北向上东向左）")
-    return data, wcs, header, notes
+    return data, wcs, header, notes, sat_raw
 
 
 def resolve_astrometry_index_dir():
@@ -348,7 +386,7 @@ def solve_wcs_offline(fits_path, data, header, job):
         notes.append("图像不是二维数据，跳过离线 WCS 解算")
         return None, notes
     h0, w0 = data.shape
-    factor = max(1, int(math.ceil(max(h0, w0) / MAX_DIM)))
+    factor = max(1, int(math.ceil(max(h0, w0) / SOLVE_MAX_DIM)))
     small = downsample_image(data, factor)
     small = np.asarray(small, dtype=float)
     finite = small[np.isfinite(small)]
@@ -1256,9 +1294,11 @@ def make_triplet(sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates, filename, 
         S_sigma, origin="lower", extent=extent, cmap="gray", vmin=-8.0, vmax=8.0,
         interpolation="nearest", aspect="equal",
     )
-    template_label = (meta.get("template") or {}).get("label") or "Survey"
+    tpl_meta = meta.get("template") or {}
+    template_label = tpl_meta.get("label") or "Survey"
+    tpl_band_label = tpl_meta.get("band") or band
     axes[0].set_title("Science (new observation)", color="#e8eefc", fontsize=12, pad=10)
-    axes[1].set_title(f"{template_label} template ({band} band, CDS HiPS)", color="#e8eefc", fontsize=12, pad=10)
+    axes[1].set_title(f"{template_label} template ({tpl_band_label}, CDS HiPS)", color="#e8eefc", fontsize=12, pad=10)
     axes[2].set_title("ZOGY difference S (sigma, grayscale)", color="#e8eefc", fontsize=12, pad=10)
 
     # Gaia 已知星：非变星青色圈，变星（phot_variable_flag=VARIABLE）紫色圈，三幅图均标注
@@ -1354,48 +1394,1330 @@ def fits_with_wcs_bytes(data, wcs, extra=None):
     return buf.getvalue()
 
 
+def pick_band_v13(job_band, header):
+    """以 FITS 头中的 FILTER 为主识别波段，显式保留 L/clear/open 无滤镜状态。"""
+
+    def parse_token(raw):
+        s = str(raw or "").strip().lower()
+        if not s:
+            return None
+        if re.search(r"(?:^|[^a-z])(l|clear|open|unfiltered|none)(?:$|[^a-z])", s):
+            return "L"
+        m = re.search(r"(?:^|[^a-z])([ugriz])(?:$|[^a-z])", s)
+        if m:
+            return m.group(1)
+        for ch in s:
+            if ch in "ugriz":
+                return ch
+        return None
+
+    header_band = None
+    for key in ("FILTER", "FILT1", "FILTER1", "BAND", "INSFILT", "FILTER2"):
+        if key in header:
+            header_band = parse_token(header.get(key))
+            if header_band:
+                break
+    job_band_norm = parse_token(job_band)
+    if header_band == "L":
+        return "L"
+    if header_band in ("u", "g", "r", "i", "z"):
+        return header_band
+    if job_band_norm in ("u", "g", "r", "i", "z", "L"):
+        return job_band_norm
+    return "r"
+
+
+def build_work_sat_mask(sat_raw, factor, shape):
+    if sat_raw is None:
+        return np.zeros(shape, dtype=bool)
+    sat = np.asarray(sat_raw, dtype=bool)
+    if sat.shape != shape and factor > 1:
+        h, w = sat.shape
+        nh, nw = shape
+        hs, ws = nh * factor, nw * factor
+        if h >= hs and w >= ws:
+            sat = sat[:hs, :ws].reshape(nh, factor, nw, factor).any(axis=(1, 3))
+        else:
+            sat = np.zeros(shape, dtype=bool)
+    elif sat.shape != shape:
+        sat = np.zeros(shape, dtype=bool)
+    if sat.any():
+        # 目标是在原始像素尺度上膨胀约 6 px：factor=2 时 3 个工作像素，factor=6 时 1 个
+        it = max(1, min(6, int(round(6.0 / max(1, int(factor))))))
+        sat = ndimage.binary_dilation(sat, iterations=it)
+    return sat
+
+
+def poly2_design(xn, yn):
+    return np.stack(
+        [np.ones_like(xn), xn, yn, xn * xn, xn * yn, yn * yn], axis=-1
+    )
+
+
+def eval_poly2(coeff, h, w):
+    xs = np.linspace(-1.0, 1.0, w, dtype=float)[None, :]
+    ys = np.linspace(-1.0, 1.0, h, dtype=float)[:, None]
+    xn = np.broadcast_to(xs, (h, w))
+    yn = np.broadcast_to(ys, (h, w))
+    c = np.asarray(coeff, dtype=float)
+    return (
+        c[0]
+        + c[1] * xn
+        + c[2] * yn
+        + c[3] * xn * xn
+        + c[4] * xn * yn
+        + c[5] * yn * yn
+    )
+
+
+def _fit_background_surface(arr, good_mask=None, degree=2):
+    """用粗块低分位数 + sigma-clip 低阶多项式拟合平滑背景/平坦场。
+
+    块低分位数（默认 35%）减少恒星和星系亮结影响；正残差块（星系）被迭代
+    剔除。与旧版 12x12 网格直接相减不同，这里只拟合一个全视场低阶曲面，
+    不会把星系延展光当本底吃掉。
+    """
+    a = np.asarray(arr, dtype=float)
+    h, w = a.shape
+    good = np.isfinite(a)
+    if good_mask is not None:
+        good &= ~np.asarray(good_mask, dtype=bool)
+    if int(good.sum()) < 100:
+        med = float(np.nanmedian(a)) if np.isfinite(a).any() else 0.0
+        return np.full((h, w), med, dtype=float), {
+            "blocks_total": 0, "blocks_used": 0, "rms": 0.0,
+            "min": med, "max": med, "ok": False,
+        }
+    target = max(70.0, min(170.0, min(h, w) / 8.0))
+    ny = max(5, min(14, int(round(h / target))))
+    nx = max(5, min(20, int(round(w / target))))
+    yedges = np.linspace(0, h, ny + 1).astype(int)
+    xedges = np.linspace(0, w, nx + 1).astype(int)
+    xc, yc, vals = [], [], []
+    for j in range(ny):
+        y0, y1 = int(yedges[j]), int(yedges[j + 1])
+        for i in range(nx):
+            x0, x1 = int(xedges[i]), int(xedges[i + 1])
+            block = a[y0:y1, x0:x1]
+            gm = good[y0:y1, x0:x1]
+            sel = block[gm & np.isfinite(block)]
+            if sel.size < max(24, int(0.12 * max(1, gm.size))):
+                continue
+            q = float(np.percentile(sel, 35.0))
+            if not np.isfinite(q):
+                continue
+            xc.append((x0 + x1 - 1) / 2.0)
+            yc.append((y0 + y1 - 1) / 2.0)
+            vals.append(q)
+    vals = np.asarray(vals, dtype=float)
+    xc = np.asarray(xc, dtype=float)
+    yc = np.asarray(yc, dtype=float)
+    info = {"blocks_total": int(ny * nx), "blocks_used": 0, "rms": 0.0, "ok": False}
+    if vals.size < 6:
+        med = float(np.median(vals)) if vals.size else float(np.nanmedian(a))
+        surf = np.full((h, w), med, dtype=float)
+        info.update({"min": med, "max": med})
+        return surf, info
+    xn = (xc / max(1.0, w - 1.0)) * 2.0 - 1.0
+    yn = (yc / max(1.0, h - 1.0)) * 2.0 - 1.0
+    A = poly2_design(xn, yn)
+    keep = np.ones(vals.size, dtype=bool)
+    coeff = np.zeros(6, dtype=float)
+    for _ in range(6):
+        if int(keep.sum()) < 6:
+            break
+        try:
+            coeff = np.linalg.lstsq(A[keep], vals[keep], rcond=None)[0]
+        except Exception:
+            break
+        pred = A @ coeff
+        resid = vals - pred
+        med_r = float(np.median(resid[keep]))
+        mad_r = 1.4826 * float(np.median(np.abs(resid[keep] - med_r)))
+        scale = max(mad_r, 1e-6 * max(abs(float(np.median(vals))), 1.0))
+        new_keep = np.abs(resid - med_r) <= 2.5 * scale
+        # 星系块通常显著高于背景：正向离群值使用更严格阈值
+        new_keep &= (resid - med_r) <= 2.0 * scale
+        if new_keep.sum() < 6:
+            break
+        if np.array_equal(new_keep, keep):
+            keep = new_keep
+            break
+        keep = new_keep
+    pred = A @ coeff
+    resid = vals[keep] - pred[keep]
+    rms = float(np.sqrt(np.mean(resid ** 2))) if resid.size else 0.0
+    surf = eval_poly2(coeff, h, w)
+    ok = bool(np.all(np.isfinite(surf)))
+    vmin = float(np.nanmin(surf)) if ok else 0.0
+    vmax = float(np.nanmax(surf)) if ok else 0.0
+    info.update({
+        "blocks_used": int(keep.sum()),
+        "rms": rms,
+        "min": vmin,
+        "max": vmax,
+        "ok": ok,
+    })
+    return surf, info
+
+
+def subtract_background_v13(arr, invalid=None):
+    a = np.asarray(arr, dtype=float)
+    surf, info = _fit_background_surface(a, invalid)
+    out = a - surf
+    return out, surf, info
+
+
+def repair_template_holes(raw):
+    """修复 HiPS 模板的零值/NaN 孔洞，避免后续 FFT 出现 Gibbs 振铃。"""
+    arr = np.asarray(raw, dtype=float).copy()
+    finite = np.isfinite(arr)
+    pos = arr[finite & (arr > 0)]
+    invalid = ~finite
+    if pos.size >= max(64, int(0.25 * max(1, int(finite.sum())))):
+        invalid |= arr <= 0
+    if not invalid.any():
+        return arr, invalid
+    if (~invalid).sum() < 16:
+        med = float(np.median(pos)) if pos.size else 0.0
+        arr[:] = med
+        return arr, invalid
+    idx = ndimage.distance_transform_edt(invalid, return_distances=False, return_indices=True)
+    filled = arr[tuple(idx)]
+    smooth = ndimage.gaussian_filter(filled, 1.0, mode="nearest")
+    arr[invalid] = smooth[invalid]
+    return arr, invalid
+
+
+def _robust_std_mask(arr, mask=None):
+    a = np.asarray(arr, dtype=float)
+    good = np.isfinite(a)
+    if mask is not None:
+        good &= ~np.asarray(mask, dtype=bool)
+    if int(good.sum()) < 16:
+        return robust_std(a)
+    return robust_std(a[good])
+
+
+def detect_peaks_v13(img, max_peaks=250, thresh_sigma=5.5, mask=None):
+    h, w = img.shape
+    margin = 6
+    if h < 2 * margin + 4 or w < 2 * margin + 4:
+        return np.zeros((0, 2), dtype=int)
+    a = np.asarray(img, dtype=float)
+    good = np.isfinite(a)
+    if mask is not None:
+        good &= ~np.asarray(mask, dtype=bool)
+    if int(good.sum()) < 32:
+        return np.zeros((0, 2), dtype=int)
+    med = float(np.median(a[good]))
+    work = np.where(good, a - med, 0.0)
+    sm = ndimage.gaussian_filter(work, 1.2, mode="nearest")
+    sig = _robust_std_mask(sm, ~good)
+    if not np.isfinite(sig) or sig <= 0:
+        return np.zeros((0, 2), dtype=int)
+    mx = ndimage.maximum_filter(sm, size=7, mode="nearest")
+    ys, xs = np.where((sm == mx) & (sm > thresh_sigma * sig))
+    keep = (ys >= margin) & (ys < h - margin) & (xs >= margin) & (xs < w - margin)
+    if mask is not None and mask.any():
+        dist = ndimage.distance_transform_edt(~mask)
+        keep &= dist[ys, xs] > 4.0
+    ys, xs = ys[keep], xs[keep]
+    if len(xs) == 0:
+        return np.zeros((0, 2), dtype=int)
+    vals = sm[ys, xs]
+    order = np.argsort(vals)[::-1]
+    return np.stack([xs[order], ys[order]], axis=1)[:max_peaks]
+
+
+def _local_centroid(img, x, y, mask=None):
+    h, w = img.shape
+    xi, yi = int(round(float(x))), int(round(float(y)))
+    r = 3
+    if xi < r or yi < r or xi >= w - r or yi >= h - r:
+        return float(xi), float(yi)
+    sub = np.asarray(img[yi - r: yi + r + 1, xi - r: xi + r + 1], dtype=float)
+    if not np.all(np.isfinite(sub)):
+        return float(xi), float(yi)
+    bg = float(np.percentile(sub, 20.0))
+    wgt = np.clip(sub - bg, 0.0, None)
+    if mask is not None:
+        wgt = np.where(mask[yi - r: yi + r + 1, xi - r: xi + r + 1], 0.0, wgt)
+    total = float(wgt.sum())
+    if total <= 0:
+        return float(xi), float(yi)
+    yy, xx = np.mgrid[-r: r + 1, -r: r + 1]
+    cx = float((wgt * xx).sum() / total)
+    cy = float((wgt * yy).sum() / total)
+    if abs(cx) > 2.0 or abs(cy) > 2.0:
+        return float(xi), float(yi)
+    return xi + cx, yi + cy
+
+
+def refine_shift_subpixel(sci, ref, mask_sci=None, mask_ref=None):
+    ps = detect_peaks_v13(sci, max_peaks=90, thresh_sigma=5.5, mask=mask_sci)
+    pr = detect_peaks_v13(ref, max_peaks=360, thresh_sigma=5.0, mask=mask_ref)
+    if len(ps) < 2 or len(pr) < 2:
+        return 0.0, 0.0, 0, 0
+    max_shift = 25
+    votes = {}
+    for sx, sy in ps:
+        for rx, ry in pr:
+            dx = int(round(float(sx - rx)))
+            dy = int(round(float(sy - ry)))
+            if abs(dx) <= max_shift and abs(dy) <= max_shift:
+                votes[(dx, dy)] = votes.get((dx, dy), 0) + 1
+    if not votes:
+        return 0.0, 0.0, 0, 0
+    best_votes = max(votes.values())
+    if best_votes < 3:
+        return 0.0, 0.0, int(best_votes), 0
+    best = [k for k, v in votes.items() if v == best_votes]
+    mode = min(best, key=lambda k: k[0] * k[0] + k[1] * k[1])
+
+    def score(dx, dy):
+        shifted = ndimage.shift(ref, (dy, dx), order=1, mode="nearest", prefilter=False)
+        a = sci - float(np.median(sci))
+        b = shifted - float(np.median(shifted))
+        h, w = a.shape
+        sl = (slice(h // 10, h - h // 10), slice(w // 10, w - w // 10))
+        aa = np.clip(a[sl], 0.0, None)
+        bb = np.clip(b[sl], 0.0, None)
+        denom = math.sqrt(float((aa * aa).sum()) * float((bb * bb).sum()))
+        return float((aa * bb).sum() / denom) if denom > 0 else -1.0
+
+    dx, dy = float(mode[0]), float(mode[1])
+    if mode != (0, 0):
+        if score(dx, dy) <= score(0.0, 0.0) + 0.015:
+            dx, dy = 0.0, 0.0
+
+    # 亚像素修正：在整数平移附近匹配星点，用局部质心差的中位数修正
+    pr_f = pr.astype(float)
+    diffs = []
+    for sx, sy in ps[:60]:
+        if len(pr_f) == 0:
+            break
+        tx = float(sx) - dx
+        ty = float(sy) - dy
+        dist = np.hypot(pr_f[:, 0] - tx, pr_f[:, 1] - ty)
+        k = int(np.argmin(dist))
+        if dist[k] > 3.5:
+            continue
+        cxs, cys = _local_centroid(sci, sx, sy, mask_sci)
+        cxr, cyr = _local_centroid(ref, pr[k, 0], pr[k, 1], mask_ref)
+        ox, oy = cxs - cxr, cys - cyr
+        if abs(ox - dx) <= 1.8 and abs(oy - dy) <= 1.8:
+            diffs.append((ox, oy))
+    sub_n = 0
+    if len(diffs) >= 5:
+        d = np.asarray(diffs, dtype=float)
+        mx = float(np.median(d[:, 0]))
+        my = float(np.median(d[:, 1]))
+        mdx = 1.4826 * float(np.median(np.abs(d[:, 0] - mx)))
+        mdy = 1.4826 * float(np.median(np.abs(d[:, 1] - my)))
+        ok = (np.abs(d[:, 0] - mx) <= max(0.35, 2.5 * mdx)) & (
+            np.abs(d[:, 1] - my) <= max(0.35, 2.5 * mdy)
+        )
+        if int(ok.sum()) >= 4:
+            dx = float(np.median(d[ok, 0]))
+            dy = float(np.median(d[ok, 1]))
+            sub_n = int(ok.sum())
+    return dx, dy, int(best_votes), sub_n
+
+
+def shift_ref_and_mask(ref, mask, dx, dy):
+    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+        return ref, mask
+    shifted = ndimage.shift(ref, (dy, dx), order=3, mode="nearest", prefilter=True)
+    shifted = np.where(np.isfinite(shifted), shifted, float(np.median(ref)))
+    if mask is not None and np.asarray(mask).any():
+        sm = ndimage.shift(np.asarray(mask, dtype=float), (dy, dx), order=0, mode="nearest")
+        sm = ndimage.binary_dilation(sm > 0.5, iterations=1)
+    else:
+        sm = np.zeros(ref.shape, dtype=bool)
+    return shifted, sm
+
+
+def aperture_flux_v13(img, x, y, r, r_in, r_out, mask=None):
+    h, w = img.shape
+    x0 = max(0, int(math.floor(x - r_out)))
+    x1 = min(w, int(math.ceil(x + r_out)) + 1)
+    y0 = max(0, int(math.floor(y - r_out)))
+    y1 = min(h, int(math.ceil(y + r_out)) + 1)
+    if x1 - x0 < 5 or y1 - y0 < 5:
+        return None
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    d2 = (xx - x) ** 2 + (yy - y) ** 2
+    ap = d2 <= r * r
+    ann = (d2 >= r_in * r_in) & (d2 <= r_out * r_out)
+    if ap.sum() < 4 or ann.sum() < 8:
+        return None
+    sub = img[y0:y1, x0:x1]
+    valid = np.isfinite(sub)
+    if mask is not None:
+        msub = mask[y0:y1, x0:x1]
+        valid &= ~msub
+        if float(msub[ap].sum()) > 0.08 * float(ap.sum()):
+            return None
+        if float(msub[ann].sum()) > 0.35 * float(ann.sum()):
+            return None
+    apv = ap & valid
+    annv = ann & valid
+    if apv.sum() < 4 or annv.sum() < 8:
+        return None
+    bg = float(np.median(sub[annv]))
+    return float(np.nansum(sub[apv] - bg))
+
+
+def estimate_psf_sigma_single(img, mask=None):
+    peaks = detect_peaks_v13(img, max_peaks=220, thresh_sigma=5.2, mask=mask)
+    if len(peaks) == 0:
+        return 1.5, 0
+    h, w = img.shape
+    r = 8
+    fitter = fitting.LevMarLSQFitter()
+    yy, xx = np.mgrid[-r: r + 1, -r: r + 1]
+    fitted = []
+    for x, y in peaks:
+        xi, yi = int(x), int(y)
+        if xi < r or yi < r or xi >= w - r or yi >= h - r:
+            continue
+        if mask is not None and mask[yi - r: yi + r + 1, xi - r: xi + r + 1].any():
+            continue
+        raw = img[yi - r: yi + r + 1, xi - r: xi + r + 1]
+        if not np.all(np.isfinite(raw)):
+            continue
+        ring = np.concatenate([raw[0, :], raw[-1, :], raw[:, 0], raw[:, -1]])
+        local_bg = float(np.median(ring))
+        stamp = raw - local_bg
+        peak_val = float(np.max(stamp))
+        if not np.isfinite(peak_val) or peak_val <= 0:
+            continue
+        try:
+            g0 = models.Gaussian2D(
+                amplitude=peak_val, x_mean=0.0, y_mean=0.0,
+                x_stddev=1.6, y_stddev=1.6,
+                bounds={
+                    "amplitude": (peak_val * 0.2, peak_val * 3.0),
+                    "x_mean": (-2.0, 2.0), "y_mean": (-2.0, 2.0),
+                    "x_stddev": (0.3, 7.0), "y_stddev": (0.3, 7.0),
+                },
+            )
+            fit = fitter(g0, xx, yy, stamp)
+            sx = float(fit.x_stddev.value)
+            sy = float(fit.y_stddev.value)
+            if 0.3 <= sx <= 7.5 and 0.3 <= sy <= 7.5:
+                if max(sx, sy) / max(min(sx, sy), 1e-6) <= 1.95:
+                    fitted.append(math.sqrt(sx * sy))
+        except Exception:
+            pass
+    if not fitted:
+        return 1.5, 0
+    arr = np.asarray(fitted, dtype=float)
+    med = float(np.median(arr))
+    mad = 1.4826 * float(np.median(np.abs(arr - med)))
+    if len(arr) > 5 and mad > 0:
+        arr = arr[np.abs(arr - med) <= 3.0 * max(mad, 0.05)]
+        if arr.size:
+            med = float(np.median(arr))
+    return float(min(max(med, 0.3), 7.5)), int(arr.size)
+
+
+def fit_photometric_flat_v13(sci, ref, mask_sci, mask_ref, sigma_s=None, sigma_r=None):
+    """用科学帧/模板匹配星点的孔径流量比拟合乘性响应曲面（仪器平场/渐晕）。
+
+    对每颗亮星测 fs/fr，在 log 空间拟合二次多项式并 sigma-clip；归一化到中位数。
+    若该梯度只是加性天空亮度，星点比值应近似常数，拟合得到的 flat≈1，随后由
+    加性背景曲面扣除天空梯度。这样不会把加性天空梯度误当平场乘进去。
+    """
+    if sigma_s is None:
+        sigma_s, _ = estimate_psf_sigma_single(sci, mask_sci)
+    if sigma_r is None:
+        sigma_r, _ = estimate_psf_sigma_single(ref, mask_ref)
+    r_ap = max(4.5, 3.8 * max(sigma_s, sigma_r) + 1.0)
+    r_in = r_ap + 2.0
+    r_out = r_in + max(5.0, r_ap * 0.9)
+    ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
+    pr = detect_peaks_v13(ref, max_peaks=450, thresh_sigma=5.0, mask=mask_ref)
+    if len(ps) < 4 or len(pr) < 4:
+        return np.ones(sci.shape, dtype=float), {
+            "applied": False, "reason": "可用星点不足", "n_stars": 0
+        }
+    prf = pr.astype(float)
+    std_s = _robust_std_mask(sci, mask_sci)
+    std_r = _robust_std_mask(ref, mask_ref)
+    area = math.pi * r_ap * r_ap
+    xs, ys, ratios, fluxes = [], [], [], []
+    used_ref = set()
+    for sx, sy in ps:
+        dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
+        k = int(np.argmin(dist))
+        if dist[k] > 2.8 or k in used_ref:
+            continue
+        x, y = float(sx), float(sy)
+        fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+        fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
+        if fs is None or fr is None:
+            continue
+        if fs < 12.0 * std_s * math.sqrt(area) or fr < 7.0 * std_r * math.sqrt(area):
+            continue
+        if fs <= 0 or fr <= 0:
+            continue
+        used_ref.add(k)
+        xs.append(x)
+        ys.append(y)
+        ratios.append(float(fs / fr))
+        fluxes.append(float(fs))
+    if len(ratios) < 10:
+        return np.ones(sci.shape, dtype=float), {
+            "applied": False, "reason": f"匹配星点仅 {len(ratios)} 颗", "n_stars": int(len(ratios))
+        }
+    xs = np.asarray(xs, dtype=float)
+    ys = np.asarray(ys, dtype=float)
+    ratios = np.asarray(ratios, dtype=float)
+    fluxes = np.asarray(fluxes, dtype=float)
+    order = np.argsort(fluxes)
+    lo = int(0.12 * len(order))
+    hi = max(lo + 1, int(0.94 * len(order)))
+    if hi - lo < 10:
+        lo, hi = 0, len(order)
+    sel = order[lo:hi]
+    xs, ys, ratios = xs[sel], ys[sel], ratios[sel]
+    h, w = sci.shape
+    xn = (xs / max(1.0, w - 1.0)) * 2.0 - 1.0
+    yn = (ys / max(1.0, h - 1.0)) * 2.0 - 1.0
+    # 若星点空间覆盖不足，不冒险外推 flat
+    if np.ptp(xn) < 0.55 or np.ptp(yn) < 0.55:
+        return np.ones(sci.shape, dtype=float), {
+            "applied": False, "reason": "星点空间覆盖不足", "n_stars": int(len(ratios))
+        }
+    logr = np.log(np.clip(ratios, 1e-12, 1e12))
+    A = poly2_design(xn, yn)
+    keep = np.ones(logr.size, dtype=bool)
+    coeff = np.zeros(6, dtype=float)
+    for _ in range(5):
+        if int(keep.sum()) < 8:
+            break
+        try:
+            coeff = np.linalg.lstsq(A[keep], logr[keep], rcond=None)[0]
+        except Exception:
+            break
+        resid = logr - (A @ coeff)
+        med = float(np.median(resid[keep]))
+        mad = 1.4826 * float(np.median(np.abs(resid[keep] - med)))
+        scale = max(mad, 0.01)
+        nk = np.abs(resid - med) <= 2.5 * scale
+        if int(nk.sum()) < 8:
+            break
+        if np.array_equal(nk, keep):
+            keep = nk
+            break
+        keep = nk
+    if int(keep.sum()) < 8:
+        return np.ones(sci.shape, dtype=float), {
+            "applied": False, "reason": "星点拟合残差过大", "n_stars": int(len(ratios))
+        }
+    log_surf = eval_poly2(coeff, h, w)
+    center = float(np.median(log_surf))
+    log_surf -= center
+    # 限制异常外推（视场角落无星时二次项可能爆炸）
+    if float(np.max(np.abs(log_surf))) > math.log(4.0):
+        return np.ones(sci.shape, dtype=float), {
+            "applied": False, "reason": "平场外推范围异常", "n_stars": int(keep.sum())
+        }
+    flat = np.exp(log_surf)
+    medf = float(np.median(flat))
+    if not np.isfinite(medf) or medf <= 0:
+        return np.ones(sci.shape, dtype=float), {"applied": False, "reason": "平场无效", "n_stars": 0}
+    flat /= medf
+    resid = logr[keep] - (A[keep] @ coeff)
+    info = {
+        "applied": True,
+        "method": "star_flux_ratio_poly2",
+        "n_stars": int(keep.sum()),
+        "n_stars_total": int(len(ratios)),
+        "log_scatter": float(1.4826 * np.median(np.abs(resid - np.median(resid)))),
+        "range_min": float(np.min(flat)),
+        "range_max": float(np.max(flat)),
+        "norm_median": 1.0,
+    }
+    return flat, info
+
+
+def _fit_gauss_stamp(img, x, y, r=8, mask=None):
+    h, w = img.shape
+    xi, yi = int(x), int(y)
+    if xi < r or yi < r or xi >= w - r or yi >= h - r:
+        return None
+    if mask is not None and mask[yi - r: yi + r + 1, xi - r: xi + r + 1].any():
+        return None
+    raw = img[yi - r: yi + r + 1, xi - r: xi + r + 1]
+    if not np.all(np.isfinite(raw)):
+        return None
+    ring = np.concatenate([raw[0, :], raw[-1, :], raw[:, 0], raw[:, -1]])
+    bg = float(np.median(ring))
+    stamp = raw - bg
+    peak = float(np.max(stamp))
+    if not np.isfinite(peak) or peak <= 0:
+        return None
+    yy, xx = np.mgrid[-r: r + 1, -r: r + 1]
+    fitter = fitting.LevMarLSQFitter()
+    try:
+        g0 = models.Gaussian2D(
+            amplitude=peak, x_mean=0.0, y_mean=0.0, x_stddev=1.2, y_stddev=1.2,
+            bounds={
+                "amplitude": (peak * 0.2, peak * 3.0),
+                "x_mean": (-2.0, 2.0), "y_mean": (-2.0, 2.0),
+                "x_stddev": (0.3, 7.0), "y_stddev": (0.3, 7.0),
+            },
+        )
+        fit = fitter(g0, xx, yy, stamp)
+        sx = float(fit.x_stddev.value)
+        sy = float(fit.y_stddev.value)
+        cx = float(fit.x_mean.value)
+        cy = float(fit.y_mean.value)
+        amp = float(fit.amplitude.value)
+        if not (0.3 <= sx <= 7.5 and 0.3 <= sy <= 7.5):
+            return None
+        if max(sx, sy) / max(min(sx, sy), 1e-6) > 1.95:
+            return None
+        if abs(cx) > 1.8 or abs(cy) > 1.8 or amp <= 0:
+            return None
+        return {"sigma": math.sqrt(sx * sy), "amp": amp, "x": xi + cx, "y": yi + cy}
+    except Exception:
+        return None
+
+
+def estimate_matched_psf_v13(sci, ref, mask_sci, mask_ref, max_pairs=70):
+    ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
+    pr = detect_peaks_v13(ref, max_peaks=480, thresh_sigma=5.0, mask=mask_ref)
+    if len(ps) < 2 or len(pr) < 2:
+        s1, n1 = estimate_psf_sigma_single(sci, mask_sci)
+        s2, n2 = estimate_psf_sigma_single(ref, mask_ref)
+        return {"sigma_s": s1, "sigma_r": s2, "paired": False,
+                "pairs_used": 0, "pairs_fitted": 0, "n_s": n1, "n_r": n2}
+    prf = pr.astype(float)
+    pairs = []
+    used = set()
+    for sx, sy in ps:
+        dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
+        k = int(np.argmin(dist))
+        if dist[k] > 2.5 or k in used:
+            continue
+        used.add(k)
+        pairs.append((int(sx), int(sy), int(pr[k, 0]), int(pr[k, 1])))
+        if len(pairs) >= max_pairs:
+            break
+    fits = []
+    for xs, ys, xr, yr in pairs:
+        fs = _fit_gauss_stamp(sci, xs, ys, r=8, mask=mask_sci)
+        if fs is None:
+            continue
+        fr = _fit_gauss_stamp(ref, xr, yr, r=8, mask=mask_ref)
+        if fr is None:
+            continue
+        fits.append((fs, fr))
+    if len(fits) < 4:
+        s1, n1 = estimate_psf_sigma_single(sci, mask_sci)
+        s2, n2 = estimate_psf_sigma_single(ref, mask_ref)
+        return {"sigma_s": s1, "sigma_r": s2, "paired": False,
+                "pairs_used": 0, "pairs_fitted": int(len(fits)), "n_s": n1, "n_r": n2}
+    amps = np.asarray([f[0]["amp"] for f in fits], dtype=float)
+    lo, hi = np.percentile(amps, [15.0, 78.0])
+    selected = [f for f in fits if lo <= f[0]["amp"] <= hi]
+    if len(selected) < 4:
+        selected = fits
+    ss = np.asarray([f[0]["sigma"] for f in selected], dtype=float)
+    sr = np.asarray([f[1]["sigma"] for f in selected], dtype=float)
+
+    def robust_med(v):
+        m = float(np.median(v))
+        mad = 1.4826 * float(np.median(np.abs(v - m)))
+        if v.size > 4 and mad > 0:
+            vv = v[np.abs(v - m) <= 3.0 * max(mad, 0.05)]
+            if vv.size:
+                m = float(np.median(vv))
+        return float(m), float(mad)
+
+    sigma_s, mad_s = robust_med(ss)
+    sigma_r, mad_r = robust_med(sr)
+    sigma_s = min(max(sigma_s, 0.3), 7.5)
+    sigma_r = min(max(sigma_r, 0.3), 7.5)
+    return {
+        "sigma_s": sigma_s, "sigma_r": sigma_r, "paired": True,
+        "pairs_used": int(len(selected)), "pairs_fitted": int(len(fits)),
+        "mad_s": mad_s, "mad_r": mad_r, "n_s": int(len(ss)), "n_r": int(len(sr)),
+    }
+
+
+def estimate_flux_ratio_v13(sci, ref, mask_sci, mask_ref, sigma_s, sigma_r):
+    ps = detect_peaks_v13(sci, max_peaks=260, thresh_sigma=5.5, mask=mask_sci)
+    pr = detect_peaks_v13(ref, max_peaks=520, thresh_sigma=5.0, mask=mask_ref)
+    if len(ps) < 2 or len(pr) < 2:
+        return 1.0, {"n_pairs": 0, "n_used": 0, "method": "none"}
+    r_ap = max(4.5, 3.8 * max(sigma_s, sigma_r) + 1.0)
+    r_in = r_ap + 2.0
+    r_out = r_in + max(5.0, r_ap * 0.9)
+    std_s = _robust_std_mask(sci, mask_sci)
+    std_r = _robust_std_mask(ref, mask_ref)
+    area = math.pi * r_ap * r_ap
+    prf = pr.astype(float)
+    rows = []
+    used = set()
+    for sx, sy in ps:
+        dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
+        k = int(np.argmin(dist))
+        if dist[k] > 2.5 or k in used:
+            continue
+        x, y = float(sx), float(sy)
+        fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+        fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
+        if fs is None or fr is None:
+            continue
+        if fs < 12.0 * std_s * math.sqrt(area) or fr < 6.0 * std_r * math.sqrt(area):
+            continue
+        if fs <= 0 or fr <= 0:
+            continue
+        used.add(k)
+        rows.append((x, y, float(fs), float(fr), float(fs / fr)))
+    if not rows:
+        return 1.0, {"n_pairs": 0, "n_used": 0, "method": "none"}
+    rows.sort(key=lambda r: r[2], reverse=True)
+    if len(rows) >= 16:
+        lo = int(0.18 * len(rows))
+        hi = max(lo + 8, int(0.96 * len(rows)))
+        sample = rows[lo:hi]
+    else:
+        sample = rows
+    arr = np.asarray([r[4] for r in sample], dtype=float)
+    med = float(np.median(arr))
+    mad = 1.4826 * float(np.median(np.abs(arr - med)))
+    if len(arr) > 5 and mad > 0:
+        ok = np.abs(arr - med) <= 2.5 * max(mad, med * 0.03)
+        if int(ok.sum()) >= 4:
+            arr = arr[ok]
+            med = float(np.median(arr))
+            mad = 1.4826 * float(np.median(np.abs(arr - med)))
+    if not np.isfinite(med) or med <= 0:
+        return 1.0, {"n_pairs": int(len(rows)), "n_used": 0, "method": "failed"}
+    quad = {}
+    xs = np.asarray([r[0] for r in sample], dtype=float)
+    ys = np.asarray([r[1] for r in sample], dtype=float)
+    rr = np.asarray([r[4] for r in sample], dtype=float)
+    h, w = sci.shape
+    for qname, m in (
+        ("q1", (xs < w / 2) & (ys < h / 2)),
+        ("q2", (xs >= w / 2) & (ys < h / 2)),
+        ("q3", (xs < w / 2) & (ys >= h / 2)),
+        ("q4", (xs >= w / 2) & (ys >= h / 2)),
+    ):
+        if m.sum() >= 2:
+            quad[qname] = round(float(np.median(rr[m])), 2)
+    info = {
+        "method": "bright_matched_stars",
+        "n_pairs": int(len(rows)),
+        "n_used": int(len(arr)),
+        "ratio_mad_frac": float(mad / med) if med > 0 else 0.0,
+        "p25": float(np.percentile(arr, 25.0)),
+        "p75": float(np.percentile(arr, 75.0)),
+        "quadrants": quad,
+    }
+    return float(min(max(med, 1e-8), 1e8)), info
+
+
+def _band_survey_pairs():
+    return [
+        {
+            "survey": "SDSS DR9",
+            "bands": [("g", "CDS/P/SDSS9/g"), ("r", "CDS/P/SDSS9/r")],
+        },
+        {
+            "survey": "Pan-STARRS1 DR1",
+            "bands": [("g", "CDS/P/PanSTARRS/DR1/g"), ("r", "CDS/P/PanSTARRS/DR1/r")],
+        },
+        {
+            "survey": "DSS2",
+            "bands": [("blue", "CDS/P/DSS2/blue"), ("red", "CDS/P/DSS2/red")],
+        },
+    ]
+
+
+def fetch_l_survey_pairs(wcs, width, height, session):
+    """为无滤镜 L 科学帧抓取同巡天 g+r 两带模板（在 Actions 上并行/依次下载）。"""
+    wcs_dict = wcs_to_hips_dict(wcs, width, height)
+    attempts = []
+    for cand in _band_survey_pairs():
+        survey = cand["survey"]
+        try:
+            bands = []
+            for bname, hips in cand["bands"]:
+                label = f"{survey} {bname}"
+                params = {
+                    "hips": hips, "wcs": json.dumps(wcs_dict),
+                    "width": int(width), "height": int(height),
+                    "format": "fits", "projection": "TAN",
+                }
+                log(f"template L: fetching {label} ({hips}) exact WCS {width}x{height}")
+                data, n_finite = _fetch_hips_template(
+                    session, hips, params, width, height, label, attempts=2, deadline_s=110.0
+                )
+                bands.append({"band": bname, "hips": hips, "data": data,
+                              "finite": n_finite, "label": label})
+            return {
+                "survey": survey, "bands": bands, "fallback_center": False,
+                "attempts": attempts, "exact": True,
+            }
+        except Exception as e:
+            reason = f"{survey} g+r: {type(e).__name__}: {e}"
+            attempts.append(reason)
+            log(f"template L: {reason[:200]}; trying next survey")
+    # 精确 WCS 不可用时才用中心/视场后备抓取
+    cd = np.asarray(wcs.pixel_scale_matrix, dtype=float)
+    scale_deg = math.sqrt(abs(float(np.linalg.det(cd))))
+    fov = max(width, height) * scale_deg * 1.02
+    for cand in _band_survey_pairs():
+        survey = cand["survey"]
+        try:
+            bands = []
+            for bname, hips in cand["bands"]:
+                label = f"{survey} {bname}"
+                params = {
+                    "hips": hips,
+                    "ra": float(wcs.wcs.crval[0]),
+                    "dec": float(wcs.wcs.crval[1]),
+                    "fov": float(fov),
+                    "width": int(width), "height": int(height),
+                    "format": "fits", "projection": "TAN",
+                }
+                data, n_finite = _fetch_hips_template(
+                    session, hips, params, width, height, label, attempts=1, deadline_s=90.0
+                )
+                bands.append({"band": bname, "hips": hips, "data": data,
+                              "finite": n_finite, "label": label})
+            return {
+                "survey": survey, "bands": bands, "fallback_center": True,
+                "attempts": attempts, "exact": False,
+            }
+        except Exception as e:
+            reason = f"{survey} g+r center/fov: {type(e).__name__}: {e}"
+            attempts.append(reason)
+            log(f"template L: {reason[:200]}")
+    raise RuntimeError("L 波段 g+r 双带模板均不可用：" + "；".join(a.split(":")[0] for a in attempts[-4:]))
+
+
+def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
+    """用匹配亮星的孔径流量做非负线性拟合：science ≈ a_g T_g + a_r T_r。"""
+    h, w = sci.shape
+    # 用第一带（若有 r 则优先 r）做星点匹配
+    nbands = len(band_arrays)
+    p_refs = [
+        detect_peaks_v13(band_arrays[i], max_peaks=300, thresh_sigma=5.0, mask=band_masks[i])
+        for i in range(nbands)
+    ]
+    ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
+    if len(ps) < 4:
+        return None, {"reason": "科学帧星点不足"}
+    # 以模板星表为位置基准，反查科学帧（模板星更均匀；WCS已对齐）
+    r_idx = 1 if nbands > 1 else 0
+    pr = p_refs[r_idx].astype(float)
+    if len(pr) == 0:
+        return None, {"reason": "模板星点不足"}
+    base_mask = band_masks[r_idx]
+    base_img = band_arrays[r_idx]
+    std_s = _robust_std_mask(sci, mask_sci)
+    # 粗估 PSF，决定孔径
+    sig_s, _ = estimate_psf_sigma_single(sci, mask_sci)
+    sig_r, _ = estimate_psf_sigma_single(base_img, base_mask)
+    r_ap = max(5.0, 3.8 * max(sig_s, sig_r) + 1.0)
+    r_in = r_ap + 2.0
+    r_out = r_in + max(5.0, r_ap * 0.9)
+    area = math.pi * r_ap * r_ap
+    psf = ps.astype(float)
+    rows = []
+    used = set()
+    for rx, ry in pr:
+        dist = np.hypot(psf[:, 0] - float(rx), psf[:, 1] - float(ry))
+        k = int(np.argmin(dist))
+        if dist[k] > 2.8 or k in used:
+            continue
+        x, y = float(rx), float(ry)
+        fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+        if fs is None or fs < 12.0 * std_s * math.sqrt(area) or fs <= 0:
+            continue
+        fbs = []
+        ok = True
+        for i in range(nbands):
+            fb = aperture_flux_v13(band_arrays[i], x, y, r_ap, r_in, r_out, band_masks[i])
+            if fb is None or not np.isfinite(fb):
+                ok = False
+                break
+            fbs.append(max(float(fb), 0.0))
+        if not ok or max(fbs) <= 0:
+            continue
+        used.add(k)
+        rows.append((float(fs), fbs))
+        if len(rows) >= 110:
+            break
+    if len(rows) < 8:
+        return None, {"reason": f"多带匹配星点仅 {len(rows)} 颗", "n_stars": int(len(rows))}
+    rows.sort(key=lambda x: x[0], reverse=True)
+    if len(rows) >= 16:
+        rows = rows[int(0.15 * len(rows)): max(8, int(0.95 * len(rows)))]
+    fs = np.asarray([r[0] for r in rows], dtype=float)
+    F = np.asarray([r[1] for r in rows], dtype=float)  # (n, nbands)
+    # 归一化列尺度后用 NNLS，避免大动态范围导致数值问题
+    col = np.linalg.norm(F, axis=0)
+    col = np.where(col > 0, col, 1.0)
+    Fn = F / col
+    keep = np.ones(fs.size, dtype=bool)
+    coef = None
+    for _ in range(5):
+        if int(keep.sum()) < 6:
+            break
+        try:
+            c, _ = nnls(Fn[keep], fs[keep])
+        except Exception:
+            break
+        pred = Fn @ c
+        rel = (pred - fs) / np.maximum(fs, 1e-9)
+        med = float(np.median(rel[keep]))
+        mad = 1.4826 * float(np.median(np.abs(rel[keep] - med)))
+        scale = max(mad, 0.02)
+        nk = np.abs(rel - med) <= 2.5 * scale
+        if int(nk.sum()) < 6:
+            break
+        if np.array_equal(nk, keep):
+            keep = nk
+            break
+        keep = nk
+    if coef is None or int(keep.sum()) < 6:
+        return None, {"reason": "多带线性拟合失败", "n_stars": int(len(rows))}
+    c = coef / col
+    if c.sum() <= 0:
+        return None, {"reason": "多带权重全为 0", "n_stars": int(len(rows))}
+    c = c / c.sum()
+    # 与单带最佳相比检查复合模板是否真的降低残差
+    def rel_med(pred):
+        r = np.abs(pred - fs) / np.maximum(fs, 1e-9)
+        return float(np.median(r[keep]))
+    pred_comp = F @ c
+    best_single = min(
+        rel_med(F[:, i] * (np.dot(F[:, i], fs) / max(np.dot(F[:, i], F[:, i]), 1e-20)))
+        for i in range(nbands)
+    )
+    if rel_med(pred_comp) > best_single * 1.04:
+        ibest = int(np.argmin([
+            rel_med(F[:, i] * (np.dot(F[:, i], fs) / max(np.dot(F[:, i], F[:, i]), 1e-20)))
+            for i in range(nbands)
+        ]))
+        c = np.zeros(nbands, dtype=float)
+        c[ibest] = 1.0
+    return c, {
+        "n_stars": int(keep.sum()),
+        "n_stars_total": int(len(rows)),
+        "rel_scatter": float(np.median(np.abs((pred_comp - fs) / np.maximum(fs, 1e-9))[keep])),
+    }
+
+
+def zogy_difference_v13(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio, mask=None):
+    """ZOGY 差分（解析高斯 PSF 直接在完整频域构造 OTF，避免 FFT 零值伪影）。"""
+    h, w = new_img.shape
+    new_a = np.asarray(new_img, dtype=float).copy()
+    ref_a = np.asarray(ref_img, dtype=float).copy()
+    good_new = np.isfinite(new_a)
+    good_ref = np.isfinite(ref_a)
+    good = good_new & good_ref
+    if mask is not None:
+        good &= ~np.asarray(mask, dtype=bool)
+    if int(good.sum()) < 16:
+        raise RuntimeError("ZOGY 有效像素不足")
+    med_new = float(np.median(new_a[good]))
+    med_ref = float(np.median(ref_a[good]))
+    new_a = np.where(good_new, new_a, med_new)
+    ref_a = np.where(good_ref, ref_a, med_ref)
+    if mask is not None:
+        new_a[mask] = med_new
+        ref_a[mask] = med_ref
+    fy = np.fft.fftfreq(h)[:, None]
+    fx = np.fft.rfftfreq(w)[None, :]
+    f2 = fx * fx + fy * fy
+    f_new = np.exp(-2.0 * math.pi ** 2 * sigma_new_px ** 2 * f2)
+    f_ref = np.exp(-2.0 * math.pi ** 2 * sigma_ref_px ** 2 * f2)
+    new_hat = np.fft.rfft2(new_a)
+    ref_hat = np.fft.rfft2(ref_a)
+    s_new = _robust_std_mask(new_a, mask)
+    s_ref = _robust_std_mask(ref_a, mask)
+    b = float(flux_ratio)
+    denom = np.sqrt(
+        (s_new ** 2) * (np.abs(f_ref) ** 2) + (b * s_ref) ** 2 * (np.abs(f_new) ** 2)
+    )
+    floor = max(float(np.max(denom)) * 1e-12, 1e-30)
+    denom = np.maximum(denom, floor)
+    d_hat = (f_ref * new_hat - b * f_new * ref_hat) / denom
+    D = np.fft.irfft2(d_hat, s=(h, w))
+    const = math.sqrt((b * s_ref) ** 2 + s_new ** 2)
+    p_hat = f_ref * f_new * const / denom
+    s_hat = np.conj(p_hat) * d_hat
+    S = np.fft.irfft2(s_hat, s=(h, w))
+    if mask is not None:
+        D = np.where(mask, 0.0, D)
+        S = np.where(mask, 0.0, S)
+    s_std = _robust_std_mask(S.ravel(), mask.ravel() if mask is not None else None)
+    S_sigma = S / max(s_std, 1e-12)
+    if mask is not None:
+        S_sigma = np.where(mask, 0.0, S_sigma)
+    # 诊断量：用于比较不同版本/不同图像的残差水平
+    valid_mask = ~mask if mask is not None else np.ones_like(S_sigma, dtype=bool)
+    s_valid = S_sigma[valid_mask & np.isfinite(S_sigma)]
+    diag = {
+        "s_std_raw": float(s_std),
+        "s_p001": float(np.percentile(s_valid, 0.1)) if s_valid.size else 0.0,
+        "s_p50": float(np.percentile(s_valid, 50.0)) if s_valid.size else 0.0,
+        "s_p999": float(np.percentile(s_valid, 99.9)) if s_valid.size else 0.0,
+        "s_abs_gt5_frac": float(np.mean(np.abs(s_valid) > 5.0)) if s_valid.size else 0.0,
+        "d_std": float(robust_std(D[valid_mask])) if valid_mask.any() else 0.0,
+        "sigma_new_px": float(sigma_new_px),
+        "sigma_ref_px": float(sigma_ref_px),
+        "flux_ratio_b": float(b),
+    }
+    return D, S_sigma, diag
+
+
+def fill_science_mask_with_template(sci, ref, mask, flux_ratio):
+    out = np.asarray(sci, dtype=float).copy()
+    if mask is None or not np.asarray(mask).any():
+        return out
+    fill = float(flux_ratio) * np.asarray(ref, dtype=float)
+    out[mask] = fill[mask]
+    return out
+
+
+def find_candidates_v13(S_sigma, wcs, stars, exclude_mask=None, max_out=10):
+    h, w = S_sigma.shape
+    border = max(8, min(h, w) // 45)
+    work = np.array(S_sigma, dtype=float)
+    work[~np.isfinite(work)] = 0.0
+    work[:border, :] = 0.0
+    work[-border:, :] = 0.0
+    work[:, :border] = 0.0
+    work[:, -border:] = 0.0
+    bad = None
+    if exclude_mask is not None and np.asarray(exclude_mask).any():
+        bad = ndimage.binary_dilation(np.asarray(exclude_mask, dtype=bool), iterations=4)
+        work[bad] = 0.0
+    sm = ndimage.gaussian_filter(work, 1.0, mode="nearest")
+    mx = ndimage.maximum_filter(sm, size=7, mode="nearest")
+    ys, xs = np.where((sm == mx) & (sm > 5.0))
+    if len(xs) == 0:
+        return []
+    order = np.argsort(sm[ys, xs])[::-1]
+    chosen = []
+    out = []
+    for idx in order:
+        y = int(ys[idx])
+        x = int(xs[idx])
+        if bad is not None and bad[y, x]:
+            continue
+        snr = float(sm[y, x])
+        if any((x - cx) ** 2 + (y - cy) ** 2 < 7 * 7 for cx, cy, _ in chosen):
+            continue
+        y0, y1 = max(0, y - 3), min(h, y + 4)
+        x0, x1 = max(0, x - 3), min(w, x + 4)
+        patch = np.clip(work[y0:y1, x0:x1], 0.0, None)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        total = float(patch.sum())
+        if total > 0:
+            cx = float((patch * xx).sum() / total)
+            cy = float((patch * yy).sum() / total)
+        else:
+            cx, cy = float(x), float(y)
+        try:
+            ra, dec = wcs.all_pix2world(cx, cy, 0)
+            ra = float(ra) % 360.0
+            dec = float(dec)
+        except Exception:
+            ra = dec = float("nan")
+        chosen.append((cx, cy, snr))
+        cand = {
+            "x": round(cx, 2), "y": round(cy, 2),
+            "ra": round(ra, 6) if np.isfinite(ra) else None,
+            "dec": round(dec, 6) if np.isfinite(dec) else None,
+            "snr": round(snr, 2),
+        }
+        near = nearest_gaia(ra, dec, stars)
+        if near:
+            cand["nearest_gaia_arcsec"] = round(near[0], 2)
+            cand["nearest_gaia_g"] = round(near[1]["mag"], 2)
+            cand["nearest_gaia_id"] = near[1]["source_id"]
+        out.append(cand)
+        if len(out) >= max_out:
+            break
+    return out
+
 def process_file(path, job, session=None, cache=None):
     session = session or requests.Session()
     notes = []
-    data, wcs, header, load_notes = load_science_frame(path, job)
+    data_raw, wcs, header, load_notes, sat_raw = load_science_frame(path, job)
     notes.extend(load_notes)
-    h0, w0 = data.shape
+    h0, w0 = data_raw.shape
     factor = max(1, int(math.ceil(max(h0, w0) / MAX_DIM)))
     if factor > 1:
-        data = downsample_image(data, factor)
+        data = downsample_image(data_raw, factor)
         wcs = scale_wcs_for_factor(wcs, factor)
         notes.append(f"原图 {w0}x{h0}，按 {factor}x{factor} 块平均降采样到 {data.shape[1]}x{data.shape[0]}")
     else:
-        data = np.asarray(data, dtype=float)
+        data = np.asarray(data_raw, dtype=float)
     h, w = data.shape
-    band = pick_band(job.get("band"), header)
-    log(f"image {w}x{h}, band={band}, factor={factor}")
+    sat_work = build_work_sat_mask(sat_raw, factor, (h, w))
+    sci_invalid = (~np.isfinite(data)) | sat_work
+    sat_frac = float(sci_invalid.mean())
+    band = pick_band_v13(job.get("band"), header)
+    log(
+        f"image {w}x{h}, band={band}, factor={factor}, "
+        f"saturation/nonfinite mask={sat_frac * 100:.3f}%"
+    )
 
-    sci_bg, sci_sigma, sci_med = subtract_background(data)
-    sigma_s = estimate_psf_sigma(sci_bg)
-    center_ra, center_dec = wcs_center(wcs, w, h)
-    log(f"science center RA={center_ra:.5f} Dec={center_dec:+.5f}, PSF sigma={sigma_s:.2f}px")
+    tpl_info = {}
+    hole_frac = 0.0
+    ref_bg = None
+    ref_mask_src = None
+    dx = dy = 0.0
+    votes = sub_n = 0
+    pair_notes = []
 
-    ref_raw, tpl_info = fetch_template(wcs, w, h, band, session)
-    tpl_label = tpl_info["label"]
-    notes.append(f"历史模板：{tpl_label}")
+    if band == "L":
+        pair = None
+        try:
+            pair = fetch_l_survey_pairs(wcs, w, h, session)
+        except Exception as e:
+            pair_notes.append(f"L 双带模板路径失败：{str(e)[:140]}")
+            log(f"template L pair failed: {e}; falling back to single-band cascade")
+        if pair is not None:
+            cleaned = []
+            hole_union = np.zeros((h, w), dtype=bool)
+            for b in pair["bands"]:
+                filled, holes = repair_template_holes(b["data"])
+                bgsub, bgsurf, bginfo = subtract_background_v13(filled)
+                cleaned.append({
+                    "band": b["band"], "hips": b["hips"], "label": b["label"],
+                    "bgsub": bgsub, "holes": holes, "bg_info": bginfo,
+                })
+                hole_union |= holes
+            align_idx = next(
+                (i for i, bb in enumerate(cleaned) if bb["band"] in ("r", "red")), 0
+            )
+            ref_align = cleaned[align_idx]["bgsub"]
+            mask_align = cleaned[align_idx]["holes"]
+            dx, dy, votes, sub_n = refine_shift_subpixel(
+                data, ref_align, mask_sci=sci_invalid, mask_ref=mask_align
+            )
+            for bb in cleaned:
+                shifted, smask = shift_ref_and_mask(bb["bgsub"], bb["holes"], dx, dy)
+                bb["shifted"] = shifted
+                bb["shifted_mask"] = smask
+            weights, winfo = _fit_composite_weights(
+                data,
+                [bb["shifted"] for bb in cleaned],
+                sci_invalid,
+                [bb["shifted_mask"] for bb in cleaned],
+            )
+            if weights is None:
+                pair_notes.append(f"L g+r 合成失败（{winfo.get('reason', '未知')}），回退单带")
+                log(f"L composite fit failed: {winfo}; falling back to single-band")
+                pair = None
+            else:
+                active = [
+                    i for i, ww in enumerate(weights) if ww >= 0.03
+                ]
+                if not active:
+                    active = [int(np.argmax(weights))]
+                wnorm = weights[active] / max(float(weights[active].sum()), 1e-12)
+                weights = np.zeros_like(weights)
+                weights[active] = wnorm
+                ref_bg = np.zeros((h, w), dtype=float)
+                ref_mask_src = np.zeros((h, w), dtype=bool)
+                for i, ww in enumerate(weights):
+                    if ww <= 0:
+                        continue
+                    ref_bg += ww * cleaned[i]["shifted"]
+                    ref_mask_src |= cleaned[i]["shifted_mask"]
+                ref_bg, _ref_bgsurf, ref_bginfo = subtract_background_v13(
+                    ref_bg, invalid=ref_mask_src
+                )
+                active_names = [cleaned[i]["band"] for i in active]
+                if len(active_names) == 1:
+                    tpl_label = f"{pair['survey']} {active_names[0]}"
+                else:
+                    tpl_label = f"{pair['survey']} {'+'.join(active_names)} synthetic L"
+                tpl_band_str = "+".join(active_names)
+                tpl_info = {
+                    "survey": pair["survey"],
+                    "label": tpl_label,
+                    "band": tpl_band_str,
+                    "hips": ", ".join(cleaned[i]["hips"] for i in active),
+                    "source_band": "L",
+                    "fallback_center": bool(pair.get("fallback_center")),
+                    "exact_wcs": bool(pair.get("exact", False)),
+                    "synthetic": True,
+                    "bands": active_names,
+                    "weights": {cleaned[i]["band"]: round(float(weights[i]), 4) for i in active},
+                    "composite_fit": winfo,
+                    "bg_info": ref_bginfo,
+                    "attempts": pair.get("attempts") or [],
+                }
+                hole_frac = float(hole_union.mean())
+                log(
+                    f"template L composite: {tpl_label}, weights="
+                    + ", ".join(f"{k}:{v:.3f}" for k, v in tpl_info["weights"].items())
+                    + f", fit={winfo}"
+                )
+                notes.append(
+                    f"FILTER=L：使用 {tpl_label} 模板（权重 "
+                    + ", ".join(f"{k}={v:.2f}" for k, v in tpl_info["weights"].items())
+                    + "），用多带合成近似无滤镜波段以减弱颜色项残差"
+                )
+        if ref_bg is None:
+            # 回退单带 cascade（优先 r）
+            raw, info = fetch_template(wcs, w, h, "r", session)
+            tpl_label = info["label"]
+            filled, holes = repair_template_holes(raw)
+            bgsub, _tpl_bgsurf, tpl_bginfo = subtract_background_v13(filled)
+            # 注意：info 来自 r 模板；若科学帧为 L，单带仍有颜色项残差
+            dx, dy, votes, sub_n = refine_shift_subpixel(
+                data, bgsub, mask_sci=sci_invalid, mask_ref=holes
+            )
+            ref_bg, ref_mask_src = shift_ref_and_mask(bgsub, holes, dx, dy)
+            ref_bg, _ref_bgsurf, ref_bginfo = subtract_background_v13(
+                ref_bg, invalid=ref_mask_src
+            )
+            tpl_info = dict(info)
+            tpl_info.update({
+                "label": tpl_label,
+                "band": info.get("band") or "r",
+                "source_band": "L",
+                "synthetic": False,
+                "bands": [info.get("band") or "r"],
+                "weights": None,
+                "bg_info": ref_bginfo,
+            })
+            hole_frac = float(holes.mean())
+            notes.append(
+                f"FILTER=L 但仅取得 {tpl_label} 单带模板：无滤镜宽带与单带滤光片的颜色项残差无法完全消除"
+            )
+    else:
+        raw, info = fetch_template(wcs, w, h, band, session)
+        tpl_label = info["label"]
+        filled, holes = repair_template_holes(raw)
+        bgsub, _tpl_bgsurf, tpl_bginfo = subtract_background_v13(filled)
+        dx, dy, votes, sub_n = refine_shift_subpixel(
+            data, bgsub, mask_sci=sci_invalid, mask_ref=holes
+        )
+        ref_bg, ref_mask_src = shift_ref_and_mask(bgsub, holes, dx, dy)
+        ref_bg, _ref_bgsurf, ref_bginfo = subtract_background_v13(
+            ref_bg, invalid=ref_mask_src
+        )
+        tpl_info = dict(info)
+        tpl_info.update({
+            "label": tpl_label,
+            "band": info.get("band") or band,
+            "source_band": band,
+            "synthetic": False,
+            "bands": [info.get("band") or band],
+            "weights": None,
+            "bg_info": ref_bginfo,
+        })
+        hole_frac = float(holes.mean())
+
     if tpl_info.get("attempts"):
-        notes.append("模板级联跳过：" + "；".join(a.split(":")[0] for a in tpl_info["attempts"][-3:]))
+        notes.append(
+            "模板级联跳过：" + "；".join(a.split(":")[0] for a in tpl_info["attempts"][-3:])
+        )
     if tpl_info.get("fallback_center"):
         notes.append(f"{tpl_label} 模板使用中心/视场后备接口（可能与科学帧存在旋转差异）")
-    ref_bg, ref_sigma, ref_med = subtract_background(ref_raw)
-    sigma_r = estimate_psf_sigma(ref_bg)
-    log(f"{tpl_label} template fetched, PSF sigma={sigma_r:.2f}px")
+    if ref_mask_src is None:
+        ref_mask_src = np.zeros((h, w), dtype=bool)
+    notes.append(f"历史模板：{tpl_label}")
+    log(
+        f"template selected: {tpl_label}; shift dx={dx:.3f} dy={dy:.3f} "
+        f"(votes={votes}, subpixel_centroids={sub_n}); holes={hole_frac * 100:.3f}%"
+    )
 
-    dx, dy, votes = refine_shift(sci_bg, ref_bg)
-    if dx or dy:
-        ref_bg = ndimage.shift(ref_bg, (dy, dx), order=1, mode="nearest", prefilter=False)
-    log(f"alignment shift dx={dx:.2f} dy={dy:.2f} (votes={votes})")
+    # 先测粗略 PSF，用于星点孔径
+    sigma_s_rough, _ = estimate_psf_sigma_single(data, sci_invalid)
+    sigma_r_rough, _ = estimate_psf_sigma_single(ref_bg, ref_mask_src)
+    flat_map, flat_info = fit_photometric_flat_v13(
+        data, ref_bg, sci_invalid, ref_mask_src, sigma_s_rough, sigma_r_rough
+    )
+    if flat_info.get("applied"):
+        sci_flat = data / flat_map
+        notes.append(
+            f"乘性平场：用 {flat_info.get('n_stars')} 颗匹配星流量比拟合二次曲面，"
+            f"响应范围 {flat_info.get('range_min', 1.0):.3f}–{flat_info.get('range_max', 1.0):.3f}"
+        )
+        log(
+            f"photometric flat applied: stars={flat_info.get('n_stars')} "
+            f"range={flat_info.get('range_min'):.3f}-{flat_info.get('range_max'):.3f} "
+            f"log_scatter={flat_info.get('log_scatter'):.4f}"
+        )
+    else:
+        sci_flat = data.copy()
+        notes.append(f"未应用星点乘性平场：{flat_info.get('reason', '未知')}")
+        log(f"photometric flat skipped: {flat_info}")
 
-    flux_ratio = estimate_flux_ratio(sci_bg, ref_bg, sigma_s, sigma_r)
-    log(f"flux ratio science/{tpl_label} = {flux_ratio:.4g}")
-    D, S_sigma = zogy_difference(sci_bg, ref_bg, sigma_s, sigma_r, flux_ratio)
+    sci_bg, _sci_sky_surf, sci_bg_info = subtract_background_v13(sci_flat, sci_invalid)
+    sci_bg[~np.isfinite(sci_bg)] = 0.0
+    log(
+        f"science low-order sky subtracted: blocks_used={sci_bg_info.get('blocks_used')}, "
+        f"rms={sci_bg_info.get('rms'):.3g}"
+    )
 
+    # 平场/去背景后再做一次亚像素微调（残留位移通常很小）
+    dx2, dy2, votes2, sub2 = refine_shift_subpixel(
+        sci_bg, ref_bg, mask_sci=sci_invalid, mask_ref=ref_mask_src
+    )
+    if votes2 >= 3 and (abs(dx2) > 0.05 or abs(dy2) > 0.05):
+        ref_bg, ref_mask_src = shift_ref_and_mask(ref_bg, ref_mask_src, dx2, dy2)
+        dx += dx2
+        dy += dy2
+        votes = max(votes, votes2)
+        sub_n = max(sub_n, sub2)
+        log(f"secondary subpixel shift dx2={dx2:.3f} dy2={dy2:.3f} (votes={votes2}); total dx={dx:.3f} dy={dy:.3f}")
+    else:
+        dx2 = dy2 = 0.0
+    ref_bg, _ref_bgsurf2, _ref_bginfo2 = subtract_background_v13(
+        ref_bg, invalid=ref_mask_src
+    )
+
+    psf_info = estimate_matched_psf_v13(sci_bg, ref_bg, sci_invalid, ref_mask_src)
+    sigma_s = float(psf_info["sigma_s"])
+    sigma_r = float(psf_info["sigma_r"])
+    log(
+        f"PSF sigma: science={sigma_s:.3f}px template={sigma_r:.3f}px "
+        f"(paired={psf_info.get('paired')}, pairs={psf_info.get('pairs_used')}/{psf_info.get('pairs_fitted')}, "
+        f"mad_s={psf_info.get('mad_s', 0):.3f}, mad_r={psf_info.get('mad_r', 0):.3f})"
+    )
+
+    flux_ratio, ratio_info = estimate_flux_ratio_v13(
+        sci_bg, ref_bg, sci_invalid, ref_mask_src, sigma_s, sigma_r
+    )
+    log(
+        f"flux ratio science/template = {flux_ratio:.5g} "
+        f"(used={ratio_info.get('n_used')}/{ratio_info.get('n_pairs')}, "
+        f"mad_frac={ratio_info.get('ratio_mad_frac', 0):.3f}, quads={ratio_info.get('quadrants')})"
+    )
+
+    comb_mask = np.asarray(sci_invalid, dtype=bool) | np.asarray(ref_mask_src, dtype=bool)
+    sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
+    D, S_sigma, zdiag = zogy_difference_v13(
+        sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask
+    )
+    zdiag["masked_fraction"] = round(float(comb_mask.mean()), 5)
+    log(
+        f"ZOGY done: S percentiles p0.1={zdiag['s_p001']:.1f} p99.9={zdiag['s_p999']:.1f} "
+        f"|S|>5 frac={zdiag['s_abs_gt5_frac'] * 100:.3f}% D_std={zdiag['d_std']:.3g}"
+    )
+
+    center_ra, center_dec = wcs_center(wcs, w, h)
     radius_deg = cone_radius_deg(wcs, w, h, center_ra, center_dec)
     log(f"Gaia cone search radius={radius_deg:.4f} deg (DR4/DR3 with cache)")
     gaia_all, gaia_release = fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=cache)
@@ -1403,16 +2725,20 @@ def process_file(path, job, session=None, cache=None):
     gaia_draw = sorted(gaia_all, key=lambda s: (0 if s.get("variable") else 1, s["mag"]))[:280]
     gaia_var_count = sum(1 for s in gaia_all if s.get("variable"))
     gaia_var_drawn = sum(1 for s in gaia_draw if s.get("variable"))
-    candidates = find_candidates(S_sigma, wcs, gaia_all, max_out=10)
+    candidates = find_candidates_v13(
+        S_sigma, wcs, gaia_all, exclude_mask=comb_mask, max_out=10
+    )
     log(f"ZOGY candidates >5 sigma: {len(candidates)}, variables: {gaia_var_count}")
 
     scale_arcsec = math.sqrt(abs(float(np.linalg.det(wcs.pixel_scale_matrix)))) * 3600.0
     filename = job.get("filename") or Path(path).name
+    tpl_band_str = tpl_info.get("band") or band
     meta = {
-        "pipeline": "cascn-online-verify/1.2",
+        "pipeline": "cascn-online-verify/1.3",
         "processed_at": datetime.now(timezone.utc).isoformat(),
         "filename": filename,
         "band": band,
+        "raw_filter": str(header.get("FILTER", "")).strip(),
         "shape": [int(h), int(w)],
         "downsample_factor": int(factor),
         "pixel_scale_arcsec": round(scale_arcsec, 4),
@@ -1420,17 +2746,34 @@ def process_file(path, job, session=None, cache=None):
         "fwhm": {
             "science_px": round(sigma_s, 3),
             "template_px": round(sigma_r, 3),
-            "sdss_px": round(sigma_r, 3),
             "science_arcsec": round(sigma_s * 2.3548 * scale_arcsec, 3),
+            "template_arcsec": round(sigma_r * 2.3548 * scale_arcsec, 3),
         },
-        "shift": {"dx": round(dx, 2), "dy": round(dy, 2), "votes": int(votes)},
+        "shift": {
+            "dx": round(dx, 3), "dy": round(dy, 3),
+            "votes": int(votes), "subpixel_centroids": int(sub_n),
+        },
         "flux_ratio": float(flux_ratio),
         "template": {
             "survey": tpl_info.get("survey") or "",
             "label": tpl_label,
-            "band": tpl_info.get("band") or "",
+            "band": tpl_band_str,
             "hips": tpl_info.get("hips") or "",
+            "source_band": tpl_info.get("source_band") or band,
+            "synthetic": bool(tpl_info.get("synthetic")),
+            "bands": tpl_info.get("bands") or [],
+            "weights": tpl_info.get("weights"),
             "fallback_center": bool(tpl_info.get("fallback_center")),
+            "exact_wcs": bool(tpl_info.get("exact_wcs", not tpl_info.get("fallback_center"))),
+        },
+        "preprocessing": {
+            "flat": flat_info,
+            "science_sky_background": sci_bg_info,
+            "template_hole_fraction": round(hole_frac, 5),
+            "saturation_masked_fraction": round(sat_frac, 5),
+            "psf": psf_info,
+            "flux_ratio": ratio_info,
+            "zogy": zdiag,
         },
         "gaia_source": gaia_release,
         "gaia_count": len(gaia_all),
@@ -1448,17 +2791,21 @@ def process_file(path, job, session=None, cache=None):
         sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates,
         filename, band, meta,
     )
-
     base_extra = {
         "FILTER": band,
         "TEMPLATE": tpl_label,
+        "TMPLBAND": tpl_band_str,
         "SURVEY": tpl_info.get("survey") or "",
         "HIPS": tpl_info.get("hips") or "",
+        "SYNTHL": 1 if tpl_info.get("synthetic") else 0,
         "FLUXRAT": float(flux_ratio),
         "PSFSIGS": round(float(sigma_s), 4),
         "PSFSIGR": round(float(sigma_r), 4),
         "ALIGNDX": round(float(dx), 4),
         "ALIGNDY": round(float(dy), 4),
+        "FLATMIN": round(float(flat_info.get("range_min", 1.0)), 4),
+        "FLATMAX": round(float(flat_info.get("range_max", 1.0)), 4),
+        "SATFRAC": round(float(sat_frac), 5),
         "ORIGFILE": os.path.basename(str(filename)),
     }
     products = {
