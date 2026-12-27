@@ -1482,49 +1482,66 @@ def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0,
 
 
 def build_galaxy_core_mask(img, star_mask=None, sigma_px=16.0, peak_frac=0.30,
-                            noise_k=6.0):
-    """掩膜星系核/内盘等强延展面亮度区域。
+                            noise_k=6.0, feather_frac=0.55):
+    """掩膜星系核/内盘强延展面亮度区域，并返回羽化权重。
 
-    先去掉亮星掩膜内的像素，再对 science 做 sigma=16px 高斯平滑找大尺度
-    延展峰；以 max(5*平滑图噪声, peak_frac*平滑峰值) 为阈值，只遮住最亮的
-    核区（约 1–6% 视场），避免把整个宿主星系和旋臂都遮掉导致漏掉 SN。
+    先去掉亮星掩膜内像素，再对 science 做 sigma=16px 高斯平滑；
+    核心阈值 max(6*平滑噪声, peak_frac*峰值)。为避免生硬圆盘边界，
+    在阈值外按 feather_frac 宽度做 smoothstep 羽化：核心内 alpha=1，
+    阈值外 alpha 平滑降到 0；ZOGY 前把 science 按 alpha 与缩放模板混合，
+    使残差在过渡带平滑衰减而不是突然截断。
+    返回 (binary_mask, alpha_mask, info)。
     """
     a = np.asarray(img, dtype=float)
     work = np.where(np.isfinite(a), a, 0.0).copy()
-    if star_mask is not None and np.asarray(star_mask).any():
-        smask = np.asarray(star_mask, dtype=bool)
+    smask = np.asarray(star_mask, dtype=bool) if star_mask is not None else None
+    if smask is not None and smask.any():
         work[smask] = 0.0
-    # 去掉负背景
     med = float(np.median(work))
     work = np.clip(work - med, 0.0, None)
     work[work > np.percentile(work, 99.95)] = 0.0
     smooth = ndimage.gaussian_filter(work, float(sigma_px), mode="nearest")
-    valid = ~smask if star_mask is not None else np.ones_like(smooth, dtype=bool)
+    valid = ~smask if smask is not None else np.ones_like(smooth, dtype=bool)
     vals = smooth[valid]
+    zero_mask = np.zeros_like(a, dtype=bool)
+    zero_alpha = np.zeros_like(a, dtype=float)
     if vals.size < 100:
-        return np.zeros_like(a, dtype=bool), {"applied": False, "reason": "too few valid"}
+        return zero_mask, zero_alpha, {"applied": False, "reason": "too few valid"}
     peak = float(np.percentile(vals, 99.99))
     med_s = float(np.median(vals))
     mad_s = 1.4826 * float(np.median(np.abs(vals - med_s)))
     if not np.isfinite(peak) or peak <= med_s + 5.0 * max(mad_s, 1e-9):
-        return np.zeros_like(a, dtype=bool), {"applied": False, "reason": "no extended bright source"}
+        return zero_mask, zero_alpha, {"applied": False, "reason": "no extended bright source"}
     thresh = max(med_s + noise_k * max(mad_s, 1e-9), med_s + float(peak_frac) * (peak - med_s))
     mask = smooth > thresh
     frac = float(mask.mean())
+    # 羽化：从 thresh 向外降到 thresh - feather_width，smoothstep 0->1
+    low_thresh = med_s + (1.0 - float(feather_frac)) * float(peak_frac) * (peak - med_s)
+    low_thresh = min(low_thresh, thresh * 0.98)
+    feather_width = max(thresh - low_thresh, 1e-9)
+    u = np.clip((smooth - low_thresh) / feather_width, 0.0, 1.0)
+    alpha = u * u * (3.0 - 2.0 * u)
+    if smask is not None:
+        alpha[smask] = 0.0
+    feather_region = alpha > 0.02
+    ffrac = float(feather_region.mean())
     info = {
         "applied": bool(frac >= 0.001 and frac <= 0.35),
         "sigma_px": float(sigma_px),
         "peak_frac": float(peak_frac),
+        "feather_frac": float(feather_frac),
         "threshold": float(thresh),
+        "low_threshold": float(low_thresh),
         "smooth_peak": float(peak),
         "smooth_mad": float(mad_s),
         "fraction": round(frac, 5),
+        "feather_fraction": round(ffrac, 5),
     }
     if frac < 0.001:
-        return np.zeros_like(a, dtype=bool), {**info, "reason": "mask too small"}
+        return zero_mask, zero_alpha, {**info, "applied": False, "reason": "mask too small"}
     if frac > 0.35:
-        return np.zeros_like(a, dtype=bool), {**info, "reason": "mask too large"}
-    return mask, info
+        return zero_mask, zero_alpha, {**info, "applied": False, "reason": "mask too large"}
+    return mask, alpha, info
 
 
 def stretch_img(img):
@@ -3281,25 +3298,33 @@ def process_file(path, job, session=None, cache=None):
     bright_mask = build_gaia_bright_mask(
         wcs, gaia_all, h, w, mag_limit=17.0, radius_px=14.0, variable_radius=True
     )
-    galaxy_mask, galaxy_mask_info = build_galaxy_core_mask(
-        sci_bg, star_mask=bright_mask, sigma_px=16.0, peak_frac=0.30, noise_k=6.0
+    galaxy_mask, galaxy_alpha, galaxy_mask_info = build_galaxy_core_mask(
+        sci_bg, star_mask=bright_mask, sigma_px=16.0, peak_frac=0.30, noise_k=6.0,
+        feather_frac=0.55,
     )
-    comb_mask = (
+    if not galaxy_mask_info.get("applied"):
+        galaxy_mask = np.zeros((h, w), dtype=bool)
+        galaxy_alpha = np.zeros((h, w), dtype=float)
+    fill_mask = (
         np.asarray(sci_invalid, dtype=bool)
         | np.asarray(ref_mask_src, dtype=bool)
         | bright_mask
-        | galaxy_mask
     )
+    # ZOGY 统计/置零的核心掩膜；候选排除用包含羽化过渡带的更宽掩膜
+    zogy_mask = fill_mask | galaxy_mask
+    comb_mask = zogy_mask | (galaxy_alpha > 0.05)
     log(
         f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
         f"(Gaia G<=17.0, variable r=6-26px); galaxy-core mask: "
-        f"{float(galaxy_mask.mean()) * 100:.3f}% (applied={galaxy_mask_info.get('applied')}); "
+        f"{float(galaxy_mask.mean()) * 100:.3f}% core, "
+        f"{float((galaxy_alpha > 0.05).mean()) * 100:.3f}% with feather "
+        f"(applied={galaxy_mask_info.get('applied')}); "
         f"combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
     if galaxy_mask_info.get("applied"):
         notes.append(
-            f"星系核掩膜：大尺度平滑面亮度阈值掩膜，占视场 "
-            f"{float(galaxy_mask.mean()) * 100:.2f}%"
+            f"星系核掩膜：大尺度平滑面亮度阈值 + 55% 宽度羽化，"
+            f"核心占视场 {float(galaxy_mask.mean()) * 100:.2f}%"
         )
     # 经验 PSF：若星点足够则用经验 PSF，否则退回解析高斯
     psf_new_emp, emp_s_info = build_empirical_psf(
@@ -3319,7 +3344,13 @@ def process_file(path, job, session=None, cache=None):
             f"empirical PSF unavailable (science={emp_s_info}, template={emp_r_info}); "
             "using Gaussian PSF"
         )
-    sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
+    sci_use = fill_science_mask_with_template(sci_bg, ref_bg, fill_mask, flux_ratio)
+    # 星系核按羽化权重 alpha 与缩放模板混合：alpha=1 完全置零残差，
+    # 过渡带平滑衰减，避免差分图出现生硬圆盘切边。
+    if galaxy_alpha is not None and float(np.max(galaxy_alpha)) > 0.0:
+        aa = np.clip(np.asarray(galaxy_alpha, dtype=float), 0.0, 1.0)
+        blend_tpl = float(flux_ratio) * np.asarray(ref_bg, dtype=float)
+        sci_use = (1.0 - aa) * sci_use + aa * blend_tpl
     # S_corr 的源噪声系数：science 用 header gain 估算 ADU 方差系数；
     # template HiPS 更深，按 flux_ratio 缩放等效增益；配准误差取对齐残差 RMS。
     # 先读 EGAIN（e-/ADU，ZWO 头里的 GAIN=100 是增益档位不是 e-/ADU）。
@@ -3352,7 +3383,7 @@ def process_file(path, job, session=None, cache=None):
         f"astrom_sigma_px={astrom_sigma:.3f}"
     )
     D, S_sigma, zdiag = zogy_difference_v13(
-        sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask,
+        sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=zogy_mask,
         psf_new=psf_new_emp if use_emp else None,
         psf_ref=psf_ref_emp if use_emp else None,
         alpha_new=alpha_new, alpha_ref=alpha_ref,
@@ -3419,6 +3450,7 @@ def process_file(path, job, session=None, cache=None):
             "saturation_masked_fraction": round(sat_frac, 5),
             "bright_star_masked_fraction": round(float(bright_mask.mean()), 5),
             "galaxy_core_masked_fraction": round(float(galaxy_mask.mean()), 5),
+            "galaxy_core_feather_fraction": round(float((galaxy_alpha > 0.05).mean()), 5),
             "galaxy_core_mask": galaxy_mask_info,
             "gaia_photometry_stars": len(gaia_pt_sources),
             "psf": psf_info,
