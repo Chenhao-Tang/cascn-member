@@ -3020,7 +3020,7 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
         if sig <= 0:
             basis.append(ref.copy())
         else:
-            basis.append(gaussian_filter(ref, float(sig), mode="nearest").astype(np.float32))
+            basis.append(ndimage.gaussian_filter(ref, float(sig), mode="nearest").astype(np.float32))
     # 训练像素：未饱和、有效、避开星系核/孔洞的 Gaia 星点 21x21 分钟
     good_fit = ~np.asarray(filled_mask, dtype=bool)
     rows_idx = []
@@ -3074,7 +3074,7 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
     if galaxy_alpha is not None:
         D *= (1.0 - np.clip(galaxy_alpha, 0.0, 1.0)).astype(np.float32)
     D[np.asarray(stat_mask, dtype=bool)] = 0.0
-    M = gaussian_filter(D, float(sigma_s), mode="nearest").astype(np.float32)
+    M = ndimage.gaussian_filter(D, float(sigma_s), mode="nearest").astype(np.float32)
     vm = ~np.asarray(valid_mask, dtype=bool)
     if int(vm.sum()) < 1000:
         vm = np.ones((h, w), dtype=bool)
