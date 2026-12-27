@@ -3035,7 +3035,7 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
     # 避免只靠 Gaia 星表位置在色差/混合星场里拟合不稳。
     try:
         peaks_sci = detect_peaks_v13(
-            np.asarray(sci, dtype=float), max_peaks=800, thresh_sigma=7.0,
+            np.asarray(sci, dtype=float), max_peaks=6000, thresh_sigma=7.0,
             mask=(fit_mask if fit_mask is None else ~good_fit),
         )
     except Exception:
