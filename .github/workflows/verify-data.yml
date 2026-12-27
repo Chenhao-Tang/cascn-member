@@ -17,6 +17,21 @@ on:
         required: false
         type: string
         default: "GET"
+      dry_run:
+        description: "Run local mode and only export artifact (no B2/Worker upload)"
+        required: false
+        type: boolean
+        default: false
+      filename:
+        description: "Filename for dry_run title metadata"
+        required: false
+        type: string
+        default: "upload.fits"
+      band:
+        description: "Filter/band for dry_run"
+        required: false
+        type: string
+        default: "L"
 
 permissions:
   contents: read
@@ -92,7 +107,15 @@ jobs:
           ASTROMETRY_TIMEOUT: "180"
           PYTHONUNBUFFERED: "1"
         run: |
-          if [ -n "${{ inputs.source_url }}" ]; then
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python pipeline/verify_data.py \
+              --input /tmp/cascn_source/source.fits \
+              --output-dir /tmp/cascn_verify/out \
+              --filename "${{ inputs.filename }}" \
+              --band "${{ inputs.band }}" \
+              --worker-url "$VERIFY_WORKER_URL" \
+              --secret "$VERIFY_SHARED_SECRET"
+          elif [ -n "${{ inputs.source_url }}" ]; then
             python pipeline/verify_data.py --check-id "${{ inputs.check_id }}" --source-file /tmp/cascn_source/source.fits
           else
             python pipeline/verify_data.py --check-id "${{ inputs.check_id }}"

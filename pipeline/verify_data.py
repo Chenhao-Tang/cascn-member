@@ -1252,6 +1252,47 @@ def gaia_pixel_coords(wcs, stars, h, w):
     return pts
 
 
+def gaia_point_sources(wcs, stars, h, w, mag_lo=12.8, mag_hi=16.8, max_n=260):
+    """选出适合测光/PSF 的 Gaia 点源（避开最亮饱和端），返回 (x, y, mag) 列表。"""
+    pts = gaia_pixel_coords(wcs, stars, h, w)
+    picked = []
+    for x, y, s in pts:
+        mag = s.get("mag")
+        if mag is None:
+            continue
+        try:
+            mag = float(mag)
+        except (TypeError, ValueError):
+            continue
+        if mag_lo <= mag <= mag_hi:
+            picked.append((float(x), float(y), mag))
+    picked.sort(key=lambda t: t[2])
+    if len(picked) <= max_n:
+        return picked
+    # 均匀抽样，保证视场各区域都有星点用于空间拟合
+    idx = np.linspace(0, len(picked) - 1, max_n).astype(int)
+    return [picked[i] for i in idx]
+
+
+def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0):
+    """亮星掩膜：HiPS 模板亮星核心/翼部存在饱和与非线性，必须从差分中遮掉。"""
+    mask = np.zeros((h, w), dtype=bool)
+    pts = gaia_pixel_coords(
+        wcs, [s for s in (stars or []) if float(s.get("mag") or 99) <= mag_limit], h, w
+    )
+    r2 = float(radius_px) ** 2
+    for x, y, _s in pts:
+        x0 = max(0, int(math.floor(x - radius_px)))
+        x1 = min(w, int(math.ceil(x + radius_px)) + 1)
+        y0 = max(0, int(math.floor(y - radius_px)))
+        y1 = min(h, int(math.ceil(y + radius_px)) + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        mask[y0:y1, x0:x1] |= ((xx - x) ** 2 + (yy - y) ** 2) <= r2
+    return mask
+
+
 def stretch_img(img):
     arr = np.asarray(img, dtype=float)
     finite = arr[np.isfinite(arr)]
@@ -1293,7 +1334,7 @@ def make_triplet(sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates, filename, 
     )
     # 差分图使用黑白灰度：白 = 正流量（新增亮源），黑 = 负残差，中灰 = 0
     axes[2].imshow(
-        S_sigma, origin="lower", extent=extent, cmap="gray", vmin=-8.0, vmax=8.0,
+        S_sigma, origin="lower", extent=extent, cmap="gray", vmin=-5.0, vmax=5.0,
         interpolation="nearest", aspect="equal",
     )
     tpl_meta = meta.get("template") or {}
@@ -1348,7 +1389,7 @@ def make_triplet(sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates, filename, 
     fig.text(
         0.5, 0.025,
         f"Science: uploaded frame  |  Template: {template_label} via CDS HiPS2FITS (resampled to image WCS)  |  "
-        "ZOGY S: grayscale, white = positive flux, black = negative residual; scale -8 to +8 sigma",
+        "ZOGY S: grayscale, white = positive flux, black = negative residual; scale -5 to +5 sigma",
         ha="center", color="#a9badb", fontsize=9.5,
     )
     fig.subplots_adjust(left=0.01, right=0.99, top=0.90, bottom=0.075, wspace=0.025)
@@ -1771,61 +1812,122 @@ def aperture_flux_v13(img, x, y, r, r_in, r_out, mask=None):
     return float(np.nansum(sub[apv] - bg))
 
 
-def estimate_psf_sigma_single(img, mask=None):
-    peaks = detect_peaks_v13(img, max_peaks=220, thresh_sigma=5.2, mask=mask)
-    if len(peaks) == 0:
-        return 1.5, 0
-    h, w = img.shape
-    r = 8
-    fitter = fitting.LevMarLSQFitter()
-    yy, xx = np.mgrid[-r: r + 1, -r: r + 1]
-    fitted = []
+def _measure_unsaturated_psf(
+    img, mask=None, star_list=None, max_peaks=20000, thresh_sigma=3.8, max_fits=180,
+    amp_lo_sigma=8.0, amp_hi_sigma=24.0, sigma_lo=0.25, sigma_hi=2.5,
+):
+    """在未饱和的暗/中等亮度星点上测高斯 PSF。
+
+    不能直接用最亮的一批峰：HiPS 模板常有亮星核心饱和/展宽（PS1 亮星拟合
+    会得到 2–3 px 的假 PSF），会把 ZOGY 的 PSF 匹配带偏。这里先用较深阈值
+    取峰，再只保留峰高 8–24 倍背景稳健噪声的星点，并用 MAD 剔除延展源。
+    """
+    a = np.asarray(img, dtype=float)
+    h, w = a.shape
+    noise = float(_robust_std_mask(a, mask))
+    if not np.isfinite(noise) or noise <= 0:
+        return 1.5, 0, 0.0, 0.0
+    vals = []
+    used = 0
+    if star_list:
+        for xx, yy, _mag in star_list[:max_fits]:
+            xi, yi = int(round(float(xx))), int(round(float(yy)))
+            if xi < 9 or yi < 9 or xi >= w - 9 or yi >= h - 9:
+                continue
+            if mask is not None and mask[yi - 8: yi + 9, xi - 8: xi + 9].any():
+                continue
+            fit = _fit_gauss_stamp(a, xx, yy, r=8, mask=mask)
+            if fit is None:
+                continue
+            sig = float(fit["sigma"])
+            if sigma_lo <= sig <= sigma_hi:
+                vals.append(sig)
+            used += 1
+        if len(vals) < 6:
+            vals = []
+            used = 0
+        else:
+            arr = np.asarray(vals, dtype=float)
+            med = float(np.median(arr))
+            mad = 1.4826 * float(np.median(np.abs(arr - med)))
+            if arr.size > 5 and mad > 0:
+                keep = np.abs(arr - med) <= 2.8 * max(mad, 0.05)
+                if int(keep.sum()) >= 4:
+                    arr = arr[keep]
+                    med = float(np.median(arr))
+                    mad = 1.4826 * float(np.median(np.abs(arr - med)))
+            return float(min(max(med, 0.25), 6.0)), int(arr.size), float(mad), noise
+    peaks = detect_peaks_v13(
+        a, max_peaks=max_peaks, thresh_sigma=thresh_sigma, mask=mask
+    )
     for x, y in peaks:
         xi, yi = int(x), int(y)
-        if xi < r or yi < r or xi >= w - r or yi >= h - r:
+        if xi < 9 or yi < 9 or xi >= w - 9 or yi >= h - 9:
             continue
-        if mask is not None and mask[yi - r: yi + r + 1, xi - r: xi + r + 1].any():
+        if mask is not None and mask[yi - 8: yi + 9, xi - 8: xi + 9].any():
             continue
-        raw = img[yi - r: yi + r + 1, xi - r: xi + r + 1]
-        if not np.all(np.isfinite(raw)):
+        st = a[yi - 8: yi + 9, xi - 8: xi + 9]
+        if not np.all(np.isfinite(st)):
             continue
-        ring = np.concatenate([raw[0, :], raw[-1, :], raw[:, 0], raw[:, -1]])
-        local_bg = float(np.median(ring))
-        stamp = raw - local_bg
-        peak_val = float(np.max(stamp))
-        if not np.isfinite(peak_val) or peak_val <= 0:
+        ring = np.concatenate([st[0, :], st[-1, :], st[:, 0], st[:, -1]])
+        pv = float(np.max(st) - np.median(ring))
+        if not (amp_lo_sigma * noise <= pv <= amp_hi_sigma * noise):
             continue
-        try:
-            g0 = models.Gaussian2D(
-                amplitude=peak_val, x_mean=0.0, y_mean=0.0,
-                x_stddev=1.6, y_stddev=1.6,
-                bounds={
-                    "amplitude": (peak_val * 0.2, peak_val * 3.0),
-                    "x_mean": (-2.0, 2.0), "y_mean": (-2.0, 2.0),
-                    "x_stddev": (0.3, 7.0), "y_stddev": (0.3, 7.0),
-                },
-            )
-            fit = fitter(g0, xx, yy, stamp)
-            sx = float(fit.x_stddev.value)
-            sy = float(fit.y_stddev.value)
-            if 0.3 <= sx <= 7.5 and 0.3 <= sy <= 7.5:
-                if max(sx, sy) / max(min(sx, sy), 1e-6) <= 1.95:
-                    fitted.append(math.sqrt(sx * sy))
-        except Exception:
-            pass
-    if not fitted:
-        return 1.5, 0
-    arr = np.asarray(fitted, dtype=float)
+        fit = _fit_gauss_stamp(a, x, y, r=8, mask=mask)
+        if fit is None:
+            continue
+        sig = float(fit["sigma"])
+        if sigma_lo <= sig <= sigma_hi:
+            vals.append(sig)
+            if len(vals) >= max_fits:
+                break
+        used += 1
+    if len(vals) < 6:
+        # 视场较浅/噪声较大时退回更宽亮度范围，仍排除最亮饱和端
+        vals = []
+        used = 0
+        for x, y in peaks:
+            xi, yi = int(x), int(y)
+            if xi < 9 or yi < 9 or xi >= w - 9 or yi >= h - 9:
+                continue
+            if mask is not None and mask[yi - 8: yi + 9, xi - 8: xi + 9].any():
+                continue
+            st = a[yi - 8: yi + 9, xi - 8: xi + 9]
+            if not np.all(np.isfinite(st)):
+                continue
+            ring = np.concatenate([st[0, :], st[-1, :], st[:, 0], st[:, -1]])
+            pv = float(np.max(st) - np.median(ring))
+            if not (6.0 * noise <= pv <= 80.0 * noise):
+                continue
+            fit = _fit_gauss_stamp(a, x, y, r=8, mask=mask)
+            if fit is None:
+                continue
+            sig = float(fit["sigma"])
+            if 0.25 <= sig <= 6.0:
+                vals.append(sig)
+                if len(vals) >= 120:
+                    break
+            used += 1
+    if not vals:
+        return 1.5, 0, 0.0, noise
+    arr = np.asarray(vals, dtype=float)
     med = float(np.median(arr))
     mad = 1.4826 * float(np.median(np.abs(arr - med)))
-    if len(arr) > 5 and mad > 0:
-        arr = arr[np.abs(arr - med) <= 3.0 * max(mad, 0.05)]
-        if arr.size:
+    if arr.size > 5 and mad > 0:
+        keep = np.abs(arr - med) <= 2.8 * max(mad, 0.05)
+        if int(keep.sum()) >= 4:
+            arr = arr[keep]
             med = float(np.median(arr))
-    return float(min(max(med, 0.3), 7.5)), int(arr.size)
+            mad = 1.4826 * float(np.median(np.abs(arr - med)))
+    return float(min(max(med, 0.25), 6.0)), int(arr.size), float(mad), noise
 
 
-def fit_photometric_flat_v13(sci, ref, mask_sci, mask_ref, sigma_s=None, sigma_r=None):
+def estimate_psf_sigma_single(img, mask=None, star_list=None):
+    sigma, n, _mad, _noise = _measure_unsaturated_psf(img, mask=mask, star_list=star_list)
+    return float(sigma), int(n)
+
+
+def fit_photometric_flat_v13(sci, ref, mask_sci, mask_ref, sigma_s=None, sigma_r=None, star_list=None):
     """用科学帧/模板匹配星点的孔径流量比拟合乘性响应曲面（仪器平场/渐晕）。
 
     对每颗亮星测 fs/fr，在 log 空间拟合二次多项式并 sigma-clip；归一化到中位数。
@@ -1839,37 +1941,49 @@ def fit_photometric_flat_v13(sci, ref, mask_sci, mask_ref, sigma_s=None, sigma_r
     r_ap = max(4.5, 3.8 * max(sigma_s, sigma_r) + 1.0)
     r_in = r_ap + 2.0
     r_out = r_in + max(5.0, r_ap * 0.9)
-    ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
-    pr = detect_peaks_v13(ref, max_peaks=450, thresh_sigma=5.0, mask=mask_ref)
-    if len(ps) < 4 or len(pr) < 4:
-        return np.ones(sci.shape, dtype=float), {
-            "applied": False, "reason": "可用星点不足", "n_stars": 0
-        }
-    prf = pr.astype(float)
     std_s = _robust_std_mask(sci, mask_sci)
     std_r = _robust_std_mask(ref, mask_ref)
     area = math.pi * r_ap * r_ap
     xs, ys, ratios, fluxes = [], [], [], []
-    used_ref = set()
-    for sx, sy in ps:
-        dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
-        k = int(np.argmin(dist))
-        if dist[k] > 2.8 or k in used_ref:
-            continue
-        x, y = float(sx), float(sy)
-        fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
-        fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
-        if fs is None or fr is None:
-            continue
-        if fs < 12.0 * std_s * math.sqrt(area) or fr < 7.0 * std_r * math.sqrt(area):
-            continue
-        if fs <= 0 or fr <= 0:
-            continue
-        used_ref.add(k)
-        xs.append(x)
-        ys.append(y)
-        ratios.append(float(fs / fr))
-        fluxes.append(float(fs))
+    if star_list:
+        for sx, sy, _mag in star_list:
+            x, y = float(sx), float(sy)
+            fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+            fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
+            if fs is None or fr is None:
+                continue
+            if fs < 12.0 * std_s * math.sqrt(area) or fr < 7.0 * std_r * math.sqrt(area):
+                continue
+            if fs <= 0 or fr <= 0:
+                continue
+            xs.append(x); ys.append(y)
+            ratios.append(float(fs / fr)); fluxes.append(float(fs))
+    else:
+        ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
+        pr = detect_peaks_v13(ref, max_peaks=450, thresh_sigma=5.0, mask=mask_ref)
+        if len(ps) < 4 or len(pr) < 4:
+            return np.ones(sci.shape, dtype=float), {
+                "applied": False, "reason": "可用星点不足", "n_stars": 0
+            }
+        prf = pr.astype(float)
+        used_ref = set()
+        for sx, sy in ps:
+            dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
+            k = int(np.argmin(dist))
+            if dist[k] > 2.8 or k in used_ref:
+                continue
+            x, y = float(sx), float(sy)
+            fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+            fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
+            if fs is None or fr is None:
+                continue
+            if fs < 12.0 * std_s * math.sqrt(area) or fr < 7.0 * std_r * math.sqrt(area):
+                continue
+            if fs <= 0 or fr <= 0:
+                continue
+            used_ref.add(k)
+            xs.append(x); ys.append(y)
+            ratios.append(float(fs / fr)); fluxes.append(float(fs))
     if len(ratios) < 10:
         return np.ones(sci.shape, dtype=float), {
             "applied": False, "reason": f"匹配星点仅 {len(ratios)} 颗", "n_stars": int(len(ratios))
@@ -1990,98 +2104,76 @@ def _fit_gauss_stamp(img, x, y, r=8, mask=None):
         return None
 
 
-def estimate_matched_psf_v13(sci, ref, mask_sci, mask_ref, max_pairs=70):
-    ps = detect_peaks_v13(sci, max_peaks=180, thresh_sigma=5.5, mask=mask_sci)
-    pr = detect_peaks_v13(ref, max_peaks=480, thresh_sigma=5.0, mask=mask_ref)
-    if len(ps) < 2 or len(pr) < 2:
-        s1, n1 = estimate_psf_sigma_single(sci, mask_sci)
-        s2, n2 = estimate_psf_sigma_single(ref, mask_ref)
-        return {"sigma_s": s1, "sigma_r": s2, "paired": False,
-                "pairs_used": 0, "pairs_fitted": 0, "n_s": n1, "n_r": n2}
-    prf = pr.astype(float)
-    pairs = []
-    used = set()
-    for sx, sy in ps:
-        dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
-        k = int(np.argmin(dist))
-        if dist[k] > 2.5 or k in used:
-            continue
-        used.add(k)
-        pairs.append((int(sx), int(sy), int(pr[k, 0]), int(pr[k, 1])))
-        if len(pairs) >= max_pairs:
-            break
-    fits = []
-    for xs, ys, xr, yr in pairs:
-        fs = _fit_gauss_stamp(sci, xs, ys, r=8, mask=mask_sci)
-        if fs is None:
-            continue
-        fr = _fit_gauss_stamp(ref, xr, yr, r=8, mask=mask_ref)
-        if fr is None:
-            continue
-        fits.append((fs, fr))
-    if len(fits) < 4:
-        s1, n1 = estimate_psf_sigma_single(sci, mask_sci)
-        s2, n2 = estimate_psf_sigma_single(ref, mask_ref)
-        return {"sigma_s": s1, "sigma_r": s2, "paired": False,
-                "pairs_used": 0, "pairs_fitted": int(len(fits)), "n_s": n1, "n_r": n2}
-    amps = np.asarray([f[0]["amp"] for f in fits], dtype=float)
-    lo, hi = np.percentile(amps, [15.0, 78.0])
-    selected = [f for f in fits if lo <= f[0]["amp"] <= hi]
-    if len(selected) < 4:
-        selected = fits
-    ss = np.asarray([f[0]["sigma"] for f in selected], dtype=float)
-    sr = np.asarray([f[1]["sigma"] for f in selected], dtype=float)
-
-    def robust_med(v):
-        m = float(np.median(v))
-        mad = 1.4826 * float(np.median(np.abs(v - m)))
-        if v.size > 4 and mad > 0:
-            vv = v[np.abs(v - m) <= 3.0 * max(mad, 0.05)]
-            if vv.size:
-                m = float(np.median(vv))
-        return float(m), float(mad)
-
-    sigma_s, mad_s = robust_med(ss)
-    sigma_r, mad_r = robust_med(sr)
-    sigma_s = min(max(sigma_s, 0.3), 7.5)
-    sigma_r = min(max(sigma_r, 0.3), 7.5)
+def estimate_matched_psf_v13(sci, ref, mask_sci, mask_ref, star_list=None, max_pairs=70):
+    """分别用两幅图中未饱和的紧凑星点测 PSF，避免亮星饱和核/星系把模板 PSF 带偏。"""
+    sig_s, n_s, mad_s, noise_s = _measure_unsaturated_psf(
+        sci, mask=mask_sci, star_list=star_list, max_fits=140
+    )
+    sig_r, n_r, mad_r, noise_r = _measure_unsaturated_psf(
+        ref, mask=mask_ref, star_list=star_list, max_fits=180
+    )
+    paired = bool(n_s >= 6 and n_r >= 6)
     return {
-        "sigma_s": sigma_s, "sigma_r": sigma_r, "paired": True,
-        "pairs_used": int(len(selected)), "pairs_fitted": int(len(fits)),
-        "mad_s": mad_s, "mad_r": mad_r, "n_s": int(len(ss)), "n_r": int(len(sr)),
+        "sigma_s": float(sig_s),
+        "sigma_r": float(sig_r),
+        "paired": paired,
+        "method": "unsaturated_stars",
+        "pairs_used": int(min(n_s, n_r)),
+        "pairs_fitted": int(n_s + n_r),
+        "mad_s": float(mad_s),
+        "mad_r": float(mad_r),
+        "n_s": int(n_s),
+        "n_r": int(n_r),
+        "noise_s": round(float(noise_s), 4),
+        "noise_r": round(float(noise_r), 5),
     }
 
 
-def estimate_flux_ratio_v13(sci, ref, mask_sci, mask_ref, sigma_s, sigma_r):
-    ps = detect_peaks_v13(sci, max_peaks=260, thresh_sigma=5.5, mask=mask_sci)
-    pr = detect_peaks_v13(ref, max_peaks=520, thresh_sigma=5.0, mask=mask_ref)
-    if len(ps) < 2 or len(pr) < 2:
-        return 1.0, {"n_pairs": 0, "n_used": 0, "method": "none"}
+def estimate_flux_ratio_v13(sci, ref, mask_sci, mask_ref, sigma_s, sigma_r, star_list=None):
     r_ap = max(4.5, 3.8 * max(sigma_s, sigma_r) + 1.0)
     r_in = r_ap + 2.0
     r_out = r_in + max(5.0, r_ap * 0.9)
     std_s = _robust_std_mask(sci, mask_sci)
     std_r = _robust_std_mask(ref, mask_ref)
     area = math.pi * r_ap * r_ap
-    prf = pr.astype(float)
     rows = []
-    used = set()
-    for sx, sy in ps:
-        dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
-        k = int(np.argmin(dist))
-        if dist[k] > 2.5 or k in used:
-            continue
-        x, y = float(sx), float(sy)
-        fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
-        fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
-        if fs is None or fr is None:
-            continue
-        if fs < 12.0 * std_s * math.sqrt(area) or fr < 6.0 * std_r * math.sqrt(area):
-            continue
-        if fs <= 0 or fr <= 0:
-            continue
-        used.add(k)
-        rows.append((x, y, float(fs), float(fr), float(fs / fr)))
+    method = "gaia_unsaturated_stars"
+    if star_list:
+        for sx, sy, _mag in star_list:
+            x, y = float(sx), float(sy)
+            fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+            fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
+            if fs is None or fr is None:
+                continue
+            if fs < 12.0 * std_s * math.sqrt(area) or fr < 6.0 * std_r * math.sqrt(area):
+                continue
+            if fs <= 0 or fr <= 0:
+                continue
+            rows.append((x, y, float(fs), float(fr), float(fs / fr)))
+    else:
+        ps = detect_peaks_v13(sci, max_peaks=260, thresh_sigma=5.5, mask=mask_sci)
+        pr = detect_peaks_v13(ref, max_peaks=520, thresh_sigma=5.0, mask=mask_ref)
+        if len(ps) < 2 or len(pr) < 2:
+            return 1.0, {"n_pairs": 0, "n_used": 0, "method": "none"}
+        prf = pr.astype(float)
+        used = set()
+        method = "bright_matched_stars"
+        for sx, sy in ps:
+            dist = np.hypot(prf[:, 0] - float(sx), prf[:, 1] - float(sy))
+            k = int(np.argmin(dist))
+            if dist[k] > 2.5 or k in used:
+                continue
+            x, y = float(sx), float(sy)
+            fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
+            fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
+            if fs is None or fr is None:
+                continue
+            if fs < 12.0 * std_s * math.sqrt(area) or fr < 6.0 * std_r * math.sqrt(area):
+                continue
+            if fs <= 0 or fr <= 0:
+                continue
+            used.add(k)
+            rows.append((x, y, float(fs), float(fr), float(fs / fr)))
     if not rows:
         return 1.0, {"n_pairs": 0, "n_used": 0, "method": "none"}
     rows.sort(key=lambda r: r[2], reverse=True)
@@ -2116,7 +2208,7 @@ def estimate_flux_ratio_v13(sci, ref, mask_sci, mask_ref, sigma_s, sigma_r):
         if m.sum() >= 2:
             quad[qname] = round(float(np.median(rr[m])), 2)
     info = {
-        "method": "bright_matched_stars",
+        "method": method,
         "n_pairs": int(len(rows)),
         "n_used": int(len(arr)),
         "ratio_mad_frac": float(mad / med) if med > 0 else 0.0,
@@ -2280,6 +2372,7 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
             c, _ = nnls(Fn[keep], fs[keep])
         except Exception:
             break
+        coef = c
         pred = Fn @ c
         rel = (pred - fs) / np.maximum(fs, 1e-9)
         med = float(np.median(rel[keep]))
@@ -2644,11 +2737,20 @@ def process_file(path, job, session=None, cache=None):
         f"(votes={votes}, subpixel_centroids={sub_n}); holes={hole_frac * 100:.3f}%"
     )
 
+    center_ra, center_dec = wcs_center(wcs, w, h)
+    radius_deg = cone_radius_deg(wcs, w, h, center_ra, center_dec)
+    log(f"Gaia cone search radius={radius_deg:.4f} deg (DR4/DR3 with cache)")
+    gaia_all, gaia_release = fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=cache)
+    log(f"Gaia {gaia_release} stars returned: {len(gaia_all)}")
+    gaia_pt_sources = gaia_point_sources(wcs, gaia_all, h, w)
+    log(f"Gaia point sources for PSF/photometry: {len(gaia_pt_sources)}")
+
     # 先测粗略 PSF，用于星点孔径
-    sigma_s_rough, _ = estimate_psf_sigma_single(data, sci_invalid)
-    sigma_r_rough, _ = estimate_psf_sigma_single(ref_bg, ref_mask_src)
+    sigma_s_rough, _ = estimate_psf_sigma_single(data, sci_invalid, star_list=gaia_pt_sources)
+    sigma_r_rough, _ = estimate_psf_sigma_single(ref_bg, ref_mask_src, star_list=gaia_pt_sources)
     flat_map, flat_info = fit_photometric_flat_v13(
-        data, ref_bg, sci_invalid, ref_mask_src, sigma_s_rough, sigma_r_rough
+        data, ref_bg, sci_invalid, ref_mask_src, sigma_s_rough, sigma_r_rough,
+        star_list=gaia_pt_sources,
     )
     if flat_info.get("applied"):
         sci_flat = data / flat_map
@@ -2690,7 +2792,9 @@ def process_file(path, job, session=None, cache=None):
         ref_bg, invalid=ref_mask_src
     )
 
-    psf_info = estimate_matched_psf_v13(sci_bg, ref_bg, sci_invalid, ref_mask_src)
+    psf_info = estimate_matched_psf_v13(
+        sci_bg, ref_bg, sci_invalid, ref_mask_src, star_list=gaia_pt_sources
+    )
     sigma_s = float(psf_info["sigma_s"])
     sigma_r = float(psf_info["sigma_r"])
     log(
@@ -2700,7 +2804,8 @@ def process_file(path, job, session=None, cache=None):
     )
 
     flux_ratio, ratio_info = estimate_flux_ratio_v13(
-        sci_bg, ref_bg, sci_invalid, ref_mask_src, sigma_s, sigma_r
+        sci_bg, ref_bg, sci_invalid, ref_mask_src, sigma_s, sigma_r,
+        star_list=gaia_pt_sources,
     )
     log(
         f"flux ratio science/template = {flux_ratio:.5g} "
@@ -2708,7 +2813,16 @@ def process_file(path, job, session=None, cache=None):
         f"mad_frac={ratio_info.get('ratio_mad_frac', 0):.3f}, quads={ratio_info.get('quadrants')})"
     )
 
-    comb_mask = np.asarray(sci_invalid, dtype=bool) | np.asarray(ref_mask_src, dtype=bool)
+    bright_mask = build_gaia_bright_mask(wcs, gaia_all, h, w, mag_limit=14.5, radius_px=14.0)
+    comb_mask = (
+        np.asarray(sci_invalid, dtype=bool)
+        | np.asarray(ref_mask_src, dtype=bool)
+        | bright_mask
+    )
+    log(
+        f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
+        f"(Gaia G<=14.5, r=14px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
+    )
     sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
     D, S_sigma, zdiag = zogy_difference_v13(
         sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask
@@ -2719,11 +2833,6 @@ def process_file(path, job, session=None, cache=None):
         f"|S|>5 frac={zdiag['s_abs_gt5_frac'] * 100:.3f}% D_std={zdiag['d_std']:.3g}"
     )
 
-    center_ra, center_dec = wcs_center(wcs, w, h)
-    radius_deg = cone_radius_deg(wcs, w, h, center_ra, center_dec)
-    log(f"Gaia cone search radius={radius_deg:.4f} deg (DR4/DR3 with cache)")
-    gaia_all, gaia_release = fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=cache)
-    log(f"Gaia {gaia_release} stars returned: {len(gaia_all)}")
     gaia_draw = sorted(gaia_all, key=lambda s: (0 if s.get("variable") else 1, s["mag"]))[:280]
     gaia_var_count = sum(1 for s in gaia_all if s.get("variable"))
     gaia_var_drawn = sum(1 for s in gaia_draw if s.get("variable"))
@@ -2773,6 +2882,8 @@ def process_file(path, job, session=None, cache=None):
             "science_sky_background": sci_bg_info,
             "template_hole_fraction": round(hole_frac, 5),
             "saturation_masked_fraction": round(sat_frac, 5),
+            "bright_star_masked_fraction": round(float(bright_mask.mean()), 5),
+            "gaia_photometry_stars": len(gaia_pt_sources),
             "psf": psf_info,
             "flux_ratio": ratio_info,
             "zogy": zdiag,
@@ -2988,7 +3099,14 @@ def main():
         "dec": args.dec,
         "note": args.note,
     }
-    png_bytes, meta, products = process_file(args.input, job, session=session)
+    cache = (
+        {"worker_url": args.worker_url.rstrip("/"), "secret": args.secret}
+        if args.secret
+        else None
+    )
+    png_bytes, meta, products = process_file(
+        args.input, job, session=session, cache=cache
+    )
     out_dir = Path(args.output_dir or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "triplet.png").write_bytes(png_bytes)
