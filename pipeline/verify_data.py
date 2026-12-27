@@ -2914,6 +2914,10 @@ def main():
         "--secret", default=os.environ.get("VERIFY_SHARED_SECRET", "")
     )
     parser.add_argument("--input", help="local FITS/ZIP path (local test mode)")
+    parser.add_argument(
+        "--source-file",
+        help="pre-downloaded original file path for cloud mode (skips B2 download)",
+    )
     parser.add_argument("--output-dir", help="directory for triplet.png + meta.json")
     parser.add_argument("--filename", default="")
     parser.add_argument("--band", default="")
@@ -2941,7 +2945,12 @@ def main():
             workdir.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job.get("filename") or "upload.fits")[:100]
             local_path = workdir / f"check_{check_id}_{safe_name}"
-            download_job_file(job, str(local_path))
+            if args.source_file:
+                import shutil
+                shutil.copyfile(args.source_file, local_path)
+                log(f"using pre-downloaded source file: {args.source_file}")
+            else:
+                download_job_file(job, str(local_path))
             session = requests.Session()
             cache = {"worker_url": worker, "secret": args.secret}
             png_bytes, meta, products = process_file(

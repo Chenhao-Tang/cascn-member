@@ -7,6 +7,16 @@ on:
         description: "CASCN data check id"
         required: true
         type: string
+      source_url:
+        description: "Optional fallback original file URL (when B2 egress cap is hit)"
+        required: false
+        type: string
+        default: ""
+      source_method:
+        description: "HTTP method for source_url (GET or POST)"
+        required: false
+        type: string
+        default: "GET"
 
 permissions:
   contents: read
@@ -57,6 +67,22 @@ jobs:
             fi
           done
           ls -lh
+
+      - name: Fetch fallback source file (optional)
+        if: ${{ inputs.source_url != '' }}
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          SOURCE_METHOD: ${{ inputs.source_method }}
+        run: |
+          mkdir -p /tmp/cascn_source
+          out="/tmp/cascn_source/source.fits"
+          if [ "$SOURCE_METHOD" = "POST" ]; then
+            curl -fL --retry 3 --retry-delay 3 --connect-timeout 30 --max-time 900 -X POST -o "$out" "$SOURCE_URL"
+          else
+            curl -fL --retry 3 --retry-delay 3 --connect-timeout 30 --max-time 900 -o "$out" "$SOURCE_URL"
+          fi
+          ls -lh "$out"
+          md5sum "$out"
 
       - name: Run offline WCS + survey templates + ZOGY + Gaia DR4/DR3 verification
         env:
