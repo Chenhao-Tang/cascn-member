@@ -26,12 +26,13 @@ const PRIORITY_LABELS = {
   low: ["低优先级", "badge-low"],
   urgent: ["紧急", "badge-urgent"],
   high_urgent: ["高级紧急", "badge-high"],
+  auto: ["自动分配", "badge-muted"],
 };
 
 const STATUS_LABELS = {
-  pending: ["待处理", "badge-urgent"],
-  assigned: ["已分配", "badge-ok"],
-  done: ["已完成", "badge-ok"],
+  pending: ["待分配", "badge-muted"],
+  assigned: ["待拍摄", "badge-urgent"],
+  done: ["已拍摄", "badge-ok"],
   approved: ["已批准", "badge-ok"],
   rejected: ["已驳回", "badge-muted"],
 };
@@ -831,20 +832,34 @@ async function renderDevices(root) {
 /* ---------- 观测目标 ---------- */
 
 function targetCard(t) {
+  const isAuto = t.priority === "auto";
   const pr = PRIORITY_LABELS[t.priority] || [t.priority, "badge-muted"];
   const st = STATUS_LABELS[t.status] || [t.status, "badge-muted"];
   const assigned =
     t.assigned_name || t.assigned_username
       ? `${esc(t.assigned_name || t.assigned_username)} (@${esc(t.assigned_username || "")})`
       : "未分配";
+  const canMarkShot =
+    state.user && t.assigned_to === state.user.id && t.status !== "done";
   return `<article class="item-card" style="margin-top:10px">
     <div class="item-head">
       <h4>${esc(t.name)}</h4>
-      <div class="badges"><span class="badge ${pr[1]}">${esc(pr[0])}</span><span class="badge ${st[1]}">${esc(st[0])}</span></div>
+      <div class="member-actions" style="align-items:center">
+        <div class="badges">${
+          isAuto
+            ? '<span class="badge badge-muted">自动分配</span>'
+            : `<span class="badge ${pr[1]}">${esc(pr[0])}</span>`
+        }<span class="badge ${st[1]}">${esc(st[0])}</span></div>
+        ${
+          canMarkShot
+            ? `<button class="btn btn-small btn-primary" type="button" data-shot-target="${t.id}">已拍摄</button>`
+            : ""
+        }
+      </div>
     </div>
     ${t.ra || t.dec ? `<p class="mono muted">RA ${esc(t.ra || "—")} · Dec ${esc(t.dec || "—")}</p>` : ""}
     ${t.description ? `<p>${esc(t.description).replace(/\n/g, "<br>")}</p>` : ""}
-    <p class="meta">分配给：${assigned} · 由 ${esc(t.creator_name || t.creator_username || "—")} 创建 · ${fmtTime(t.created_at)}</p>
+    <p class="meta">分配给：${assigned} · 由 ${esc(t.creator_name || t.creator_username || "—")} 创建 · ${fmtTime(t.created_at)}${t.shot_at ? ` · 已拍摄于 ${fmtTime(t.shot_at)}` : ""}</p>
   </article>`;
 }
 
@@ -891,7 +906,10 @@ function autoResultCard(r) {
               (it, idx) => `<article class="item-card" style="margin-top:8px">
           <div class="item-head">
             <h4>${idx + 1}. ${esc(it.name)}</h4>
-            <span class="badge badge-ok">综合 ${Number(it.score).toFixed(1)}</span>
+            <div class="badges">
+              ${it.reused ? '<span class="badge badge-muted">待拍摄保留</span>' : '<span class="badge badge-ok">新分配</span>'}
+              <span class="badge badge-ok">综合 ${Number(it.score).toFixed(1)}</span>
+            </div>
           </div>
           <p class="mono muted">RA ${esc(it.ra)} · Dec ${esc(it.dec)}</p>
           <p>PGC ${it.pgc} · 星等 ${it.mag === null || it.mag === undefined ? "未知" : Number(it.mag).toFixed(1)} · 大小 ${Number(it.size).toFixed(1)}′ · 高度 ${Number(it.alt).toFixed(1)}°（${esc(it.dir)}）· 设备分 ${Number(it.dev_score) >= 0 ? "+" : ""}${Number(it.dev_score).toFixed(1)} · 推荐曝光 ${Math.round(it.exposure_sec)} 秒</p>
@@ -952,7 +970,7 @@ async function renderTargets(root) {
             <option value="2">加强（2）</option>
           </select></label>
         </div>
-        <p class="hint">会跳过已经分配过的目标（按名称与 PGC 去重）。观测窗口开始时间按北京时间（UTC+8）换算。</p>
+        <p class="hint">只有按下「已拍摄」的目标才算拍摄完成，之后自动分配会跳过它；尚未拍摄的自动目标会继续保留、不会重复生成。自动分配的目标不计入优先级。观测窗口开始时间按北京时间（UTC+8）换算。</p>
         <div class="member-actions">
           <button id="auto-assign-btn" class="btn btn-primary" type="submit">自动分配目标</button>
         </div>
@@ -1017,6 +1035,20 @@ async function renderTargets(root) {
     });
   }
 
+  $$("[data-shot-target]", root).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const r = await api(`/api/targets/${btn.dataset.shotTarget}/shot`, { method: "POST" });
+      if (!r.ok) {
+        toast(r.data.message || "标记失败", "err");
+        btn.disabled = false;
+        return;
+      }
+      toast(r.data.message || "已标记为已拍摄", "ok");
+      await switchView("targets");
+    })
+  );
+
   const autoForm = $("#auto-assign-form", root);
   if (autoForm) {
     autoForm.addEventListener("submit", async (ev) => {
@@ -1046,7 +1078,7 @@ async function renderTargets(root) {
         return;
       }
       state.autoAssignResult = r.data;
-      toast(r.data.message || "自动分配完成", r.data.created ? "ok" : "");
+      toast(r.data.message || "自动分配完成", (r.data.items || []).length ? "ok" : "");
       await switchView("targets");
     });
   }

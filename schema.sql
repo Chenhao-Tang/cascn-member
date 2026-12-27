@@ -51,12 +51,13 @@ CREATE TABLE IF NOT EXISTS targets (
   name TEXT NOT NULL,
   ra TEXT NOT NULL DEFAULT '',
   dec TEXT NOT NULL DEFAULT '',
-  priority TEXT NOT NULL DEFAULT 'low',           -- low | urgent | high_urgent
+  priority TEXT NOT NULL DEFAULT 'low',           -- low | urgent | high_urgent（手动）；auto（自动分配，不计入优先级）
   description TEXT NOT NULL DEFAULT '',
   assigned_to INTEGER,
-  status TEXT NOT NULL DEFAULT 'pending',         -- pending | assigned | done
+  status TEXT NOT NULL DEFAULT 'pending',         -- pending | assigned | done（done = 已拍摄）
   created_by INTEGER,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  shot_at TEXT                                    -- 标记“已拍摄”的时间
 );
 
 CREATE TABLE IF NOT EXISTS messages (

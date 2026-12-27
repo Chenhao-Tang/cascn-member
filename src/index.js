@@ -746,61 +746,104 @@ async function handleTargetsAuto(request, env, user) {
     return bad("目标分配计算失败", 500, "allocator_error");
   }
 
-  // 过滤已分配目标（名称或 PGC 重复）、同一次推荐中的同 PGC 别名重复
+  // 已拍摄（done）的目标才视为“分配过”并跳过；本人尚未拍摄的自动目标沿用原记录（不重复插入）；
+  // 手动目标或他人目标保持不动，避免冲突。同一次推荐内仍按 PGC 去重别名。
   const { results: existingRows } = await env.DB.prepare(
-    "SELECT name, description FROM targets"
+    "SELECT id, name, priority, status, assigned_to, description FROM targets"
   ).all();
-  const existingNames = new Set((existingRows || []).map((r) => r.name));
-  const existingPgc = new Set();
+  const doneNames = new Set();
+  const donePgc = new Set();
+  const ownUnshotByName = new Map();
+  const ownUnshotByPgc = new Map();
+  const blockedNames = new Set();
+  const blockedPgc = new Set();
   for (const r of existingRows || []) {
     const pm = String(r.description || "").match(/PGC\s*(\d+)/i);
-    if (pm) existingPgc.add(Number(pm[1]));
+    const pgcNum = pm ? Number(pm[1]) : null;
+    if (r.status === "done") {
+      doneNames.add(r.name);
+      if (pgcNum !== null) donePgc.add(pgcNum);
+      continue;
+    }
+    const isOwnAuto = Number(r.assigned_to) === user.id && r.priority === "auto";
+    if (isOwnAuto) {
+      ownUnshotByName.set(r.name, r);
+      if (pgcNum !== null) ownUnshotByPgc.set(pgcNum, r);
+    } else {
+      blockedNames.add(r.name);
+      if (pgcNum !== null) blockedPgc.add(pgcNum);
+    }
   }
   const seenPgc = new Set();
   const picked = [];
-  let skipped = 0;
+  let skippedDone = 0;
+  let skippedOther = 0;
   for (const row of result.rows) {
     const item = describeTarget(catalog, row, dev);
     if (seenPgc.has(item.pgc)) continue;
     seenPgc.add(item.pgc);
-    if (existingNames.has(item.name) || existingPgc.has(item.pgc)) {
-      skipped++;
+    if (doneNames.has(item.name) || donePgc.has(item.pgc)) {
+      skippedDone++;
       continue;
     }
-    picked.push(item);
+    const reuse = ownUnshotByPgc.get(item.pgc) || ownUnshotByName.get(item.name);
+    if (reuse) {
+      picked.push({ item, existingId: reuse.id });
+      if (picked.length >= n) break;
+      continue;
+    }
+    if (blockedNames.has(item.name) || blockedPgc.has(item.pgc)) {
+      skippedOther++;
+      continue;
+    }
+    picked.push({ item, existingId: null });
     if (picked.length >= n) break;
   }
 
   const windowLabel = formatBeijingWindow(y, mo, d, hh, mm, durationHours);
   const now = new Date().toISOString();
-  const prepared = picked.map((item) => ({
+  const prepared = picked.map(({ item, existingId }) => ({
     item,
+    existingId,
     description: buildAutoDescription(item, meta, windowLabel, device.name || "未命名设备", dev),
   }));
-  let createdIds = [];
+  let writeResults = [];
   if (prepared.length) {
-    const stmts = prepared.map(({ item, description }) =>
-      env.DB.prepare(
-        `INSERT INTO targets (name, ra, dec, priority, description, assigned_to, status, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        cleanStr(item.name, 120),
-        cleanStr(item.ra_text, 40),
-        cleanStr(item.dec_text, 40),
-        "low",
-        description,
-        user.id,
-        "assigned",
-        user.id,
-        now
-      )
+    const stmts = prepared.map(({ item, existingId, description }) =>
+      existingId
+        ? env.DB.prepare(
+            `UPDATE targets
+                SET name=?, ra=?, dec=?, priority='auto', description=?, assigned_to=?, status='assigned'
+              WHERE id=?`
+          ).bind(
+            cleanStr(item.name, 120),
+            cleanStr(item.ra_text, 40),
+            cleanStr(item.dec_text, 40),
+            description,
+            user.id,
+            existingId
+          )
+        : env.DB.prepare(
+            `INSERT INTO targets (name, ra, dec, priority, description, assigned_to, status, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            cleanStr(item.name, 120),
+            cleanStr(item.ra_text, 40),
+            cleanStr(item.dec_text, 40),
+            "auto",
+            description,
+            user.id,
+            "assigned",
+            user.id,
+            now
+          )
     );
-    const batchResults = await env.DB.batch(stmts);
-    createdIds = batchResults.map((r) => r?.meta?.last_row_id ?? null);
+    writeResults = await env.DB.batch(stmts);
   }
 
-  const items = prepared.map(({ item, description }, idx) => ({
-    id: createdIds[idx] ?? null,
+  const items = prepared.map(({ item, existingId, description }, idx) => ({
+    id: existingId || writeResults[idx]?.meta?.last_row_id || null,
+    reused: !!existingId,
     name: item.name,
     pgc: item.pgc,
     ra: item.ra_text,
@@ -820,14 +863,25 @@ async function handleTargetsAuto(request, env, user) {
     warnings: item.warnings,
     description,
   }));
+  const createdCount = prepared.filter((p) => !p.existingId).length;
+  const reusedCount = prepared.length - createdCount;
+  const skipped = skippedDone + skippedOther;
+  const detailParts = [];
+  if (createdCount) detailParts.push(`新增 ${createdCount} 个`);
+  if (reusedCount) detailParts.push(`保留 ${reusedCount} 个待拍摄目标`);
+  if (skippedDone) detailParts.push(`跳过 ${skippedDone} 个已拍摄目标`);
+  const message = items.length
+    ? `本次共有 ${items.length} 个待拍摄目标${detailParts.length ? `（${detailParts.join("，")}）` : ""}`
+    : `推荐列表中的目标都已拍摄过${skippedDone ? `（跳过 ${skippedDone} 个）` : ""}，本次没有可分配目标`;
 
   return json({
     ok: true,
-    created: items.length,
+    created: createdCount,
+    reused: reusedCount,
     skipped,
-    message: items.length
-      ? `已为你分配 ${items.length} 个观测目标${skipped ? `（跳过 ${skipped} 个已分配目标）` : ""}`
-      : `推荐列表中的目标都已分配过${skipped ? `（跳过 ${skipped} 个）` : ""}，本次没有新增目标`,
+    skipped_done: skippedDone,
+    skipped_other: skippedOther,
+    message,
     items,
     device: { id: device.id, name: device.name || "未命名设备", meta },
     window: {
@@ -857,6 +911,26 @@ async function handleTargets(request, env, user, path) {
   if (path === "/api/targets/auto") {
     if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
     return handleTargetsAuto(request, env, user);
+  }
+
+  const shotMatch = path.match(/^\/api\/targets\/(\d+)\/shot$/);
+  if (shotMatch) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(shotMatch[1]);
+    const target = await env.DB.prepare("SELECT * FROM targets WHERE id = ?").bind(id).first();
+    if (!target) return bad("目标不存在", 404, "not_found");
+    if (Number(target.assigned_to) !== user.id && user.role !== "system") {
+      return bad("只能将自己名下的目标标记为已拍摄", 403, "forbidden");
+    }
+    if (target.status === "done") {
+      return json({ ok: true, target, message: "目标已经是已拍摄状态" });
+    }
+    const shotAt = new Date().toISOString();
+    await env.DB.prepare("UPDATE targets SET status = 'done', shot_at = ? WHERE id = ?")
+      .bind(shotAt, id)
+      .run();
+    const updated = await env.DB.prepare("SELECT * FROM targets WHERE id = ?").bind(id).first();
+    return json({ ok: true, target: updated, message: "已标记为已拍摄" });
   }
 
   if (path === "/api/targets") {
@@ -2307,7 +2381,7 @@ async function route(request, env, url) {
   if (path === "/api/uploads" || path.startsWith("/api/uploads/")) {
     return handleUploads(request, env, user, path);
   }
-  if (path === "/api/targets" || path === "/api/targets/auto") {
+  if (path === "/api/targets" || path.startsWith("/api/targets/")) {
     return handleTargets(request, env, user, path);
   }
   if (path === "/api/messages") {
