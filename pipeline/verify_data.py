@@ -2132,7 +2132,19 @@ def fit_photometric_flat_v13(sci, ref, mask_sci, mask_ref, sigma_s=None, sigma_r
     area = math.pi * r_ap * r_ap
     xs, ys, ratios, fluxes = [], [], [], []
     if star_list:
-        for sx, sy, _mag in star_list:
+        try:
+            from scipy.spatial import cKDTree
+            _st_arr = np.asarray([[float(s[0]), float(s[1])] for s in star_list], dtype=float)
+            _st_tree = cKDTree(_st_arr)
+            _st_sep = np.full(len(star_list), 1e9)
+            if len(_st_arr) >= 2:
+                _dd, _ = _st_tree.query(_st_arr, k=2)
+                _st_sep = _dd[:, 1]
+        except Exception:
+            _st_sep = np.full(len(star_list), 1e9)
+        for _si, (sx, sy, _mag) in enumerate(star_list):
+            if _st_sep[_si] < 16.0:
+                continue
             x, y = float(sx), float(sy)
             fs = aperture_flux_v13(sci, x, y, r_ap, r_in, r_out, mask_sci)
             fr = aperture_flux_v13(ref, x, y, r_ap, r_in, r_out, mask_ref)
@@ -2610,8 +2622,102 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
     }
 
 
-def zogy_difference_v13(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio, mask=None):
-    """ZOGY 差分（解析高斯 PSF 直接在完整频域构造 OTF，避免 FFT 零值伪影）。"""
+def build_empirical_psf(img, mask=None, max_stars=80, rad=10):
+    """从未饱和孤立星点中值叠加经验 PSF（支持非高斯翼/像素响应差异）。
+
+    文献（ZTF/LSST/PTF）在用 ZOGY 时都强调必须用准确的 PSF；单高斯无法描述
+    真实 PSF 的翼部，亮/中等亮度星会留下环状残差。这里直接由图像里的未饱和
+    星点构造经验 PSF 供 ZOGY 使用。
+    """
+    a = np.asarray(img, dtype=float)
+    h, w = a.shape
+    noise = float(_robust_std_mask(a, mask))
+    if not np.isfinite(noise) or noise <= 0:
+        return None, {"reason": "noise invalid"}
+    peaks = detect_peaks_v13(a, max_peaks=4000, thresh_sigma=5.0, mask=mask)
+    if len(peaks) < 12:
+        return None, {"reason": f"peaks too few ({len(peaks)})"}
+    pa = np.asarray(peaks, dtype=float)
+    stacks = []
+    used = 0
+    yy_st, xx_st = np.mgrid[0:2 * rad + 1, 0:2 * rad + 1]
+    dist_c = np.hypot(yy_st - rad, xx_st - rad)
+    for idx in range(len(pa)):
+        x, y = float(pa[idx, 0]), float(pa[idx, 1])
+        xi, yi = int(round(x)), int(round(y))
+        if xi < rad + 2 or yi < rad + 2 or xi >= w - rad - 2 or yi >= h - rad - 2:
+            continue
+        if mask is not None and np.asarray(mask)[yi - rad - 1: yi + rad + 2,
+                                              xi - rad - 1: xi + rad + 2].any():
+            continue
+        st = a[yi - rad: yi + rad + 1, xi - rad: xi + rad + 1]
+        if st.shape != (2 * rad + 1, 2 * rad + 1) or not np.all(np.isfinite(st)):
+            continue
+        border = np.concatenate([st[0, :], st[-1, :], st[:, 0], st[:, -1]])
+        bkg = float(np.median(border))
+        sub = st - bkg
+        peak = float(np.max(sub))
+        if peak < 9.0 * noise or peak > 26.0 * noise:
+            continue
+        # 3x3 质心后把峰值对到 stamp 中心
+        iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        if iy < 1 or ix < 1 or iy >= st.shape[0] - 1 or ix >= st.shape[1] - 1:
+            continue
+        # 孤立性：stamp 内 5 px 外没有明显次峰
+        other = sub[dist_c > 5.0]
+        if other.size and float(np.max(other)) > 0.18 * peak:
+            continue
+        patch = sub[iy - 1: iy + 2, ix - 1: ix + 2]
+        wgt = np.clip(patch, 0.0, None)
+        tot = float(wgt.sum())
+        if tot <= 0:
+            continue
+        yy3, xx3 = np.mgrid[-1:2, -1:2]
+        cy = iy + float((wgt * yy3).sum() / tot)
+        cx = ix + float((wgt * xx3).sum() / tot)
+        if abs(cy - rad) > rad - 1 or abs(cx - rad) > rad - 1:
+            continue
+        shifted = ndimage.shift(sub, (rad - cy, rad - cx), order=3, mode="constant", cval=0.0)
+        total = float(shifted.sum())
+        if total <= 0 or not np.isfinite(total):
+            continue
+        # 每个星点归一化到总流量 1，再中值叠加
+        shifted = np.clip(shifted, 0.0, None)
+        tt = float(shifted.sum())
+        if tt <= 0:
+            continue
+        stacks.append(shifted / tt)
+        used += 1
+        if len(stacks) >= max_stars:
+            break
+    if len(stacks) < 10:
+        return None, {"reason": f"stars too few ({len(stacks)})"}
+    psf = np.median(np.asarray(stacks, dtype=float), axis=0)
+    psf = np.clip(psf, 0.0, None)
+    inc = 0.25 * rad
+    yy, xx = np.mgrid[0:2 * rad + 1, 0:2 * rad + 1]
+    rr = np.hypot(yy - rad, xx - rad)
+    win = np.ones_like(psf)
+    edge = rr > (rad - inc)
+    win[edge] = 0.5 * (1.0 + np.cos(math.pi * (rr[edge] - (rad - inc)) / inc))
+    psf *= win
+    psf /= max(float(psf.sum()), 1e-20)
+    return psf, {"n_stars": int(len(stacks)), "rad": int(rad), "stamp": int(2 * rad + 1)}
+
+
+def _psf_otf(psf, h, w):
+    ph, pw = psf.shape
+    cy, cx = ph // 2, pw // 2
+    pad = np.zeros((h, w), dtype=float)
+    rows = (np.arange(ph) - cy) % h
+    cols = (np.arange(pw) - cx) % w
+    pad[np.ix_(rows, cols)] = np.asarray(psf, dtype=float)
+    return np.fft.rfft2(pad)
+
+
+def zogy_difference_v13(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio, mask=None,
+                        psf_new=None, psf_ref=None):
+    """ZOGY 差分；默认解析高斯 OTF，也可传入经验 PSF 数组。"""
     h, w = new_img.shape
     new_a = np.asarray(new_img, dtype=float).copy()
     ref_a = np.asarray(ref_img, dtype=float).copy()
@@ -2632,8 +2738,12 @@ def zogy_difference_v13(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio
     fy = np.fft.fftfreq(h)[:, None]
     fx = np.fft.rfftfreq(w)[None, :]
     f2 = fx * fx + fy * fy
-    f_new = np.exp(-2.0 * math.pi ** 2 * sigma_new_px ** 2 * f2)
-    f_ref = np.exp(-2.0 * math.pi ** 2 * sigma_ref_px ** 2 * f2)
+    if psf_new is not None and psf_ref is not None:
+        f_new = _psf_otf(psf_new, h, w)
+        f_ref = _psf_otf(psf_ref, h, w)
+    else:
+        f_new = np.exp(-2.0 * math.pi ** 2 * sigma_new_px ** 2 * f2)
+        f_ref = np.exp(-2.0 * math.pi ** 2 * sigma_ref_px ** 2 * f2)
     new_hat = np.fft.rfft2(new_a)
     ref_hat = np.fft.rfft2(ref_a)
     s_new = _robust_std_mask(new_a, mask)
@@ -3048,10 +3158,27 @@ def process_file(path, job, session=None, cache=None):
         f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
         f"(Gaia G<=14.5, variable r=7-24px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
+    # 经验 PSF：若星点足够则用经验 PSF，否则退回解析高斯
+    psf_new_emp, emp_s_info = build_empirical_psf(sci_bg, sci_invalid)
+    psf_ref_emp, emp_r_info = build_empirical_psf(ref_bg, ref_mask_src)
+    use_emp = psf_new_emp is not None and psf_ref_emp is not None
+    if use_emp:
+        log(
+            f"empirical PSF built: science stars={emp_s_info.get('n_stars')} "
+            f"template stars={emp_r_info.get('n_stars')} stamp={emp_s_info.get('stamp')}"
+        )
+    else:
+        log(
+            f"empirical PSF unavailable (science={emp_s_info}, template={emp_r_info}); "
+            "using Gaussian PSF"
+        )
     sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
     D, S_sigma, zdiag = zogy_difference_v13(
-        sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask
+        sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask,
+        psf_new=psf_new_emp if use_emp else None,
+        psf_ref=psf_ref_emp if use_emp else None,
     )
+    zdiag["psf_model"] = "empirical" if use_emp else "gaussian"
     zdiag["masked_fraction"] = round(float(comb_mask.mean()), 5)
     log(
         f"ZOGY done: S percentiles p0.1={zdiag['s_p001']:.1f} p99.9={zdiag['s_p999']:.1f} "
@@ -3111,6 +3238,11 @@ def process_file(path, job, session=None, cache=None):
             "bright_star_masked_fraction": round(float(bright_mask.mean()), 5),
             "gaia_photometry_stars": len(gaia_pt_sources),
             "psf": psf_info,
+            "empirical_psf": {
+                "used": bool(use_emp),
+                "science": emp_s_info,
+                "template": emp_r_info,
+            },
             "flux_ratio": ratio_info,
             "zogy": zdiag,
         },
