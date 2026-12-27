@@ -2736,8 +2736,14 @@ def _psf_otf(psf, h, w):
 
 
 def zogy_difference_v13(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio, mask=None,
-                        psf_new=None, psf_ref=None):
-    """ZOGY 差分；默认解析高斯 OTF，也可传入经验 PSF 数组。"""
+                        psf_new=None, psf_ref=None, alpha_new=0.0, alpha_ref=0.0,
+                        astrometric_sigma_px=0.0, use_s_corr=True):
+    """ZOGY 差分；默认解析高斯 OTF，也可传入经验 PSF 数组。
+
+    use_s_corr=True 时按 Zackay et al. (2016) 公式 (25)-(33) 计算 S_corr：
+    在显著性图中加入源泊松噪声方差（new/ref 各自空间变化的 variance map）
+    与配准误差引起的一阶梯度方差，抑制亮星/星系结构周围的假高显著性。
+    """
     h, w = new_img.shape
     new_a = np.asarray(new_img, dtype=float).copy()
     ref_a = np.asarray(ref_img, dtype=float).copy()
@@ -2784,23 +2790,89 @@ def zogy_difference_v13(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio
         D = np.where(mask, 0.0, D)
         S = np.where(mask, 0.0, S)
     s_std = _robust_std_mask(S.ravel(), mask.ravel() if mask is not None else None)
-    S_sigma = S / max(s_std, 1e-12)
+    S_raw_sigma = S / max(s_std, 1e-12)
     if mask is not None:
-        S_sigma = np.where(mask, 0.0, S_sigma)
+        S_raw_sigma = np.where(mask, 0.0, S_raw_sigma)
+    valid_mask = ~mask if mask is not None else np.ones_like(S_raw_sigma, dtype=bool)
+
+    # ---- S_corr: 源噪声 + 配准噪声校正（Zackay et al. 2016, Eq. 25-33） ----
+    use_corr = bool(use_s_corr) and (
+        (alpha_new > 0.0) or (alpha_ref > 0.0) or (astrometric_sigma_px > 0.0)
+    )
+    if use_corr:
+        denom_sq = denom * denom
+        # 拆分 S = S_N - S_R（与 p_hat*d_hat 分解一致）
+        k_n_hat = const * np.conj(f_new) * (np.abs(f_ref) ** 2) / denom_sq
+        k_r_hat = b * const * np.conj(f_ref) * (np.abs(f_new) ** 2) / denom_sq
+        # k_n/k_r 的实空间核（FFT 卷积约定下即 irfft2）
+        k_n = np.fft.irfft2(k_n_hat, s=(h, w))
+        k_r = np.fft.irfft2(k_r_hat, s=(h, w))
+        # 每个像素的方差图（ADU^2）：背景方差 + 源泊松方差 alpha*max(flux,0)
+        # 注意 new_a/ref_a 已减背景且已置 finite；mask 内为 median 附近。
+        var_n = s_new ** 2 + alpha_new * np.clip(new_a, 0.0, None)
+        var_r = s_ref ** 2 + alpha_ref * np.clip(ref_a, 0.0, None)
+        if mask is not None:
+            var_n = np.where(mask, s_new ** 2, var_n)
+            var_r = np.where(mask, s_ref ** 2, var_r)
+        # V(S_N) = Var_N *_circular (k_n^2)；FFT 域相乘
+        kern_n2_hat = np.fft.rfft2(k_n * k_n)
+        kern_r2_hat = np.fft.rfft2(k_r * k_r)
+        v_sn = np.fft.irfft2(np.fft.rfft2(var_n) * kern_n2_hat, s=(h, w))
+        v_sr = np.fft.irfft2(np.fft.rfft2(var_r) * kern_r2_hat, s=(h, w))
+        v_extra = v_sn + v_sr
+        if astrometric_sigma_px > 0.0:
+            # 配准误差导致的一阶梯度方差 V_ast(S_N), V_ast(S_R)
+            s_n_img = np.fft.irfft2(k_n_hat * new_hat, s=(h, w))
+            s_r_img = np.fft.irfft2(k_r_hat * ref_hat, s=(h, w))
+            gy_n, gx_n = np.gradient(s_n_img)
+            gy_r, gx_r = np.gradient(s_r_img)
+            v_extra = v_extra + (astrometric_sigma_px ** 2) * (
+                gx_n * gx_n + gy_n * gy_n + gx_r * gx_r + gy_r * gy_r
+            )
+        # 避免除零：相对有效中位数极小 floor（不是用最大值，避免整幅过平滑）
+        v_med = float(np.median(np.clip(v_extra[valid_mask], 0.0, None))) if valid_mask.any() else 1.0
+        v_floor = max(v_med * 1e-10, 1e-20)
+        S_corr = S / np.sqrt(np.maximum(v_extra, v_floor))
+        if mask is not None:
+            S_corr = np.where(mask, 0.0, S_corr)
+        s_corr_std = _robust_std_mask(S_corr.ravel(), mask.ravel() if mask is not None else None)
+        S_sigma = S_corr / max(s_corr_std, 1e-12)
+        if mask is not None:
+            S_sigma = np.where(mask, 0.0, S_sigma)
+        s_corr_std_after = float(_robust_std_mask(S_sigma.ravel(), mask.ravel() if mask is not None else None))
+        diag_extra = {
+            "s_corr": True,
+            "s_corr_raw_std": float(s_corr_std),
+            "s_corr_std_after_norm": float(s_corr_std_after),
+            "alpha_new": float(alpha_new),
+            "alpha_ref": float(alpha_ref),
+            "astrometric_sigma_px": float(astrometric_sigma_px),
+            "v_extra_median": float(v_med),
+            "k_n_peak": float(np.max(np.abs(k_n))),
+            "k_r_peak": float(np.max(np.abs(k_r))),
+        }
+    else:
+        S_sigma = S_raw_sigma
+        diag_extra = {"s_corr": False}
+
     # 诊断量：用于比较不同版本/不同图像的残差水平
-    valid_mask = ~mask if mask is not None else np.ones_like(S_sigma, dtype=bool)
     s_valid = S_sigma[valid_mask & np.isfinite(S_sigma)]
+    s_raw_valid = S_raw_sigma[valid_mask & np.isfinite(S_raw_sigma)]
     diag = {
         "s_std_raw": float(s_std),
         "s_p001": float(np.percentile(s_valid, 0.1)) if s_valid.size else 0.0,
         "s_p50": float(np.percentile(s_valid, 50.0)) if s_valid.size else 0.0,
         "s_p999": float(np.percentile(s_valid, 99.9)) if s_valid.size else 0.0,
         "s_abs_gt5_frac": float(np.mean(np.abs(s_valid) > 5.0)) if s_valid.size else 0.0,
+        "s_raw_p001": float(np.percentile(s_raw_valid, 0.1)) if s_raw_valid.size else 0.0,
+        "s_raw_p999": float(np.percentile(s_raw_valid, 99.9)) if s_raw_valid.size else 0.0,
+        "s_raw_abs_gt5_frac": float(np.mean(np.abs(s_raw_valid) > 5.0)) if s_raw_valid.size else 0.0,
         "d_std": float(robust_std(D[valid_mask])) if valid_mask.any() else 0.0,
         "sigma_new_px": float(sigma_new_px),
         "sigma_ref_px": float(sigma_ref_px),
         "flux_ratio_b": float(b),
     }
+    diag.update(diag_extra)
     return D, S_sigma, diag
 
 
@@ -3197,16 +3269,34 @@ def process_file(path, job, session=None, cache=None):
             "using Gaussian PSF"
         )
     sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
+    # S_corr 的源噪声系数：science 用 header gain 估算 ADU 方差系数；
+    # template HiPS 更深，按 flux_ratio 缩放等效增益；配准误差取对齐残差 RMS。
+    try:
+        gain_adu = float(header.get("GAIN", 1.0) or 1.0)
+    except Exception:
+        gain_adu = 1.0
+    if not np.isfinite(gain_adu) or gain_adu <= 0.1 or gain_adu > 50.0:
+        gain_adu = 1.0
+    alpha_new = 1.0 / gain_adu
+    alpha_ref = alpha_new / max(float(flux_ratio), 1.0)
+    astrom_sigma = max(
+        0.08,
+        float(distort_info.get("after_rms_px", 0.10)) if isinstance(distort_info, dict) else 0.10,
+    )
     D, S_sigma, zdiag = zogy_difference_v13(
         sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask,
         psf_new=psf_new_emp if use_emp else None,
         psf_ref=psf_ref_emp if use_emp else None,
+        alpha_new=alpha_new, alpha_ref=alpha_ref,
+        astrometric_sigma_px=astrom_sigma, use_s_corr=True,
     )
     zdiag["psf_model"] = "empirical" if use_emp else "gaussian"
     zdiag["masked_fraction"] = round(float(comb_mask.mean()), 5)
     log(
-        f"ZOGY done: S percentiles p0.1={zdiag['s_p001']:.1f} p99.9={zdiag['s_p999']:.1f} "
-        f"|S|>5 frac={zdiag['s_abs_gt5_frac'] * 100:.3f}% D_std={zdiag['d_std']:.3g}"
+        f"ZOGY done: S_corr percentiles p0.1={zdiag['s_p001']:.1f} p99.9={zdiag['s_p999']:.1f} "
+        f"|S_corr|>5 frac={zdiag['s_abs_gt5_frac'] * 100:.3f}% "
+        f"(raw S |S|>5={zdiag.get('s_raw_abs_gt5_frac', 0) * 100:.3f}%) "
+        f"D_std={zdiag['d_std']:.3g} s_corr={zdiag.get('s_corr')}"
     )
 
     gaia_draw = sorted(gaia_all, key=lambda s: (0 if s.get("variable") else 1, s["mag"]))[:280]
