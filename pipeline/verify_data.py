@@ -3291,14 +3291,14 @@ def process_file(path, job, session=None, cache=None):
         alpha_new = 1.0 / (gain_adu * (factor ** 2))
         alpha_kind = "GAIN"
     alpha_ref = alpha_new / max(float(flux_ratio), 1.0)
+    astrom_sigma = max(
+        0.08,
+        float(distort_info.get("after_rms_px", 0.10)) if isinstance(distort_info, dict) else 0.10,
+    )
     log(
         f"S_corr source noise: alpha_new={alpha_new:.4g} ADU^2/ADU "
         f"({alpha_kind}, factor={factor}), alpha_ref={alpha_ref:.4g}, "
         f"astrom_sigma_px={astrom_sigma:.3f}"
-    )
-    astrom_sigma = max(
-        0.08,
-        float(distort_info.get("after_rms_px", 0.10)) if isinstance(distort_info, dict) else 0.10,
     )
     D, S_sigma, zdiag = zogy_difference_v13(
         sci_use, ref_bg, sigma_s, sigma_r, flux_ratio, mask=comb_mask,
