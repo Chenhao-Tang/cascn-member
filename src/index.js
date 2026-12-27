@@ -40,6 +40,7 @@ const ALL_PERMS = [
   "edit_homepage",
   "appoint_roles",
   "grant_perms",
+  "review_data",
 ];
 
 const ROLE_PERMS = {
@@ -49,8 +50,9 @@ const ROLE_PERMS = {
     "assign_low_target",
     "request_high_target",
     "request_high_notice",
+    "review_data",
   ],
-  researcher: [],
+  researcher: ["review_data"],
   member: [],
 };
 
@@ -918,6 +920,26 @@ async function handleTargets(request, env, user, path) {
     return json({ ok: true, target: updated, message: "已标记为已拍摄" });
   }
 
+  const unshotMatch = path.match(/^\/api\/targets\/(\d+)\/unshot$/);
+  if (unshotMatch) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(unshotMatch[1]);
+    const target = await env.DB.prepare("SELECT * FROM targets WHERE id = ?").bind(id).first();
+    if (!target) return bad("目标不存在", 404, "not_found");
+    if (Number(target.assigned_to) !== user.id && user.role !== "system") {
+      return bad("只能撤销自己名下目标的已拍摄状态", 403, "forbidden");
+    }
+    if (target.status !== "done") {
+      return json({ ok: true, target, message: "目标尚未标记为已拍摄" });
+    }
+    const nextStatus = target.assigned_to ? "assigned" : "pending";
+    await env.DB.prepare("UPDATE targets SET status = ?, shot_at = NULL WHERE id = ?")
+      .bind(nextStatus, id)
+      .run();
+    const updated = await env.DB.prepare("SELECT * FROM targets WHERE id = ?").bind(id).first();
+    return json({ ok: true, target: updated, message: "已撤销已拍摄状态" });
+  }
+
   if (path === "/api/targets") {
     if (request.method === "GET") {
       const { results } = await env.DB.prepare(
@@ -1219,6 +1241,11 @@ async function handleRequests(request, env, user, path, url) {
         return bad("对应文件不存在或已到期删除，无法长期保存", 404, "upload_missing");
       }
       await env.DB.prepare("UPDATE uploads SET keep = 1 WHERE id = ?").bind(uploadId).run();
+    } else if (req.kind === "suspicious_target") {
+      // 超级管理员已确认/处理在线查验上报的可疑目标；数据保持保留状态
+      await env.DB.prepare("UPDATE uploads SET keep = 1 WHERE id = ?")
+        .bind(Number(payload.upload_id || 0))
+        .run();
     } else {
       return bad("未知的请示类型", 400, "unknown_kind");
     }
@@ -1442,6 +1469,21 @@ function sanitizeFilename(name) {
   return base;
 }
 
+function normalizeBandInput(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s || s === "auto" || s === "自动") return "";
+  if (["u", "g", "r", "i", "z"].includes(s)) return s;
+  return "";
+}
+
+function uploadMetaFromBody(body) {
+  return {
+    ra: cleanStr(body?.ra, 40),
+    dec: cleanStr(body?.dec, 40),
+    band: normalizeBandInput(body?.band),
+  };
+}
+
 function getB2Config(env) {
   const keyId = env.B2_KEY_ID;
   const secret = env.B2_APP_KEY;
@@ -1627,6 +1669,7 @@ async function handleB2Complete(request, env, user) {
   const filename = sanitizeFilename(body?.filename);
   const contentType = cleanStr(body?.content_type, 100) || "application/octet-stream";
   const note = cleanStr(body?.note, 500);
+  const meta = uploadMetaFromBody(body);
   const expectedSize = Number(body?.size || 0);
   const existing = await env.DB.prepare("SELECT id FROM uploads WHERE object_key = ?").bind(key).first();
   if (existing) return bad("该文件已登记", 409, "conflict");
@@ -1658,20 +1701,53 @@ async function handleB2Complete(request, env, user) {
   }
   const now = new Date().toISOString();
   const result = await env.DB.prepare(
-    "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage, remote_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'b2', ?)"
+    "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage, remote_id, ra, dec, band) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'b2', ?, ?, ?, ?)"
   )
-    .bind(user.id, key, filename, actualSize, contentType, note, now, fileId)
+    .bind(
+      user.id,
+      key,
+      filename,
+      actualSize,
+      contentType,
+      note,
+      now,
+      fileId,
+      meta.ra,
+      meta.dec,
+      meta.band
+    )
     .run();
+  const uploadId = result.meta.last_row_id;
+  try {
+    await enqueueDataCheck(env, {
+      upload_id: uploadId,
+      object_key: key,
+      filename,
+      size: actualSize,
+      content_type: contentType,
+      note,
+      owner_id: user.id,
+      band: meta.band,
+      ra: meta.ra,
+      dec: meta.dec,
+      created_at: now,
+    });
+  } catch (e) {
+    console.error("enqueue data check failed", e && e.message ? e.message : e);
+  }
   return json(
     {
       ok: true,
       upload: {
-        id: result.meta.last_row_id,
+        id: uploadId,
         filename,
         size: actualSize,
         content_type: contentType,
         note,
         created_at: now,
+        ra: meta.ra,
+        dec: meta.dec,
+        band: meta.band,
       },
     },
     201
@@ -1691,9 +1767,13 @@ async function handleUploads(request, env, user, path) {
     if (request.method === "GET") {
       const { results } = await env.DB.prepare(
         `SELECT u.id, u.filename, u.size, u.content_type, u.note, u.created_at, u.keep,
+                u.ra, u.dec, u.band,
                 (SELECT r.status FROM requests r
                   WHERE r.kind = 'keep_upload' AND r.ref_id = u.id
-                  ORDER BY r.id DESC LIMIT 1) AS keep_request_status
+                  ORDER BY r.id DESC LIMIT 1) AS keep_request_status,
+                (SELECT c.status FROM data_checks c
+                  WHERE c.upload_id = u.id OR c.object_key = u.object_key
+                  ORDER BY c.id DESC LIMIT 1) AS verify_status
            FROM uploads u
           WHERE u.user_id = ?
           ORDER BY u.id DESC LIMIT 100`
@@ -1726,6 +1806,11 @@ async function handleUploads(request, env, user, path) {
       if (!files.length) return bad("请选择要上传的文件");
       if (files.length > UPLOAD_MAX_FILES) return bad(`一次最多上传 ${UPLOAD_MAX_FILES} 个文件`);
       const note = cleanStr(form.get("note"), 500);
+      const meta = uploadMetaFromBody({
+        ra: form.get("ra"),
+        dec: form.get("dec"),
+        band: form.get("band"),
+      });
       let total = 0;
       for (const f of files) total += f.size || 0;
       if (total <= 0) return bad("上传的文件为空");
@@ -1748,17 +1833,35 @@ async function handleUploads(request, env, user, path) {
           }
           if (!fileId) return bad("上传到存储服务失败，请稍后重试", 502, "storage_error");
           const result = await env.DB.prepare(
-            "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage, remote_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'b2', ?)"
+            "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage, remote_id, ra, dec, band) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'b2', ?, ?, ?, ?)"
           )
-            .bind(user.id, key, filename, buf.length, contentType, note, now, fileId)
+            .bind(
+              user.id,
+              key,
+              filename,
+              buf.length,
+              contentType,
+              note,
+              now,
+              fileId,
+              meta.ra,
+              meta.dec,
+              meta.band
+            )
             .run();
+          const uploadId = result.meta.last_row_id;
           saved.push({
-            id: result.meta.last_row_id,
+            id: uploadId,
             filename,
             size: buf.length,
             content_type: contentType,
             note,
             created_at: now,
+            ra: meta.ra,
+            dec: meta.dec,
+            band: meta.band,
+            object_key: key,
+            _check: true,
           });
         } else {
           const key = `uploads/u${user.id}/${Date.now()}-${bytesToHex(
@@ -1787,7 +1890,33 @@ async function handleUploads(request, env, user, path) {
         }
       }
       if (!saved.length) return bad("上传的文件为空");
-      return json({ ok: true, uploads: saved }, 201);
+      for (const s of saved) {
+        if (!s._check) continue;
+        try {
+          await enqueueDataCheck(env, {
+            upload_id: s.id,
+            object_key: s.object_key,
+            filename: s.filename,
+            size: s.size,
+            content_type: s.content_type,
+            note: s.note,
+            owner_id: user.id,
+            band: s.band,
+            ra: s.ra,
+            dec: s.dec,
+            created_at: s.created_at,
+          });
+        } catch (e) {
+          console.error("enqueue data check failed", e && e.message ? e.message : e);
+        }
+      }
+      return json(
+        {
+          ok: true,
+          uploads: saved.map(({ object_key, _check, ...rest }) => rest),
+        },
+        201
+      );
     }
     return bad("方法不允许", 405, "method_not_allowed");
   }
@@ -1921,6 +2050,7 @@ async function handleUploads(request, env, user, path) {
         }
       }
     }
+    await purgeChecksForUpload(env, rec);
     await env.DB.prepare("DELETE FROM uploads WHERE id = ?").bind(rec.id).run();
     return json({ ok: true });
   }
@@ -2269,11 +2399,553 @@ async function handleNewsAdmin(request, env, user, path) {
   return bad("接口不存在", 404, "not_found");
 }
 
+// ---------- 在线查验（B2 数据 -> SDSS9 模板 -> 对齐 + ZOGY -> Gaia DR4 标注） ----------
+
+const REVIEW_ROLES = ["system", "admin", "researcher"];
+
+function isReviewerUser(user) {
+  return !!user && (REVIEW_ROLES.includes(user.role) || can(user, "review_data"));
+}
+
+function verifySecretOk(request, env) {
+  const secret = String(env.VERIFY_SHARED_SECRET || "");
+  const got = String(request.headers.get("X-Verify-Secret") || "");
+  if (!secret || !got || secret.length !== got.length) return false;
+  let diff = 0;
+  for (let i = 0; i < secret.length; i++) diff |= secret.charCodeAt(i) ^ got.charCodeAt(i);
+  return diff === 0;
+}
+
+async function b2ListAllFiles(cfg) {
+  if (!cfg || !cfg.bucketId) return [];
+  const out = [];
+  let startFileName = null;
+  for (let page = 0; page < 30; page++) {
+    const body = { bucketId: cfg.bucketId, maxFileCount: 1000 };
+    if (startFileName) body.startFileName = startFileName;
+    const data = await b2Native(cfg, "b2_list_file_names", body);
+    out.push(...(data.files || []));
+    if (!data.nextFileName) break;
+    startFileName = data.nextFileName;
+  }
+  return out;
+}
+
+async function b2PresignGet(cfg, key, expires = 3600) {
+  const aws = b2Aws(cfg);
+  const signed = await aws.sign(`${b2ObjectUrl(cfg, key)}?X-Amz-Expires=${expires}`, {
+    method: "GET",
+    aws: { signQuery: true },
+  });
+  return signed.url;
+}
+
+async function triggerVerifyWorkflow(env, checkId) {
+  if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) {
+    return { ok: false, error: "尚未配置云端处理触发（GITHUB_TOKEN / GITHUB_REPO）" };
+  }
+  const workflow = env.GITHUB_WORKFLOW || "verify-data.yml";
+  const apiUrl = `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${encodeURIComponent(
+    workflow
+  )}/dispatches`;
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cascn-member",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ref: env.GITHUB_REF || "main",
+        inputs: { check_id: String(checkId) },
+      }),
+    });
+    if (res.status === 204) return { ok: true };
+    const text = (await res.text().catch(() => "")).slice(0, 240);
+    return { ok: false, error: `GitHub 触发失败（HTTP ${res.status}）${text ? `：${text}` : ""}` };
+  } catch (e) {
+    return { ok: false, error: `GitHub 触发异常：${e && e.message ? e.message : e}` };
+  }
+}
+
+async function enqueueDataCheck(env, info) {
+  if (!info || !info.object_key) return null;
+  const existing = await env.DB.prepare("SELECT * FROM data_checks WHERE object_key = ?")
+    .bind(info.object_key)
+    .first();
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  const result = await env.DB.prepare(
+    `INSERT INTO data_checks
+       (upload_id, object_key, filename, size, content_type, note, owner_id, band, ra, dec, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`
+  )
+    .bind(
+      info.upload_id || null,
+      info.object_key,
+      sanitizeFilename(info.filename || filenameFromUploadKey(info.object_key)),
+      Number(info.size) || 0,
+      cleanStr(info.content_type, 100) || "application/octet-stream",
+      cleanStr(info.note, 500),
+      info.owner_id || null,
+      normalizeBandInput(info.band),
+      cleanStr(info.ra, 40),
+      cleanStr(info.dec, 40),
+      info.created_at || now
+    )
+    .run();
+  const checkId = result.meta.last_row_id;
+  const trig = await triggerVerifyWorkflow(env, checkId);
+  if (!trig.ok) {
+    await env.DB.prepare("UPDATE data_checks SET error = ? WHERE id = ?")
+      .bind(`启动云端处理失败：${trig.error}`.slice(0, 500), checkId)
+      .run();
+  }
+  return env.DB.prepare("SELECT * FROM data_checks WHERE id = ?").bind(checkId).first();
+}
+
+function filenameFromUploadKey(key) {
+  const base = String(key || "").split("/").pop() || "file";
+  const m = base.match(/^\d+-[0-9a-f]+-(.+)$/i);
+  return sanitizeFilename(m ? m[1] : base);
+}
+
+async function purgeChecksForUpload(env, rec) {
+  const cfg = getB2Config(env);
+  const { results } = await env.DB.prepare(
+    "SELECT id, result_key FROM data_checks WHERE upload_id = ? OR object_key = ?"
+  )
+    .bind(rec.id, rec.object_key)
+    .all();
+  for (const c of results || []) {
+    if (c.result_key && cfg) {
+      try {
+        await b2PurgeKey(cfg, c.result_key);
+      } catch (e) {
+        console.error("purge check image failed", c.id, e && e.message ? e.message : e);
+      }
+    }
+    await env.DB.prepare("DELETE FROM data_checks WHERE id = ?").bind(c.id).run();
+  }
+}
+
+function parseCheckMeta(raw) {
+  try {
+    const obj = JSON.parse(raw || "{}");
+    return obj && typeof obj === "object" ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+async function handleVerifyInternal(request, env, url) {
+  const path = url.pathname;
+  if (!env.VERIFY_SHARED_SECRET) {
+    return bad("在线查验处理密钥未配置", 503, "verify_not_configured");
+  }
+  if (!verifySecretOk(request, env)) return bad("无权访问内部查验接口", 403, "forbidden");
+
+  const jm = path.match(/^\/api\/verify\/internal\/job\/(\d+)$/);
+  if (jm) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(jm[1]);
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?").bind(id).first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    if (["cleared", "flagged"].includes(check.status)) {
+      return bad("该查验已审核结束，不再处理", 409, "already_reviewed");
+    }
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    let downloadUrl;
+    try {
+      downloadUrl = await b2PresignGet(cfg, check.object_key, 3600);
+    } catch (e) {
+      return bad("生成下载地址失败", 502, "storage_error");
+    }
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      "UPDATE data_checks SET status = 'processing', started_at = ?, finished_at = NULL, error = '' WHERE id = ?"
+    )
+      .bind(now, id)
+      .run();
+    return json({
+      ok: true,
+      job: {
+        id,
+        filename: check.filename,
+        note: check.note,
+        band: check.band,
+        ra: check.ra,
+        dec: check.dec,
+        content_type: check.content_type,
+        download_url: downloadUrl,
+        expires_in: 3600,
+      },
+    });
+  }
+
+  const rm = path.match(/^\/api\/verify\/internal\/result\/(\d+)$/);
+  if (rm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(rm[1]);
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?").bind(id).first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    if (["cleared", "flagged"].includes(check.status)) {
+      return bad("该查验已审核结束，不再写入结果", 409, "already_reviewed");
+    }
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    let form;
+    try {
+      form = await request.formData();
+    } catch {
+      return bad("结果表单解析失败");
+    }
+    const image = form.get("image");
+    if (!image || typeof image === "string" || typeof image.arrayBuffer !== "function") {
+      return bad("缺少三联图文件");
+    }
+    const imgBuf = new Uint8Array(await image.arrayBuffer());
+    if (imgBuf.length < 100 || imgBuf.length > 25 * 1024 * 1024) {
+      return bad("三联图大小无效");
+    }
+    let metaRaw = String(form.get("meta") || "{}");
+    let meta;
+    try {
+      meta = JSON.parse(metaRaw);
+    } catch {
+      return bad("查验结果元数据格式错误");
+    }
+    metaRaw = JSON.stringify(meta).slice(0, 60000);
+    const key = `verify/check-${id}-${Date.now().toString(36)}.png`;
+    try {
+      await b2PutBuffer(cfg, key, imgBuf, "image/png");
+      if (check.result_key && check.result_key !== key) await b2PurgeKey(cfg, check.result_key);
+    } catch (e) {
+      console.error("save check image failed", e && e.message ? e.message : e);
+      return bad("保存三联图失败", 502, "storage_error");
+    }
+    await env.DB.prepare(
+      "UPDATE data_checks SET status = 'ready', result_key = ?, result_meta = ?, finished_at = ?, error = '' WHERE id = ?"
+    )
+      .bind(key, metaRaw, new Date().toISOString(), id)
+      .run();
+    return json({ ok: true, key });
+  }
+
+  const fm = path.match(/^\/api\/verify\/internal\/fail\/(\d+)$/);
+  if (fm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(fm[1]);
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?").bind(id).first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    if (["cleared", "flagged"].includes(check.status)) return json({ ok: true });
+    let body = {};
+    try {
+      body = (await request.json()) || {};
+    } catch {
+      body = {};
+    }
+    const err = cleanStr(body?.error || "云端处理失败（未提供原因）", 600);
+    await env.DB.prepare(
+      "UPDATE data_checks SET status = 'failed', error = ?, finished_at = ? WHERE id = ?"
+    )
+      .bind(err, new Date().toISOString(), id)
+      .run();
+    return json({ ok: true });
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function handleVerify(request, env, user, path, url) {
+  if (!isReviewerUser(user)) {
+    return bad("只有管理员、研究员或超级管理员可以在线查验", 403, "forbidden");
+  }
+
+  if (path === "/api/verify") {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const { results } = await env.DB.prepare(
+      `SELECT c.*, ou.username AS owner_username, ou.display_name AS owner_name,
+              ru.username AS reviewer_username, ru.display_name AS reviewer_name
+         FROM data_checks c
+         LEFT JOIN users ou ON ou.id = c.owner_id
+         LEFT JOIN users ru ON ru.id = c.reviewed_by
+        ORDER BY c.id DESC LIMIT 200`
+    ).all();
+    const checks = (results || []).map((c) => ({
+      id: c.id,
+      upload_id: c.upload_id,
+      object_key: c.object_key,
+      filename: c.filename,
+      size: c.size,
+      content_type: c.content_type,
+      note: c.note,
+      owner_id: c.owner_id,
+      owner_username: c.owner_username || "",
+      owner_name: c.owner_name || "",
+      band: c.band,
+      ra: c.ra,
+      dec: c.dec,
+      status: c.status,
+      error: c.error,
+      result_meta: parseCheckMeta(c.result_meta),
+      has_image: !!c.result_key,
+      image_url: c.result_key
+        ? `/api/verify/${c.id}/image?v=${encodeURIComponent(c.finished_at || c.updated_at || c.id)}`
+        : "",
+      created_at: c.created_at,
+      started_at: c.started_at,
+      finished_at: c.finished_at,
+      reviewed_by: c.reviewed_by,
+      reviewer_username: c.reviewer_username || "",
+      reviewer_name: c.reviewer_name || "",
+      reviewed_at: c.reviewed_at,
+      review_note: c.review_note,
+      report_request_id: c.report_request_id,
+    }));
+    return json({ ok: true, checks });
+  }
+
+  if (path === "/api/verify/refresh") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    let files = [];
+    try {
+      files = await b2ListAllFiles(cfg);
+    } catch (e) {
+      console.error("list bucket files failed", e && e.message ? e.message : e);
+      return bad("读取存储桶文件列表失败", 502, "storage_error");
+    }
+    const { results: uploadRows } = await env.DB.prepare(
+      "SELECT id, user_id, object_key, filename, size, content_type, note, band, ra, dec, created_at FROM uploads"
+    ).all();
+    const uploadsByKey = new Map((uploadRows || []).map((u) => [u.object_key, u]));
+    const existingChecks = new Set(
+      (
+        await env.DB.prepare("SELECT object_key FROM data_checks").all()
+      ).results?.map((r) => r.object_key) || []
+    );
+    let added = 0;
+    let triggerErrors = 0;
+    const enqueueList = [];
+    for (const u of uploadRows || []) {
+      if (!existingChecks.has(u.object_key)) {
+        enqueueList.push({
+          upload_id: u.id,
+          object_key: u.object_key,
+          filename: u.filename,
+          size: u.size,
+          content_type: u.content_type,
+          note: u.note,
+          owner_id: u.user_id,
+          band: u.band,
+          ra: u.ra,
+          dec: u.dec,
+          created_at: u.created_at,
+        });
+        existingChecks.add(u.object_key);
+      }
+    }
+    for (const f of files) {
+      const key = f.fileName || f.file_name || "";
+      if (!/^u\d+\//.test(key) || existingChecks.has(key)) continue;
+      const u = uploadsByKey.get(key);
+      if (u) continue;
+      enqueueList.push({
+        upload_id: null,
+        object_key: key,
+        filename: filenameFromUploadKey(key),
+        size: Number(f.contentLength || f.size || 0),
+        content_type: "application/octet-stream",
+        note: "",
+        owner_id: null,
+        band: "",
+        ra: "",
+        dec: "",
+        created_at: new Date().toISOString(),
+      });
+      existingChecks.add(key);
+    }
+    for (const info of enqueueList) {
+      try {
+        const row = await enqueueDataCheck(env, info);
+        if (row) {
+          added += 1;
+          if (row.error) triggerErrors += 1;
+        }
+      } catch (e) {
+        console.error("refresh enqueue failed", e && e.message ? e.message : e);
+      }
+    }
+    return json({ ok: true, added, trigger_errors: triggerErrors, bucket_files: files.length });
+  }
+
+  const imgMatch = path.match(/^\/api\/verify\/(\d+)\/image$/);
+  if (imgMatch) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?")
+      .bind(Number(imgMatch[1]))
+      .first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    if (!check.result_key) return bad("该任务暂无三联图", 404, "no_image");
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    const aws = b2Aws(cfg);
+    let upstream;
+    try {
+      upstream = await aws.fetch(b2ObjectUrl(cfg, check.result_key), { method: "GET" });
+    } catch (e) {
+      return bad("读取三联图失败", 502, "storage_error");
+    }
+    if (!upstream.ok) return bad("读取三联图失败", 502, "storage_error");
+    const headers = new Headers();
+    headers.set("Content-Type", "image/png");
+    headers.set("Cache-Control", "private, no-store");
+    headers.set("Content-Disposition", `inline; filename="check-${check.id}.png"`);
+    return new Response(upstream.body, { status: 200, headers });
+  }
+
+  const retryMatch = path.match(/^\/api\/verify\/(\d+)\/retry$/);
+  if (retryMatch) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(retryMatch[1]);
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?").bind(id).first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    if (["cleared", "flagged"].includes(check.status)) {
+      return bad("该数据已完成审核，不能重新查验", 400, "already_reviewed");
+    }
+    await env.DB.prepare(
+      "UPDATE data_checks SET status = 'queued', error = '', started_at = NULL, finished_at = NULL WHERE id = ?"
+    )
+      .bind(id)
+      .run();
+    const trig = await triggerVerifyWorkflow(env, id);
+    if (!trig.ok) {
+      await env.DB.prepare("UPDATE data_checks SET error = ? WHERE id = ?")
+        .bind(`启动云端处理失败：${trig.error}`.slice(0, 500), id)
+        .run();
+      return json({ ok: false, message: `已加入队列，但${trig.error}` }, 502);
+    }
+    return json({ ok: true, message: "已重新提交云端查验" });
+  }
+
+  const reviewMatch = path.match(/^\/api\/verify\/(\d+)\/review$/);
+  if (reviewMatch) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(reviewMatch[1]);
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const decision = String(body?.decision || "");
+    if (!["no_target", "suspicious"].includes(decision)) return bad("审核结论无效");
+    const note = cleanStr(body?.note, 500);
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?").bind(id).first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    if (check.status !== "ready") {
+      return bad("当前任务状态不可审核（需等待云端处理完成）", 400, "not_ready");
+    }
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    const now = new Date().toISOString();
+
+    if (decision === "no_target") {
+      try {
+        await b2PurgeKey(cfg, check.object_key);
+        if (check.result_key) await b2PurgeKey(cfg, check.result_key);
+      } catch (e) {
+        console.error("purge reviewed data failed", e && e.message ? e.message : e);
+        return bad("删除云端数据失败，请稍后重试", 502, "storage_error");
+      }
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM uploads WHERE id = ? OR object_key = ?").bind(
+          check.upload_id || 0,
+          check.object_key
+        ),
+        env.DB.prepare(
+          "UPDATE requests SET status = 'rejected', decision_note = ?, decided_at = ? WHERE kind = 'keep_upload' AND ref_id = ? AND status = 'pending'"
+        ).bind("在线查验未发现可疑目标，数据已自动删除", now, check.upload_id || 0),
+        env.DB.prepare(
+          "UPDATE data_checks SET status = 'cleared', result_key = NULL, reviewed_by = ?, reviewed_at = ?, review_note = ? WHERE id = ?"
+        ).bind(user.id, now, note, id),
+      ]);
+      return json({ ok: true, status: "cleared", message: "已标记为不包含可疑目标，数据已自动删除" });
+    }
+
+    // suspicious：保留数据，上报超级管理员
+    const meta = parseCheckMeta(check.result_meta);
+    const payload = {
+      check_id: check.id,
+      upload_id: check.upload_id,
+      object_key: check.object_key,
+      filename: check.filename,
+      band: check.band,
+      reviewer_username: user.username,
+      reviewer_name: user.display_name || user.username,
+      meta: {
+        shape: meta.shape || null,
+        fwhm: meta.fwhm || null,
+        shift: meta.shift || null,
+        flux_ratio: meta.flux_ratio || null,
+        gaia_count: meta.gaia_count || 0,
+        candidates: Array.isArray(meta.candidates) ? meta.candidates.slice(0, 5) : [],
+      },
+    };
+    const reqTitle = `可疑目标上报：${check.filename}`;
+    const reqBody = note || "在线查验人员标记该数据包含可疑目标，请超级管理员复核。";
+    const reqRes = await env.DB.prepare(
+      `INSERT INTO requests (kind, title, body, payload, requested_by, status, created_at, ref_id)
+       VALUES ('suspicious_target', ?, ?, ?, ?, 'pending', ?, ?)`
+    )
+      .bind(reqTitle, reqBody, JSON.stringify(payload), user.id, now, id)
+      .run();
+    const requestId = reqRes.meta.last_row_id;
+    await env.DB.prepare("UPDATE uploads SET keep = 1 WHERE id = ? OR object_key = ?")
+      .bind(check.upload_id || 0, check.object_key)
+      .run();
+    await env.DB.prepare(
+      "UPDATE data_checks SET status = 'flagged', reviewed_by = ?, reviewed_at = ?, review_note = ?, report_request_id = ? WHERE id = ?"
+    )
+      .bind(user.id, now, note, requestId, id)
+      .run();
+    const sys = await env.DB.prepare(
+      "SELECT id FROM users WHERE role = 'system' ORDER BY id ASC LIMIT 1"
+    ).first();
+    if (sys) {
+      await env.DB.prepare(
+        "INSERT INTO messages (sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)"
+      )
+        .bind(
+          user.id,
+          sys.id,
+          `在线查验上报可疑目标：${check.filename}（查验 #${id}）${note ? `：${note}` : "，请到「审批」查看并复核。"}`,
+          now
+        )
+        .run();
+    }
+    return json({
+      ok: true,
+      status: "flagged",
+      request_id: requestId,
+      message: "已保留该数据并上报超级管理员",
+    });
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
 // 定时清理：删除超过 15 天且未获长期保存批准的上传文件（B2 版本 / KV 分块 + D1 记录）
 async function cleanupExpiredUploads(env) {
   const cutoff = new Date(Date.now() - UPLOAD_RETENTION_DAYS * 86400000).toISOString();
   const { results } = await env.DB.prepare(
-    "SELECT id, object_key, chunks, storage, remote_id FROM uploads WHERE keep = 0 AND created_at < ? ORDER BY id ASC LIMIT 12"
+    "SELECT id, user_id, object_key, filename, chunks, storage, remote_id FROM uploads WHERE keep = 0 AND created_at < ? ORDER BY id ASC LIMIT 12"
   )
     .bind(cutoff)
     .all();
@@ -2292,6 +2964,7 @@ async function cleanupExpiredUploads(env) {
           await env.UPLOADS.delete(`${rec.object_key}.part${i}`);
         }
       }
+      await purgeChecksForUpload(env, rec);
       const now = new Date().toISOString();
       await env.DB.batch([
         env.DB.prepare("DELETE FROM uploads WHERE id = ?").bind(rec.id),
@@ -2318,6 +2991,11 @@ async function route(request, env, url) {
   if (path === "/api/auth/register" && method === "POST") return handleRegister(request, env);
   if (path === "/api/auth/login" && method === "POST") return handleLogin(request, env);
   if (path === "/api/auth/logout" && method === "POST") return handleLogout(request, env);
+
+  // 云端查验工作流回调（不需要用户登录，使用共享密钥校验）
+  if (path.startsWith("/api/verify/internal/")) {
+    return handleVerifyInternal(request, env, url);
+  }
 
   const user = await getAuthUser(request, env);
   if (!user) return bad("请先登录", 401, "unauthorized");
@@ -2365,6 +3043,9 @@ async function route(request, env, url) {
   }
   if (path === "/api/uploads" || path.startsWith("/api/uploads/")) {
     return handleUploads(request, env, user, path);
+  }
+  if (path === "/api/verify" || path.startsWith("/api/verify/")) {
+    return handleVerify(request, env, user, path, url);
   }
   if (path === "/api/targets" || path.startsWith("/api/targets/")) {
     return handleTargets(request, env, user, path);

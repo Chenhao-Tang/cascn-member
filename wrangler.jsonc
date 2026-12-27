@@ -3,6 +3,11 @@
   "name": "cascn-member",
   "main": "src/index.js",
   "compatibility_date": "2026-12-26",
+  "vars": {
+    "GITHUB_REPO": "Chenhao-Tang/cascn-member",
+    "GITHUB_WORKFLOW": "verify-data.yml",
+    "GITHUB_REF": "main"
+  },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

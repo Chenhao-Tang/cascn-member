@@ -13,6 +13,7 @@ const PERM_LABELS = {
   edit_homepage: "修改首页描述与项目起止",
   appoint_roles: "任命管理员 / 研究员 / 自定义头衔",
   grant_perms: "赋予成员各种权限",
+  review_data: "在线查验与审核上传数据",
 };
 
 const ROLE_LABELS = {
@@ -41,6 +42,16 @@ const REQUEST_KIND_LABELS = {
   high_target: "高级紧急目标请示",
   high_notice: "高级通知请示",
   keep_upload: "数据长期保存申请",
+  suspicious_target: "可疑目标上报",
+};
+
+const VERIFY_STATUS_LABELS = {
+  queued: ["待处理", "badge-muted"],
+  processing: ["处理中", "badge-urgent"],
+  ready: ["待审核", "badge-low"],
+  failed: ["处理失败", "badge-high"],
+  cleared: ["已清除（无可疑）", "badge-ok"],
+  flagged: ["可疑目标（已上报）", "badge-high"],
 };
 
 const WPS_FORM_URL = "https://f.wps.cn/g/6UQjtXFt/";
@@ -51,6 +62,12 @@ const state = {
   editingDeviceId: null,
   autoAssignResult: null,
 };
+
+function isReviewer() {
+  const u = state.user;
+  if (!u) return false;
+  return ["system", "admin", "researcher"].includes(u.role) || has("review_data");
+}
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -235,6 +252,7 @@ const NAV_ITEMS = [
   { id: "dashboard", label: "总览" },
   { id: "devices", label: "我的设备" },
   { id: "targets", label: "观测目标" },
+  { id: "verify", label: "在线查验", visible: () => isReviewer() },
   { id: "messages", label: "消息" },
   { id: "notices", label: "通知" },
   { id: "news", label: "新闻管理", visible: () => state.user.role === "system" },
@@ -285,6 +303,7 @@ const VIEW_RENDERERS = {
   dashboard: renderDashboard,
   devices: renderDevices,
   targets: renderTargets,
+  verify: renderVerify,
   messages: renderMessages,
   notices: renderNotices,
   news: renderNewsAdmin,
@@ -295,6 +314,7 @@ const VIEW_RENDERERS = {
 
 async function switchView(view) {
   stopChatPolling();
+  stopVerifyPolling();
   state.view = view;
   $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const root = $("#view-root");
@@ -346,6 +366,11 @@ function uploadCard(u) {
   } else if (keepStatus === "rejected" && !u.keep) {
     keepHint = '<span class="muted">长期保存申请被驳回，可重新申请</span>';
   }
+  let verifyBadge = "";
+  if (u.verify_status && VERIFY_STATUS_LABELS[u.verify_status]) {
+    const vs = VERIFY_STATUS_LABELS[u.verify_status];
+    verifyBadge = `<span class="badge ${vs[1]}">在线查验：${esc(vs[0])}</span>`;
+  }
   const canApply = !u.keep && keepStatus !== "pending";
   return `<article class="item-card" style="margin-top:10px">
     <div class="item-head">
@@ -361,7 +386,7 @@ function uploadCard(u) {
       </div>
     </div>
     ${u.note ? `<p class="muted" style="margin-top:6px">备注：${esc(u.note)}</p>` : ""}
-    <p class="meta">${formatSize(u.size)} · ${fmtTime(u.created_at)} ${retention} ${keepHint}</p>
+    <p class="meta">${formatSize(u.size)} · ${fmtTime(u.created_at)} ${retention} ${keepHint} ${verifyBadge}</p>
   </article>`;
 }
 
@@ -418,7 +443,18 @@ async function renderDashboard(root) {
       <p class="muted">直接把观测数据文件上传到成员中心；支持一次选择多个文件，单个文件最大 5 GB。大文件直传云端存储，上传期间请保持页面打开。数据默认只保存 15 天，到期自动删除；如需长期储存，请在下方文件列表中向管理员或超级管理员申请。</p>
       <form id="upload-form" class="stack" style="margin-top:8px">
         <label class="field"><span>选择文件</span><input id="upload-files" name="files" type="file" multiple /></label>
+        <div class="form-row">
+          <label class="field"><span>中心 RA（可选，J2000）</span><input name="ra" maxlength="40" placeholder="如：12h 34m 56s / 189.23" /></label>
+          <label class="field"><span>中心 Dec（可选，J2000）</span><input name="dec" maxlength="40" placeholder="如：+02° 12′ 34″ / 2.21" /></label>
+          <label class="field"><span>滤镜（在线查验用）</span><select name="band">
+            <option value="">自动（读取 FITS 头 / 默认 r）</option>
+            <option value="g">g</option>
+            <option value="r">r（SDSS9 默认）</option>
+            <option value="i">i</option>
+          </select></label>
+        </div>
         <label class="field"><span>备注（可选）</span><input name="note" maxlength="500" placeholder="如：目标名称、观测日期、使用设备" /></label>
+        <p class="hint">上传完成后会自动加入「在线查验」：优先读取 FITS 内 WCS；没有 WCS 的帧请填写中心 RA/Dec。</p>
         <div class="member-actions">
           <button class="btn btn-primary" type="submit" id="upload-btn">上传数据</button>
           <span id="upload-hint" class="hint" role="status"></span>
@@ -461,6 +497,12 @@ async function renderDashboard(root) {
       }
       const noteInput = uploadForm.querySelector('input[name="note"]');
       const note = noteInput ? noteInput.value.trim() : "";
+      const raInput = uploadForm.querySelector('input[name="ra"]');
+      const decInput = uploadForm.querySelector('input[name="dec"]');
+      const bandInput = uploadForm.querySelector('select[name="band"]');
+      const ra = raInput ? raInput.value.trim() : "";
+      const dec = decInput ? decInput.value.trim() : "";
+      const band = bandInput ? bandInput.value : "";
       btn.disabled = true;
       let done = 0;
       for (let i = 0; i < files.length; i++) {
@@ -477,6 +519,9 @@ async function renderDashboard(root) {
               size: f.size,
               content_type: f.type || "application/octet-stream",
               note,
+              ra,
+              dec,
+              band,
             }),
           });
           const pData = await pRes.json().catch(() => ({}));
@@ -502,6 +547,9 @@ async function renderDashboard(root) {
               size: f.size,
               content_type: f.type || "application/octet-stream",
               note,
+              ra,
+              dec,
+              band,
             }),
           });
           const cData = await cRes.json().catch(() => ({}));
@@ -841,6 +889,8 @@ function targetCard(t) {
       : "未分配";
   const canMarkShot =
     state.user && t.assigned_to === state.user.id && t.status !== "done";
+  const canUnshot =
+    state.user && (t.assigned_to === state.user.id || state.user.role === "system") && t.status === "done";
   return `<article class="item-card" style="margin-top:10px">
     <div class="item-head">
       <h4>${esc(t.name)}</h4>
@@ -853,6 +903,11 @@ function targetCard(t) {
         ${
           canMarkShot
             ? `<button class="btn btn-small btn-primary" type="button" data-shot-target="${t.id}">已拍摄</button>`
+            : ""
+        }
+        ${
+          canUnshot
+            ? `<button class="btn btn-small" type="button" data-unshot-target="${t.id}">撤销已拍摄</button>`
             : ""
         }
       </div>
@@ -902,20 +957,30 @@ function autoResultCard(r) {
     ${
       items.length
         ? items
-            .map(
-              (it, idx) => `<article class="item-card" style="margin-top:8px">
+            .map((it, idx) => {
+              const done = it.status === "done";
+              return `<article class="item-card" style="margin-top:8px">
           <div class="item-head">
             <h4>${idx + 1}. ${esc(it.name)}</h4>
-            <div class="badges">
-              <span class="badge badge-urgent">待拍摄</span>
-              <span class="badge badge-ok">综合 ${Number(it.score).toFixed(1)}</span>
+            <div class="member-actions" style="align-items:center">
+              <div class="badges">
+                <span class="badge ${done ? "badge-ok" : "badge-urgent"}">${done ? "已拍摄" : "待拍摄"}</span>
+                <span class="badge badge-ok">综合 ${Number(it.score).toFixed(1)}</span>
+              </div>
+              ${
+                it.id
+                  ? done
+                    ? `<button class="btn btn-small" type="button" data-unshot-target="${it.id}">撤销已拍摄</button>`
+                    : `<button class="btn btn-small btn-primary" type="button" data-shot-target="${it.id}">已拍摄</button>`
+                  : ""
+              }
             </div>
           </div>
           <p class="mono muted">RA ${esc(it.ra)} · Dec ${esc(it.dec)}</p>
           <p>PGC ${it.pgc} · 星等 ${it.mag === null || it.mag === undefined ? "未知" : Number(it.mag).toFixed(1)} · 大小 ${Number(it.size).toFixed(1)}′ · 高度 ${Number(it.alt).toFixed(1)}°（${esc(it.dir)}）· 设备分 ${Number(it.dev_score) >= 0 ? "+" : ""}${Number(it.dev_score).toFixed(1)} · 推荐曝光 ${Math.round(it.exposure_sec)} 秒</p>
           ${it.warnings && it.warnings.length ? `<p class="hint">提示：${esc(it.warnings.join("；"))}</p>` : ""}
-        </article>`
-            )
+        </article>`;
+            })
             .join("")
         : '<p class="empty">本次没有新增目标。</p>'
     }
@@ -1035,16 +1100,36 @@ async function renderTargets(root) {
     });
   }
 
+  async function changeTargetShot(id, action) {
+    const r = await api(`/api/targets/${id}/${action}`, { method: "POST" });
+    if (!r.ok) {
+      toast(r.data.message || (action === "shot" ? "标记失败" : "撤销失败"), "err");
+      return;
+    }
+    toast(r.data.message || (action === "shot" ? "已标记为已拍摄" : "已撤销已拍摄状态"), "ok");
+    if (state.autoAssignResult && Array.isArray(state.autoAssignResult.items)) {
+      const updated = r.data.target || {};
+      for (const it of state.autoAssignResult.items) {
+        if (Number(it.id) === Number(id)) {
+          it.status = updated.status || (action === "shot" ? "done" : "assigned");
+          it.shot_at = updated.shot_at || null;
+        }
+      }
+    }
+  }
+
   $$("[data-shot-target]", root).forEach((btn) =>
     btn.addEventListener("click", async () => {
       btn.disabled = true;
-      const r = await api(`/api/targets/${btn.dataset.shotTarget}/shot`, { method: "POST" });
-      if (!r.ok) {
-        toast(r.data.message || "标记失败", "err");
-        btn.disabled = false;
-        return;
-      }
-      toast(r.data.message || "已标记为已拍摄", "ok");
+      await changeTargetShot(btn.dataset.shotTarget, "shot");
+      await switchView("targets");
+    })
+  );
+
+  $$("[data-unshot-target]", root).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      await changeTargetShot(btn.dataset.unshotTarget, "unshot");
       await switchView("targets");
     })
   );
@@ -1112,6 +1197,177 @@ async function renderTargets(root) {
       await switchView("targets");
     });
   }
+}
+
+/* ---------- 在线查验（管理员 / 研究员 / 超级管理员） ---------- */
+
+let verifyPollTimer = null;
+
+function stopVerifyPolling() {
+  if (verifyPollTimer) {
+    clearTimeout(verifyPollTimer);
+    verifyPollTimer = null;
+  }
+}
+
+function scheduleVerifyPolling() {
+  stopVerifyPolling();
+  verifyPollTimer = setTimeout(() => {
+    if (state.view === "verify") switchView("verify");
+  }, 8000);
+}
+
+function verifyMetaSummary(c) {
+  const meta = c.result_meta || {};
+  const parts = [];
+  if (meta.band) parts.push(`SDSS9 模板：${esc(meta.band)} 波段`);
+  if (meta.shape && meta.shape.length === 2) parts.push(`尺寸 ${meta.shape[1]}×${meta.shape[0]}`);
+  if (meta.fwhm) {
+    const a = meta.fwhm.science_px;
+    const b = meta.fwhm.sdss_px;
+    parts.push(`FWHM 科学 ${a !== undefined ? Number(a).toFixed(2) : "—"} px / 模板 ${b !== undefined ? Number(b).toFixed(2) : "—"} px`);
+  }
+  if (meta.shift) parts.push(`对齐偏移 dx=${Number(meta.shift.dx || 0).toFixed(2)} dy=${Number(meta.shift.dy || 0).toFixed(2)} px`);
+  if (meta.flux_ratio !== undefined && meta.flux_ratio !== null) parts.push(`流量比 ${Number(meta.flux_ratio).toFixed(3)}`);
+  if (meta.gaia_count !== undefined) parts.push(`Gaia DR4 已知星 ${Number(meta.gaia_count)} 颗`);
+  if (Array.isArray(meta.candidates)) parts.push(`差分候选 ${meta.candidates.length} 个${meta.candidates[0] && meta.candidates[0].snr ? `（最高 ${Number(meta.candidates[0].snr).toFixed(1)}σ）` : ""}`);
+  return parts;
+}
+
+function verifyCard(c) {
+  const vs = VERIFY_STATUS_LABELS[c.status] || [c.status, "badge-muted"];
+  const owner = c.owner_name || c.owner_username
+    ? `${esc(c.owner_name || c.owner_username)} (@${esc(c.owner_username || "")})`
+    : "未知上传者";
+  const summary = verifyMetaSummary(c).map((x) => `<span>${x}</span>`).join("");
+  const canRetry = ["queued", "processing", "failed"].includes(c.status);
+  const showImage = c.has_image && c.image_url && ["ready", "flagged"].includes(c.status);
+  let body = "";
+  if (showImage) {
+    body += `<div class="verify-image-wrap"><a href="${esc(c.image_url)}" target="_blank" rel="noopener" title="点击查看原图"><img class="verify-triplet" src="${esc(c.image_url)}" loading="lazy" alt="科学图 / SDSS9 模板 / ZOGY 差分三联图" /></a></div>`;
+  }
+  if (c.status === "ready") {
+    body += `<div class="verify-actions">
+      <input class="verify-note" type="text" maxlength="500" data-verify-note="${c.id}" placeholder="审核备注（可选）" />
+      <button class="btn btn-small btn-danger" type="button" data-verify-review="no_target" data-verify-id="${c.id}">这份数据不包含可疑目标</button>
+      <button class="btn btn-small btn-primary" type="button" data-verify-review="suspicious" data-verify-id="${c.id}">这是可疑目标</button>
+    </div>
+    <p class="hint">选择「不包含可疑目标」将自动删除桶内原始数据与三联图；选择「这是可疑目标」将保留数据并上报超级管理员。</p>`;
+  } else if (c.status === "queued" || c.status === "processing") {
+    body += `<p class="hint">${c.status === "processing" ? "正在下载数据并生成 SDSS9 模板、对齐与 ZOGY 差分，请稍候（约 1–3 分钟）…" : "已进入云端查验队列，等待处理…"}</p>`;
+  } else if (c.status === "failed") {
+    body += `<p class="hint err">处理失败：${esc(c.error || "未知错误")}</p>`;
+  } else if (c.status === "cleared") {
+    body += `<p class="hint ok">已确认不包含可疑目标，原数据已自动删除。</p>`;
+  } else if (c.status === "flagged") {
+    body += `<p class="hint">已标记为可疑目标，数据已保留并上报超级管理员（请示 #${esc(c.report_request_id || "—")}）。</p>`;
+  }
+  if (c.error && c.status !== "failed") {
+    body += `<p class="hint err">${esc(c.error)}</p>`;
+  }
+  const reviewed = c.reviewed_at
+    ? `审核人：${esc(c.reviewer_name || c.reviewer_username || "—")} · ${fmtTime(c.reviewed_at)}${c.review_note ? ` · 备注：${esc(c.review_note)}` : ""}`
+    : "";
+  const metaBits = [
+    c.band ? `滤镜 ${esc(c.band)}` : "",
+    c.ra || c.dec ? `RA ${esc(c.ra || "—")} Dec ${esc(c.dec || "—")}` : "",
+    formatSize(c.size),
+  ].filter(Boolean).join(" · ");
+  return `<article class="item-card verify-card" data-check-id="${c.id}">
+    <div class="item-head">
+      <div>
+        <h4>#${c.id} · ${esc(c.filename)}</h4>
+        <p class="meta" style="margin-top:4px">上传者：${owner} · ${fmtTime(c.created_at)} · ${metaBits}</p>
+      </div>
+      <div class="badges"><span class="badge ${vs[1]}">${esc(vs[0])}</span></div>
+    </div>
+    ${c.note ? `<p class="muted" style="margin-top:6px">上传备注：${esc(c.note)}</p>` : ""}
+    ${summary ? `<p class="verify-meta mono">${summary}</p>` : ""}
+    ${body}
+    <div class="item-head" style="margin-top:8px">
+      <p class="meta" style="margin:0">${reviewed}</p>
+      ${canRetry ? `<button class="btn btn-small" type="button" data-verify-retry="${c.id}">${c.status === "failed" ? "重试" : "重新提交云端处理"}</button>` : ""}
+    </div>
+  </article>`;
+}
+
+async function renderVerify(root) {
+  const r = await api("/api/verify");
+  if (!r.ok) {
+    root.innerHTML = `<section class="card"><p class="hint err">${esc(r.data.message || "读取查验列表失败")}</p></section>`;
+    return;
+  }
+  const checks = r.data.checks || [];
+  root.innerHTML = `
+    <section class="card highlight">
+      <div class="news-admin-head">
+        <div>
+          <h3>在线查验</h3>
+          <p class="muted">对上传到存储桶的 FITS 数据自动执行：读取 WCS → 获取 SDSS DR9 历史模板 → 对齐 + ZOGY 差分 → Gaia DR4 锥形搜索并标注已知星 → 生成三联图。管理员、研究员和超级管理员可在线判断。</p>
+        </div>
+        <button id="verify-refresh" class="btn btn-small" type="button">扫描存储桶</button>
+      </div>
+      <p class="hint">「这份数据不包含可疑目标」：自动删除桶内原始数据与三联图；「这是可疑目标」：保留数据、上报超级管理员并在审批中生成请示。</p>
+    </section>
+    <section class="card">
+      <h3>查验队列（${checks.length}）</h3>
+      ${checks.length ? checks.map(verifyCard).join("") : '<p class="empty">暂无待查验数据。上传数据或点击「扫描存储桶」后会出现在这里。</p>'}
+    </section>`;
+
+  const refreshBtn = $("#verify-refresh", root);
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", async () => {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "扫描中…";
+      const res = await api("/api/verify/refresh", { method: "POST" });
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "扫描存储桶";
+      if (!res.ok) {
+        toast(res.data.message || "扫描失败", "err");
+        return;
+      }
+      toast(
+        `扫描完成：新增 ${res.data.added || 0} 个查验任务${res.data.trigger_errors ? `，${res.data.trigger_errors} 个启动失败可重试` : ""}`,
+        (res.data.added || 0) ? "ok" : ""
+      );
+      await switchView("verify");
+    });
+  }
+
+  $$("[data-verify-retry]", root).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const res = await api(`/api/verify/${btn.dataset.verifyRetry}/retry`, { method: "POST" });
+      if (!res.ok) toast(res.data.message || "提交失败", "err");
+      else toast(res.data.message || "已重新提交云端查验", "ok");
+      await switchView("verify");
+    })
+  );
+
+  $$("[data-verify-review]", root).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.verifyId;
+      const decision = btn.dataset.verifyReview;
+      const noteEl = root.querySelector(`[data-verify-note="${id}"]`);
+      const note = noteEl ? noteEl.value.trim() : "";
+      if (decision === "no_target") {
+        if (!confirm("确认这份数据不包含可疑目标？确认后会自动删除桶内数据和三联图，且不可恢复。")) return;
+      } else {
+        if (!confirm("确认这是可疑目标？数据将被保留并上报超级管理员。")) return;
+      }
+      btn.disabled = true;
+      const res = await api(`/api/verify/${id}/review`, { method: "POST", body: { decision, note } });
+      if (!res.ok) {
+        toast(res.data.message || "提交审核失败", "err");
+        btn.disabled = false;
+        return;
+      }
+      toast(res.data.message || "审核结果已保存", "ok");
+      await switchView("verify");
+    })
+  );
+
+  if (checks.some((c) => ["queued", "processing"].includes(c.status))) scheduleVerifyPolling();
 }
 
 /* ---------- 消息（微信式对话） ---------- */

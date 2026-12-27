@@ -639,3 +639,52 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
 /* 目标分配器：设备参数表单与设备光学摘要 */
 .form-section-title { margin: 14px 0 2px; font-size: .95rem; color: var(--accent-2); letter-spacing: .04em; }
 .device-optics { margin-top: 8px; font-size: .86rem; color: var(--accent-2); }
+
+/* 在线查验 */
+.verify-card { margin-top: 10px; }
+.verify-card .item-head { flex-wrap: wrap; }
+.verify-image-wrap {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-x: auto;
+  background: #040812;
+}
+.verify-triplet {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  border-radius: 9px;
+}
+.verify-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 8px 0 0;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.verify-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.verify-note {
+  flex: 1 1 220px;
+  min-width: 160px;
+  background: rgba(8, 14, 30, .82);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  padding: 8px 11px;
+  font: inherit;
+  font-size: .86rem;
+}
+.verify-note:focus { outline: none; border-color: rgba(138, 180, 255, .6); }
+@media (max-width: 640px) {
+  .verify-actions .btn { flex: 1 1 100%; }
+  .verify-image-wrap { margin-left: -2px; margin-right: -2px; }
+}

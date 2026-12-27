@@ -109,7 +109,10 @@ CREATE TABLE IF NOT EXISTS uploads (
   created_at TEXT NOT NULL,
   storage TEXT NOT NULL DEFAULT 'kv',
   remote_id TEXT,
-  keep INTEGER NOT NULL DEFAULT 0                 -- 1 = 已批准长期保存，不参与 15 天自动清理
+  keep INTEGER NOT NULL DEFAULT 0,                -- 1 = 已批准长期保存，不参与 15 天自动清理
+  ra TEXT NOT NULL DEFAULT '',                    -- 上传时填写的中心坐标（无 WCS 时使用）
+  dec TEXT NOT NULL DEFAULT '',
+  band TEXT NOT NULL DEFAULT ''                   -- 自动 | g | r | i
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -117,6 +120,35 @@ CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_id);
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_uploads_user ON uploads(user_id);
+
+-- 在线查验：上传数据的自动差分任务与人工审核结果
+CREATE TABLE IF NOT EXISTS data_checks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  upload_id INTEGER,
+  object_key TEXT NOT NULL,
+  filename TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0,
+  content_type TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  owner_id INTEGER,
+  band TEXT NOT NULL DEFAULT '',                   -- 自动 | g | r | i
+  ra TEXT NOT NULL DEFAULT '',
+  dec TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued',           -- queued | processing | ready | failed | cleared | flagged
+  error TEXT NOT NULL DEFAULT '',
+  result_key TEXT,
+  result_meta TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  reviewed_by INTEGER,
+  reviewed_at TEXT,
+  review_note TEXT NOT NULL DEFAULT '',
+  report_request_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_data_checks_object_key ON data_checks(object_key);
+CREATE INDEX IF NOT EXISTS idx_data_checks_status ON data_checks(status);
+CREATE INDEX IF NOT EXISTS idx_data_checks_upload ON data_checks(upload_id);
 
 CREATE TABLE IF NOT EXISTS news (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
