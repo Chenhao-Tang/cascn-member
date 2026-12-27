@@ -21,6 +21,8 @@
  *   grant_perms          赋予成员各种权限
  */
 
+import { AwsClient } from "aws4fetch";
+
 const ALL_PERMS = [
   "manage_accounts",
   "publish_low_notice",
@@ -772,15 +774,18 @@ async function handleAdmin(request, env, user, path) {
     if (!target) return bad("账号不存在", 404, "not_found");
     if (target.role === "system") return bad("不能删除最高级用户", 403, "forbidden");
     if (target.id === user.id) return bad("不能删除自己的账号", 400, "bad_request");
-    // 清理该成员上传的文件（KV 分块 + D1 记录）
+    // 清理该成员上传的文件（B2 对象存储版本 + 旧 KV 分块 + D1 记录）
     try {
       const { results: ups } = await env.DB.prepare(
-        "SELECT object_key, chunks FROM uploads WHERE user_id = ?"
+        "SELECT object_key, chunks, storage, remote_id FROM uploads WHERE user_id = ?"
       )
         .bind(id)
         .all();
-      if (env.UPLOADS) {
-        for (const up of ups || []) {
+      const cfg = getB2Config(env);
+      for (const up of ups || []) {
+        if (up.storage === "b2" || up.remote_id) {
+          if (cfg) await b2PurgeKey(cfg, up.object_key);
+        } else if (env.UPLOADS) {
           for (let i = 0; i < (up.chunks || 1); i++) {
             await env.UPLOADS.delete(`${up.object_key}.part${i}`);
           }
@@ -913,11 +918,13 @@ async function handleSystem(request, env, user, path, url) {
   return bad("接口不存在", 404, "not_found");
 }
 
-// ---------- 数据上传（KV 分块存储） ----------
+// ---------- 数据上传（Backblaze B2 对象存储；旧 KV 分块仅作历史兼容） ----------
 
-const UPLOAD_CHUNK_SIZE = 20 * 1024 * 1024; // 单块 20 MB（KV 单值上限 25 MB）
-const UPLOAD_MAX_TOTAL = 50 * 1024 * 1024; // 单次上传总计 50 MB
+const UPLOAD_CHUNK_SIZE = 20 * 1024 * 1024; // 旧版 KV 单块 20 MB
+const UPLOAD_MAX_TOTAL = 50 * 1024 * 1024; // 旧版接口单次总计上限
 const UPLOAD_MAX_FILES = 10;
+const B2_MAX_FILE_SIZE = 5 * 1024 * 1024 * 1024; // 单文件上限 5 GB（B2 单次 PUT 上限）
+const B2_PRESIGN_TTL = 1800; // 预签名上传链接有效期（秒）
 
 function sanitizeFilename(name) {
   let base = String(name || "file").split(/[\\/]/).pop() || "file";
@@ -925,7 +932,251 @@ function sanitizeFilename(name) {
   return base;
 }
 
+function getB2Config(env) {
+  const keyId = env.B2_KEY_ID;
+  const secret = env.B2_APP_KEY;
+  const bucket = env.B2_BUCKET;
+  const region = env.B2_REGION || "us-west-004";
+  if (!keyId || !secret || !bucket) return null;
+  return {
+    keyId,
+    secret,
+    bucket,
+    region,
+    bucketId: env.B2_BUCKET_ID || "",
+    endpoint: env.B2_ENDPOINT || `https://s3.${region}.backblazeb2.com`,
+  };
+}
+
+function b2ObjectUrl(cfg, key) {
+  return `${cfg.endpoint}/${encodeURIComponent(cfg.bucket)}/${key
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+}
+
+function b2Aws(cfg) {
+  return new AwsClient({
+    accessKeyId: cfg.keyId,
+    secretAccessKey: cfg.secret,
+    service: "s3",
+    region: cfg.region,
+    retries: 1,
+  });
+}
+
+// B2 原生 API（用于按 fileId 彻底删除版本、查询 fileId）
+let _b2AuthCache = null;
+async function b2Authorize(cfg) {
+  if (
+    _b2AuthCache &&
+    _b2AuthCache.keyId === cfg.keyId &&
+    _b2AuthCache.expiresAt > Date.now() + 60000
+  ) {
+    return _b2AuthCache;
+  }
+  const basic = btoa(`${cfg.keyId}:${cfg.secret}`);
+  const res = await fetch("https://api.backblazeb2.com/b2api/v3/b2_authorize_account", {
+    headers: { Authorization: `Basic ${basic}` },
+  });
+  if (!res.ok) throw new Error(`b2_authorize_account ${res.status}`);
+  const data = await res.json();
+  _b2AuthCache = {
+    keyId: cfg.keyId,
+    token: data.authorizationToken,
+    apiUrl: data.apiInfo.storageApi.apiUrl,
+    expiresAt: Date.now() + 12 * 3600 * 1000,
+  };
+  return _b2AuthCache;
+}
+
+async function b2Native(cfg, apiPath, body) {
+  const auth = await b2Authorize(cfg);
+  const res = await fetch(`${auth.apiUrl}/b2api/v3/${apiPath}`, {
+    method: "POST",
+    headers: { Authorization: auth.token, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`b2 ${apiPath} ${res.status}: ${data.code || ""} ${data.message || ""}`);
+  }
+  return data;
+}
+
+async function b2ListVersions(cfg, key) {
+  if (!cfg.bucketId) return [];
+  const all = [];
+  let startFileName = null;
+  for (let page = 0; page < 20; page++) {
+    const body = { bucketId: cfg.bucketId, prefix: key, maxFileCount: 100 };
+    if (startFileName) body.startFileName = startFileName;
+    const data = await b2Native(cfg, "b2_list_file_versions", body);
+    for (const f of data.files || []) {
+      if (f.fileName === key) all.push(f);
+    }
+    if (!data.nextFileName) break;
+    startFileName = data.nextFileName;
+  }
+  return all;
+}
+
+// 彻底删除某个 key 的所有版本（含隐藏标记），避免 B2 版本残留继续占用空间
+async function b2PurgeKey(cfg, key) {
+  const versions = await b2ListVersions(cfg, key);
+  let n = 0;
+  for (const v of versions) {
+    await b2Native(cfg, "b2_delete_file_version", { fileName: v.fileName, fileId: v.fileId });
+    n += 1;
+  }
+  return n;
+}
+
+async function b2FindFileId(cfg, key) {
+  if (!cfg.bucketId) return null;
+  const data = await b2Native(cfg, "b2_list_file_names", {
+    bucketId: cfg.bucketId,
+    prefix: key,
+    maxFileCount: 100,
+  });
+  const hit = (data.files || []).find((f) => f.fileName === key);
+  return hit ? hit.fileId : null;
+}
+
+async function b2PutBuffer(cfg, key, buf, contentType) {
+  const aws = b2Aws(cfg);
+  const res = await aws.fetch(b2ObjectUrl(cfg, key), {
+    method: "PUT",
+    headers: { "content-type": contentType || "application/octet-stream" },
+    body: buf,
+  });
+  if (!res.ok) throw new Error(`b2 put ${res.status}`);
+  return b2FindFileId(cfg, key);
+}
+
+function newUploadKey(userId, filename) {
+  return `u${userId}/${Date.now()}-${bytesToHex(
+    crypto.getRandomValues(new Uint8Array(8))
+  )}-${filename}`;
+}
+
+// 申请预签名直传地址（浏览器直接把文件传到 B2，不受 Worker 请求体与内存限制）
+async function handleB2Presign(request, env, user) {
+  const cfg = getB2Config(env);
+  if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad("请求格式错误");
+  }
+  const filename = sanitizeFilename(body?.filename);
+  const size = Number(body?.size || 0);
+  const contentType = cleanStr(body?.content_type, 100) || "application/octet-stream";
+  const note = cleanStr(body?.note, 500);
+  if (!filename) return bad("文件名无效");
+  if (!Number.isFinite(size) || size <= 0) return bad("文件大小无效");
+  if (size > B2_MAX_FILE_SIZE) return bad("单个文件不能超过 5 GB");
+  const key = newUploadKey(user.id, filename);
+  const aws = b2Aws(cfg);
+  const signed = await aws.sign(`${b2ObjectUrl(cfg, key)}?X-Amz-Expires=${B2_PRESIGN_TTL}`, {
+    method: "PUT",
+    headers: { "content-type": contentType },
+    aws: { signQuery: true },
+  });
+  return json({
+    ok: true,
+    upload: {
+      key,
+      url: signed.url,
+      method: "PUT",
+      headers: { "Content-Type": contentType },
+      filename,
+      size,
+      content_type: contentType,
+      note,
+      expires_in: B2_PRESIGN_TTL,
+    },
+  });
+}
+
+// 直传完成后登记元数据（校验对象确实存在且大小一致）
+async function handleB2Complete(request, env, user) {
+  const cfg = getB2Config(env);
+  if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad("请求格式错误");
+  }
+  const key = String(body?.key || "");
+  if (!/^u\d+\/\d+-[0-9a-f]+-.+$/.test(key) || !key.startsWith(`u${user.id}/`) || key.length > 600) {
+    return bad("文件标识无效");
+  }
+  const filename = sanitizeFilename(body?.filename);
+  const contentType = cleanStr(body?.content_type, 100) || "application/octet-stream";
+  const note = cleanStr(body?.note, 500);
+  const expectedSize = Number(body?.size || 0);
+  const existing = await env.DB.prepare("SELECT id FROM uploads WHERE object_key = ?").bind(key).first();
+  if (existing) return bad("该文件已登记", 409, "conflict");
+  const aws = b2Aws(cfg);
+  let head = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    head = await aws.fetch(b2ObjectUrl(cfg, key), { method: "HEAD" });
+    if (head.ok) break;
+    await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+  }
+  if (!head || !head.ok) return bad("未找到已上传的文件，请重新上传");
+  const actualSize = Number(head.headers.get("content-length") || 0);
+  if (actualSize <= 0 || actualSize > B2_MAX_FILE_SIZE) {
+    await b2PurgeKey(cfg, key).catch(() => {});
+    return bad(actualSize > B2_MAX_FILE_SIZE ? "单个文件不能超过 5 GB" : "上传的文件为空");
+  }
+  if (expectedSize && actualSize !== expectedSize) {
+    await b2PurgeKey(cfg, key).catch(() => {});
+    return bad("上传文件大小不一致，请重新上传");
+  }
+  let fileId = await b2FindFileId(cfg, key);
+  if (!fileId) {
+    await new Promise((r) => setTimeout(r, 600));
+    fileId = await b2FindFileId(cfg, key);
+  }
+  if (!fileId) {
+    await b2PurgeKey(cfg, key).catch(() => {});
+    return bad("未找到已上传的文件，请重新上传");
+  }
+  const now = new Date().toISOString();
+  const result = await env.DB.prepare(
+    "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage, remote_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'b2', ?)"
+  )
+    .bind(user.id, key, filename, actualSize, contentType, note, now, fileId)
+    .run();
+  return json(
+    {
+      ok: true,
+      upload: {
+        id: result.meta.last_row_id,
+        filename,
+        size: actualSize,
+        content_type: contentType,
+        note,
+        created_at: now,
+      },
+    },
+    201
+  );
+}
+
 async function handleUploads(request, env, user, path) {
+  if (path === "/api/uploads/presign") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    return handleB2Presign(request, env, user);
+  }
+  if (path === "/api/uploads/complete") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    return handleB2Complete(request, env, user);
+  }
   if (path === "/api/uploads") {
     if (request.method === "GET") {
       const { results } = await env.DB.prepare(
@@ -936,7 +1187,8 @@ async function handleUploads(request, env, user, path) {
       return json({ ok: true, uploads: results || [] });
     }
     if (request.method === "POST") {
-      if (!env.UPLOADS) return bad("上传存储服务未配置", 503, "storage_not_configured");
+      const cfg = getB2Config(env);
+      if (!cfg && !env.UPLOADS) return bad("上传存储服务未配置", 503, "storage_not_configured");
       const ct = (request.headers.get("content-type") || "").toLowerCase();
       if (!ct.startsWith("multipart/form-data")) return bad("请使用表单上传文件");
       let form;
@@ -954,38 +1206,62 @@ async function handleUploads(request, env, user, path) {
       let total = 0;
       for (const f of files) total += f.size || 0;
       if (total <= 0) return bad("上传的文件为空");
-      if (total > UPLOAD_MAX_TOTAL) return bad("单次上传总大小不能超过 50 MB");
+      if (total > UPLOAD_MAX_TOTAL) return bad("单次上传总大小不能超过 50 MB；大文件请使用网页上传");
 
       const saved = [];
       const now = new Date().toISOString();
       for (const f of files) {
         if (!f.size) continue;
         const filename = sanitizeFilename(f.name);
-        const key = `uploads/u${user.id}/${Date.now()}-${bytesToHex(
-          crypto.getRandomValues(new Uint8Array(6))
-        )}-${filename}`;
         const buf = new Uint8Array(await f.arrayBuffer());
-        const chunkCount = Math.max(1, Math.ceil(buf.length / UPLOAD_CHUNK_SIZE));
-        for (let i = 0; i < chunkCount; i++) {
-          const part = buf.slice(i * UPLOAD_CHUNK_SIZE, (i + 1) * UPLOAD_CHUNK_SIZE);
-          await env.UPLOADS.put(`${key}.part${i}`, part.buffer, {
-            metadata: { userId: user.id, filename, part: i },
+        const contentType = f.type || "application/octet-stream";
+        if (cfg) {
+          const key = newUploadKey(user.id, filename);
+          let fileId = null;
+          try {
+            fileId = await b2PutBuffer(cfg, key, buf, contentType);
+          } catch (e) {
+            return bad("上传到存储服务失败，请稍后重试", 502, "storage_error");
+          }
+          if (!fileId) return bad("上传到存储服务失败，请稍后重试", 502, "storage_error");
+          const result = await env.DB.prepare(
+            "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage, remote_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'b2', ?)"
+          )
+            .bind(user.id, key, filename, buf.length, contentType, note, now, fileId)
+            .run();
+          saved.push({
+            id: result.meta.last_row_id,
+            filename,
+            size: buf.length,
+            content_type: contentType,
+            note,
+            created_at: now,
+          });
+        } else {
+          const key = `uploads/u${user.id}/${Date.now()}-${bytesToHex(
+            crypto.getRandomValues(new Uint8Array(6))
+          )}-${filename}`;
+          const chunkCount = Math.max(1, Math.ceil(buf.length / UPLOAD_CHUNK_SIZE));
+          for (let i = 0; i < chunkCount; i++) {
+            const part = buf.slice(i * UPLOAD_CHUNK_SIZE, (i + 1) * UPLOAD_CHUNK_SIZE);
+            await env.UPLOADS.put(`${key}.part${i}`, part.buffer, {
+              metadata: { userId: user.id, filename, part: i },
+            });
+          }
+          const result = await env.DB.prepare(
+            "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at, storage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'kv')"
+          )
+            .bind(user.id, key, filename, buf.length, contentType, chunkCount, note, now)
+            .run();
+          saved.push({
+            id: result.meta.last_row_id,
+            filename,
+            size: buf.length,
+            content_type: contentType,
+            note,
+            created_at: now,
           });
         }
-        const contentType = f.type || "application/octet-stream";
-        const result = await env.DB.prepare(
-          "INSERT INTO uploads (user_id, object_key, filename, size, content_type, chunks, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        )
-          .bind(user.id, key, filename, buf.length, contentType, chunkCount, note, now)
-          .run();
-        saved.push({
-          id: result.meta.last_row_id,
-          filename,
-          size: buf.length,
-          content_type: contentType,
-          note,
-          created_at: now,
-        });
       }
       if (!saved.length) return bad("上传的文件为空");
       return json({ ok: true, uploads: saved }, 201);
@@ -1001,6 +1277,32 @@ async function handleUploads(request, env, user, path) {
     if (!rec) return bad("文件不存在", 404, "not_found");
     if (rec.user_id !== user.id && user.role !== "system") {
       return bad("无权访问该文件", 403, "forbidden");
+    }
+    if (rec.storage === "b2" || rec.remote_id) {
+      const cfg = getB2Config(env);
+      if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+      const aws = b2Aws(cfg);
+      const range = request.headers.get("range");
+      const upstream = await aws.fetch(b2ObjectUrl(cfg, rec.object_key), {
+        method: "GET",
+        headers: range ? { range } : undefined,
+      });
+      if (!upstream.ok && upstream.status !== 206) return bad("读取文件失败", 502, "upstream_error");
+      const headers = new Headers();
+      headers.set("Content-Type", rec.content_type || "application/octet-stream");
+      headers.set(
+        "Content-Length",
+        upstream.headers.get("content-length") || String(rec.size || 0)
+      );
+      const cr = upstream.headers.get("content-range");
+      if (cr) headers.set("Content-Range", cr);
+      headers.set("Accept-Ranges", "bytes");
+      headers.set(
+        "Content-Disposition",
+        `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(rec.filename)}`
+      );
+      headers.set("Cache-Control", "private, no-store");
+      return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
     }
     if (!env.UPLOADS) return bad("上传存储服务未配置", 503, "storage_not_configured");
     const totalChunks = rec.chunks || 1;
@@ -1040,10 +1342,20 @@ async function handleUploads(request, env, user, path) {
     if (rec.user_id !== user.id && user.role !== "system") {
       return bad("无权删除该文件", 403, "forbidden");
     }
-    const totalChunks = rec.chunks || 1;
-    if (env.UPLOADS) {
-      for (let i = 0; i < totalChunks; i++) {
-        await env.UPLOADS.delete(`${rec.object_key}.part${i}`);
+    if (rec.storage === "b2" || rec.remote_id) {
+      const cfg = getB2Config(env);
+      if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+      try {
+        await b2PurgeKey(cfg, rec.object_key);
+      } catch (e) {
+        return bad("删除云端文件失败，请稍后重试", 502, "storage_error");
+      }
+    } else {
+      const totalChunks = rec.chunks || 1;
+      if (env.UPLOADS) {
+        for (let i = 0; i < totalChunks; i++) {
+          await env.UPLOADS.delete(`${rec.object_key}.part${i}`);
+        }
       }
     }
     await env.DB.prepare("DELETE FROM uploads WHERE id = ?").bind(rec.id).run();

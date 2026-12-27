@@ -300,7 +300,23 @@ function formatSize(n) {
   const v = Number(n) || 0;
   if (v < 1024) return `${v} B`;
   if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
-  return `${(v / 1024 / 1024).toFixed(2)} MB`;
+  if (v < 1024 * 1024 * 1024) return `${(v / 1024 / 1024).toFixed(2)} MB`;
+  return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function putFileWithProgress(url, headers, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url, true);
+    Object.entries(headers || {}).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) onProgress(ev.loaded / ev.total);
+    };
+    xhr.onload = () => resolve(xhr.status);
+    xhr.onerror = () => reject(new Error("网络错误，上传失败"));
+    xhr.onabort = () => reject(new Error("上传已取消"));
+    xhr.send(file);
+  });
 }
 
 function uploadCard(u) {
@@ -365,7 +381,7 @@ async function renderDashboard(root) {
 
     <section class="card highlight">
       <h3>数据上传</h3>
-      <p class="muted">直接把观测数据文件上传到成员中心；支持一次选择多个文件，单个 / 单次总计不超过 50 MB。</p>
+      <p class="muted">直接把观测数据文件上传到成员中心；支持一次选择多个文件，单个文件最大 5 GB。大文件直传云端存储，上传期间请保持页面打开。</p>
       <form id="upload-form" class="stack" style="margin-top:8px">
         <label class="field"><span>选择文件</span><input id="upload-files" name="files" type="file" multiple /></label>
         <label class="field"><span>备注（可选）</span><input name="note" maxlength="500" placeholder="如：目标名称、观测日期、使用设备" /></label>
@@ -403,42 +419,78 @@ async function renderDashboard(root) {
       const input = $("#upload-files", root);
       const hint = $("#upload-hint", root);
       const btn = $("#upload-btn", root);
-      const files = input && input.files ? input.files : [];
+      const files = input && input.files ? Array.from(input.files) : [];
       if (!files.length) {
         hint.textContent = "请先选择要上传的文件";
         hint.className = "hint err";
         return;
       }
-      const fd = new FormData();
-      for (const f of files) fd.append("files", f, f.name);
       const noteInput = uploadForm.querySelector('input[name="note"]');
-      fd.append("note", noteInput ? noteInput.value : "");
+      const note = noteInput ? noteInput.value.trim() : "";
       btn.disabled = true;
-      hint.textContent = "上传中…";
-      hint.className = "hint";
-      let res;
-      let data = {};
-      try {
-        res = await fetch("/api/uploads", { method: "POST", credentials: "same-origin", body: fd });
-        data = await res.json().catch(() => ({}));
-      } catch (e) {
-        btn.disabled = false;
-        hint.textContent = "上传失败，请检查网络后重试";
-        hint.className = "hint err";
-        return;
-      }
-      btn.disabled = false;
-      if (!res.ok || data.ok === false) {
-        if (res.status === 401) {
-          state.user = null;
-          showAuth();
+      let done = 0;
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        hint.className = "hint";
+        hint.textContent = `准备上传 ${i + 1}/${files.length}：${f.name}`;
+        try {
+          const pRes = await fetch("/api/uploads/presign", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              filename: f.name,
+              size: f.size,
+              content_type: f.type || "application/octet-stream",
+              note,
+            }),
+          });
+          const pData = await pRes.json().catch(() => ({}));
+          if (pRes.status === 401) {
+            state.user = null;
+            showAuth();
+            return;
+          }
+          if (!pRes.ok || pData.ok === false) throw new Error(pData.message || "无法创建上传任务");
+          const task = pData.upload;
+          const status = await putFileWithProgress(task.url, task.headers, f, (ratio) => {
+            hint.textContent = `正在上传 ${i + 1}/${files.length}：${f.name}（${Math.round(ratio * 100)}%）`;
+          });
+          if (status !== 200 && status !== 201) throw new Error(`上传失败（状态码 ${status}）`);
+          hint.textContent = `正在保存 ${i + 1}/${files.length}：${f.name}`;
+          const cRes = await fetch("/api/uploads/complete", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              key: task.key,
+              filename: f.name,
+              size: f.size,
+              content_type: f.type || "application/octet-stream",
+              note,
+            }),
+          });
+          const cData = await cRes.json().catch(() => ({}));
+          if (cRes.status === 401) {
+            state.user = null;
+            showAuth();
+            return;
+          }
+          if (!cRes.ok || cData.ok === false) throw new Error(cData.message || "保存文件信息失败");
+          done += 1;
+        } catch (err) {
+          btn.disabled = false;
+          hint.textContent = `上传中断（已成功 ${done}/${files.length}）：${err.message || "请检查网络后重试"}`;
+          hint.className = "hint err";
+          if (done) {
+            toast(`已上传 ${done} 个文件`, "ok");
+            setTimeout(() => switchView("dashboard"), 1500);
+          }
           return;
         }
-        hint.textContent = data.message || "上传失败";
-        hint.className = "hint err";
-        return;
       }
-      toast(`已上传 ${data.uploads ? data.uploads.length : 1} 个文件`, "ok");
+      btn.disabled = false;
+      toast(`已上传 ${done} 个文件`, "ok");
       await switchView("dashboard");
     });
   }

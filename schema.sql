@@ -94,7 +94,9 @@ CREATE TABLE IF NOT EXISTS uploads (
   content_type TEXT NOT NULL DEFAULT '',
   chunks INTEGER NOT NULL DEFAULT 1,
   note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  storage TEXT NOT NULL DEFAULT 'kv',
+  remote_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);

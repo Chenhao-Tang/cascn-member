@@ -11,7 +11,7 @@ CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储
 
 - 成员注册 / 登录（HttpOnly Cookie 会话，PBKDF2 密码哈希；注册必须勾选同意《CASCN 参与者共识声明》v1.0，记录 agreed_version / agreed_at）
 - 成员面板：设备信息填写与管理、最近通知、数据上传
-- 数据上传：成员面板首页直接上传文件（一次最多 10 个、单次总计 ≤ 50 MB），文件以 20 MB 分块存入 KV 命名空间 `UPLOADS`，元数据存 D1 `uploads` 表；本人与 system 可下载 / 删除，删除账号时一并清理
+- 数据上传：成员面板首页直接上传文件（一次最多 10 个；单个文件最大 5 GB）。浏览器先向 Worker 申请预签名直传地址，文件直传 Backblaze B2 对象存储（私有桶 `cascn-astro`），不经过 Worker 中转；上传完成后由 Worker 校验并写入 D1 `uploads` 表（`storage='b2'`、`remote_id` 记录 B2 fileId）。本人与 system 可下载 / 删除，删除账号时一并彻底清理（按 fileId 删除全部版本，不残留隐藏版本）
 - 观测目标：目标列表、自动分配入口（分配算法待接入，当前返回占位提示）、管理员分配低级/紧急目标、请示最高级用户分配高级紧急目标
 - 成员消息：成员间私信、群发全体成员
 - 通知：低级通知（管理员直接发布）、高级通知（管理员请示，最高级用户审批发布）
@@ -33,8 +33,9 @@ CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储
 ## 数据库
 
 D1 数据库：`cascn-member-db`，表结构见 `schema.sql`（`users`、`sessions`、`devices`、`targets`、`messages`、`notices`、`requests`、`uploads`、`settings`）。
-KV 命名空间：`UPLOADS`（数据上传分块存储）。
-注：R2 未在 Cloudflare 账号中开启，上传文件改用 KV 分块存储（单块 20 MB）。
+KV 命名空间：`UPLOADS`（旧版分块存储，仅作历史文件兼容）。
+对象存储：Backblaze B2 私有桶 `cascn-astro`（region `us-west-004`，免费额度 10 GB），Worker Secrets：`B2_KEY_ID`、`B2_APP_KEY`、`B2_BUCKET`、`B2_BUCKET_ID`、`B2_REGION`。
+注：上传文件不再存 KV；浏览器的跨域直传通过桶的 CORS 规则（仅允许 `https://member.cascn.us.ci`）完成。
 
 与官网 Worker 共用同一个 D1：官网 `/api/site` 读取 `settings` 表中的首页内容（`hero_tagline`、`about_text`、`meta_description`、`work1_*`、`work2_*`、`project_start`、`project_end`）。
 
