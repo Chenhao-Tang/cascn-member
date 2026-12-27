@@ -1490,6 +1490,347 @@ async function handleUploads(request, env, user, path) {
   return bad("接口不存在", 404, "not_found");
 }
 
+// ---------- 新闻管理（仅超级管理员） ----------
+
+const NEWS_IMAGE_MAX = 10 * 1024 * 1024; // 单张图片 10 MB
+const NEWS_FILE_MAX = 30 * 1024 * 1024; // 单个附件 30 MB
+const NEWS_IMAGE_TYPES = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/avif": "avif",
+};
+
+function newsPlainText(md) {
+  return String(md || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/[#>*_`~-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function newsExcerpt(md, max = 120) {
+  const text = newsPlainText(md);
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function normalizeNewsSlug(raw) {
+  let slug = String(raw ?? "").trim().toLowerCase();
+  if (!slug) return "";
+  if (!slug.startsWith("news-")) slug = `news-${slug}`;
+  slug = slug
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug.slice(0, 80);
+}
+
+function validNewsSlug(slug) {
+  return /^news-[a-z0-9][a-z0-9-]{1,70}$/.test(slug);
+}
+
+async function suggestNewsSlug(env) {
+  const now = new Date();
+  const base = `news-${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  let candidate = base;
+  for (let n = 2; n < 100; n++) {
+    const row = await env.DB.prepare("SELECT id FROM news WHERE slug = ?").bind(candidate).first();
+    if (!row) return candidate;
+    candidate = `${base}-${n}`;
+  }
+  return `${base}-${Date.now().toString(36)}`;
+}
+
+function normalizeNewsDate(raw) {
+  const s = String(raw || "").trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(
+    now.getUTCDate()
+  ).padStart(2, "0")}`;
+}
+
+function parseNewsAttachments(raw) {
+  let arr = raw;
+  if (!Array.isArray(arr)) {
+    try {
+      arr = JSON.parse(raw || "[]");
+    } catch {
+      arr = [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    if (!item || typeof item !== "object") continue;
+    const key = String(item.key || "");
+    if (!/^nfa-[a-z0-9]+-[a-f0-9]+$/.test(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      name: sanitizeFilename(item.name || "附件"),
+      size: Number(item.size) || 0,
+      type: String(item.type || "application/octet-stream").slice(0, 100),
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function extractNewsImageKeys(md) {
+  const keys = new Set();
+  const re = /\/api\/news\/media\/(nimg-[a-z0-9]+-[a-f0-9]+\.[a-z0-9]+)/g;
+  let m;
+  while ((m = re.exec(String(md || "")))) keys.add(m[1]);
+  return [...keys];
+}
+
+function newsRowShape(row) {
+  const attachments = parseNewsAttachments(row.attachments);
+  return {
+    id: row.id,
+    slug: row.slug,
+    title: row.title,
+    summary: row.summary || newsExcerpt(row.content_md, 140),
+    content_md: row.content_md || "",
+    attachments,
+    author: row.author || "CASCN",
+    published_at: row.published_at,
+    is_published: row.is_published ? 1 : 0,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    url: `https://cascn.us.ci/${row.slug}`,
+  };
+}
+
+async function purgeNewsKeys(env, keys) {
+  const cfg = getB2Config(env);
+  if (!cfg) return;
+  for (const key of keys) {
+    if (!key) continue;
+    try {
+      await b2PurgeKey(cfg, key);
+    } catch (e) {
+      console.error("purge news asset failed", key, e && e.message ? e.message : e);
+    }
+  }
+}
+
+async function readNewsBody(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return { error: bad("请求格式错误") };
+  }
+  const title = cleanStr(body?.title, 120);
+  if (!title) return { error: bad("请填写新闻标题") };
+  let slug = normalizeNewsSlug(body?.slug);
+  if (!slug) slug = await suggestNewsSlug(env);
+  if (!validNewsSlug(slug)) {
+    return { error: bad("页面地址需以 news- 开头，只包含小写字母、数字和连字符，例如 news-202601") };
+  }
+  const contentMd = String(body?.content_md ?? "")
+    .replace(/\r\n/g, "\n")
+    .slice(0, 50000);
+  if (!contentMd.trim()) return { error: bad("请填写新闻正文") };
+  const summary = cleanStr(body?.summary, 300) || newsExcerpt(contentMd, 120);
+  const author = cleanStr(body?.author, 40) || "CASCN";
+  const publishedAt = normalizeNewsDate(body?.published_at);
+  const isPublished =
+    body?.is_published === false || body?.is_published === 0 || body?.is_published === "0" ? 0 : 1;
+  const attachments = parseNewsAttachments(body?.attachments);
+  return { title, slug, contentMd, summary, author, publishedAt, isPublished, attachments };
+}
+
+async function handleNewsAdmin(request, env, user, path) {
+  if (user.role !== "system") return bad("只有超级管理员可以管理新闻", 403, "forbidden");
+
+  if (path === "/api/admin/news") {
+    if (request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        "SELECT * FROM news ORDER BY published_at DESC, id DESC"
+      ).all();
+      return json({ ok: true, news: (results || []).map(newsRowShape) });
+    }
+    if (request.method === "POST") {
+      const f = await readNewsBody(request, env);
+      if (f.error) return f.error;
+      const exists = await env.DB.prepare("SELECT id FROM news WHERE slug = ?").bind(f.slug).first();
+      if (exists) return bad("该页面地址已被使用，请换一个", 409, "slug_taken");
+      const now = new Date().toISOString();
+      const result = await env.DB.prepare(
+        `INSERT INTO news (slug, title, summary, content_md, attachments, author, published_at, is_published, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          f.slug,
+          f.title,
+          f.summary,
+          f.contentMd,
+          JSON.stringify(f.attachments),
+          f.author,
+          f.publishedAt,
+          f.isPublished,
+          user.id,
+          now,
+          now
+        )
+        .run();
+      const row = await env.DB.prepare("SELECT * FROM news WHERE id = ?")
+        .bind(result.meta.last_row_id)
+        .first();
+      return json({ ok: true, news: newsRowShape(row) }, 201);
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+
+  if (path === "/api/admin/news/upload") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    let form;
+    try {
+      form = await request.formData();
+    } catch {
+      return bad("请求格式错误");
+    }
+    const kind = String(form.get("kind") || "attachment");
+    const file = form.get("file");
+    if (!file || typeof file === "string") return bad("请选择要上传的文件");
+    const filename = sanitizeFilename(file.name || "file");
+    const size = Number(file.size) || 0;
+    if (!size) return bad("文件为空");
+
+    if (kind === "image") {
+      if (size > NEWS_IMAGE_MAX) return bad("单张图片不能超过 10 MB");
+      const mime = String(file.type || "").toLowerCase();
+      let ext = NEWS_IMAGE_TYPES[mime];
+      if (!ext) {
+        const m = filename.toLowerCase().match(/\.(png|jpe?g|gif|webp|avif)$/);
+        if (m) ext = m[1] === "jpeg" ? "jpg" : m[1];
+      }
+      if (!ext) return bad("图片仅支持 PNG / JPG / GIF / WebP / AVIF 格式");
+      const contentType =
+        Object.keys(NEWS_IMAGE_TYPES).find((k) => NEWS_IMAGE_TYPES[k] === ext) || mime || "image/png";
+      const key = `nimg-${Date.now().toString(36)}-${bytesToHex(
+        crypto.getRandomValues(new Uint8Array(8))
+      )}.${ext}`;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      try {
+        await b2PutBuffer(cfg, key, buf, contentType);
+      } catch (e) {
+        console.error("news image upload failed", e && e.message ? e.message : e);
+        return bad("图片上传失败，请稍后重试", 502, "storage_error");
+      }
+      return json(
+        {
+          ok: true,
+          asset: {
+            key,
+            name: filename,
+            size,
+            type: contentType,
+            url: `https://cascn.us.ci/api/news/media/${key}`,
+          },
+        },
+        201
+      );
+    }
+
+    if (size > NEWS_FILE_MAX) return bad("单个附件不能超过 30 MB");
+    const contentType = String(file.type || "application/octet-stream").slice(0, 100) || "application/octet-stream";
+    const key = `nfa-${Date.now().toString(36)}-${bytesToHex(
+      crypto.getRandomValues(new Uint8Array(8))
+    )}`;
+    const buf = new Uint8Array(await file.arrayBuffer());
+    try {
+      await b2PutBuffer(cfg, key, buf, contentType);
+    } catch (e) {
+      console.error("news attachment upload failed", e && e.message ? e.message : e);
+      return bad("附件上传失败，请稍后重试", 502, "storage_error");
+    }
+    return json(
+      { ok: true, asset: { key, name: filename, size, type: contentType } },
+      201
+    );
+  }
+
+  const m = path.match(/^\/api\/admin\/news\/(\d+)$/);
+  if (m) {
+    const id = Number(m[1]);
+    const old = await env.DB.prepare("SELECT * FROM news WHERE id = ?").bind(id).first();
+    if (!old) return bad("新闻不存在", 404, "not_found");
+
+    if (request.method === "PUT") {
+      const f = await readNewsBody(request, env);
+      if (f.error) return f.error;
+      const clash = await env.DB.prepare("SELECT id FROM news WHERE slug = ? AND id != ?")
+        .bind(f.slug, id)
+        .first();
+      if (clash) return bad("该页面地址已被使用，请换一个", 409, "slug_taken");
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `UPDATE news
+            SET slug = ?, title = ?, summary = ?, content_md = ?, attachments = ?, author = ?,
+                published_at = ?, is_published = ?, updated_at = ?
+          WHERE id = ?`
+      )
+        .bind(
+          f.slug,
+          f.title,
+          f.summary,
+          f.contentMd,
+          JSON.stringify(f.attachments),
+          f.author,
+          f.publishedAt,
+          f.isPublished,
+          now,
+          id
+        )
+        .run();
+
+      // 清理被移除的附件与不再引用的图片
+      const oldAtts = parseNewsAttachments(old.attachments);
+      const newAttKeys = new Set(f.attachments.map((a) => a.key));
+      const removed = oldAtts.map((a) => a.key).filter((k) => !newAttKeys.has(k));
+      const oldImgs = extractNewsImageKeys(old.content_md);
+      const newImgs = new Set(extractNewsImageKeys(f.contentMd));
+      for (const key of oldImgs) {
+        if (newImgs.has(key)) continue;
+        const other = await env.DB.prepare(
+          "SELECT id FROM news WHERE id != ? AND content_md LIKE ? LIMIT 1"
+        )
+          .bind(id, `%${key}%`)
+          .first();
+        if (!other) removed.push(key);
+      }
+      if (removed.length) await purgeNewsKeys(env, removed);
+
+      const row = await env.DB.prepare("SELECT * FROM news WHERE id = ?").bind(id).first();
+      return json({ ok: true, news: newsRowShape(row) });
+    }
+
+    if (request.method === "DELETE") {
+      await env.DB.prepare("DELETE FROM news WHERE id = ?").bind(id).run();
+      const keys = [
+        ...parseNewsAttachments(old.attachments).map((a) => a.key),
+        ...extractNewsImageKeys(old.content_md),
+      ];
+      if (keys.length) await purgeNewsKeys(env, keys);
+      return json({ ok: true });
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
 // 定时清理：删除超过 15 天且未获长期保存批准的上传文件（B2 版本 / KV 分块 + D1 记录）
 async function cleanupExpiredUploads(env) {
   const cutoff = new Date(Date.now() - UPLOAD_RETENTION_DAYS * 86400000).toISOString();
@@ -1598,6 +1939,9 @@ async function route(request, env, url) {
   }
   if (path === "/api/requests" || path.startsWith("/api/requests/")) {
     return handleRequests(request, env, user, path, url);
+  }
+  if (path === "/api/admin/news" || path.startsWith("/api/admin/news/")) {
+    return handleNewsAdmin(request, env, user, path);
   }
   if (path === "/api/admin/users" || path.startsWith("/api/admin/users/")) {
     return handleAdmin(request, env, user, path);

@@ -16,6 +16,7 @@ CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储
 - 成员消息：微信式对话界面，左侧会话列表（全体成员群发 + 各成员私聊），右侧气泡聊天，支持未读提醒、Enter 发送、每 6 秒自动刷新；移动端自适应为会话列表 / 聊天页切换
 - 通知：低级通知（管理员直接发布）、高级通知（管理员请示，最高级用户审批发布）
 - 账号管理：添加 / 删除账号、重置密码；最高级用户可任命管理员 / 研究员 / 自定义头衔、赋权
+- 新闻管理（仅最高级用户）：在成员中心新建 / 编辑 / 删除新闻，支持 Markdown 正文（实时预览）、上传图片并自动插入正文、上传附件（单个 ≤30 MB，最多 20 个）、发布或存为草稿。新闻发布后显示在官网首页「新闻」区块，并拥有独立页面（如 `https://cascn.us.ci/news-202601`）
 - 首页设置：最高级用户可修改官网首页描述、项目起止日期
 - 观测数据收集：成员面板内附 WPS 表单《CASCN观测数据智能收集系统》入口
 
@@ -32,14 +33,20 @@ CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储
 
 ## 数据库
 
-D1 数据库：`cascn-member-db`，表结构见 `schema.sql`（`users`、`sessions`、`devices`、`targets`、`messages`、`notices`、`requests`、`uploads`、`settings`）。
+D1 数据库：`cascn-member-db`，表结构见 `schema.sql`（`users`、`sessions`、`devices`、`targets`、`messages`、`notices`、`requests`、`uploads`、`settings`、`news`）。
 KV 命名空间：`UPLOADS`（旧版分块存储，仅作历史文件兼容）。
 对象存储：Backblaze B2 私有桶 `cascn-astro`（region `us-west-004`，免费额度 10 GB），Worker Secrets：`B2_KEY_ID`、`B2_APP_KEY`、`B2_BUCKET`、`B2_BUCKET_ID`、`B2_REGION`。
 注：上传文件不再存 KV；浏览器的跨域直传通过桶的 CORS 规则（仅允许 `https://member.cascn.us.ci`）完成。
 
 数据保留策略：上传文件默认只保存 15 天，每小时由 Cron Trigger（`0 * * * *`）自动清理到期且未获长期保存批准的文件（B2 彻底删除全部版本 / KV 删除分块 / 删除 D1 记录，并自动关闭关联的待审批申请）。成员可在文件卡片上提交「申请长期保存」并填写理由，管理员或最高级用户在「审批」中批准后文件永久保留；高级目标、高级通知请示仍仅最高级用户可审批。
 
-与官网 Worker 共用同一个 D1：官网 `/api/site` 读取 `settings` 表中的首页内容（`hero_tagline`、`about_text`、`meta_description`、`work1_*`、`work2_*`、`project_start`、`project_end`）。
+与官网 Worker 共用同一个 D1：官网 `/api/site` 读取 `settings` 表中的首页内容（`hero_tagline`、`about_text`、`meta_description`、`work1_*`、`work2_*`、`project_start`、`project_end`）；官网 `/api/news`、`/api/news/:slug` 读取 `news` 表中的已发布新闻，图片与附件由官网 Worker 以只读 B2 密钥代理返回。
+
+新闻管理接口（均在 member Worker，要求 `role === "system"`）：
+- `GET /api/admin/news` 列出全部新闻（含草稿）
+- `POST /api/admin/news` 新建、`PUT /api/admin/news/:id` 更新、`DELETE /api/admin/news/:id` 删除
+- `POST /api/admin/news/upload` 上传素材（multipart：`kind=image|attachment` + `file`）；图片限 10 MB（PNG/JPG/GIF/WebP/AVIF），附件限 30 MB
+- 新闻图片存于 B2 桶 `cascn-astro`（前缀 `nimg-`），附件前缀 `nfa-`；更新或删除新闻时自动彻底清理不再引用的 B2 对象（按版本删除）。
 登录 Cookie 的 Domain 为 `cascn.us.ci`，官网据此识别已登录的管理员 / 最高级用户，在官网留言板显示删除按钮（`DELETE /api/guestbook/:id`，仅管理员与最高级用户可调用）。
 
 ## 本地开发

@@ -233,6 +233,7 @@ const NAV_ITEMS = [
   { id: "targets", label: "观测目标" },
   { id: "messages", label: "消息" },
   { id: "notices", label: "通知" },
+  { id: "news", label: "新闻管理", visible: () => state.user.role === "system" },
   {
     id: "accounts",
     label: "账号管理",
@@ -282,6 +283,7 @@ const VIEW_RENDERERS = {
   targets: renderTargets,
   messages: renderMessages,
   notices: renderNotices,
+  news: renderNewsAdmin,
   accounts: renderAccounts,
   approvals: renderApprovals,
   settings: renderSettings,
@@ -1610,6 +1612,371 @@ async function renderSettings(root) {
     hint.className = "hint ok";
     toast("设置已保存", "ok");
   });
+}
+
+/* ---------- 新闻管理（仅超级管理员） ---------- */
+
+function newsToday() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function defaultNewsSlug(existing) {
+  const d = new Date();
+  const base = `news-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}`;
+  let slug = base;
+  let n = 2;
+  while (existing.includes(slug)) slug = `${base}-${n++}`;
+  return slug;
+}
+
+function normalizeNewsSlugInput(raw) {
+  let slug = String(raw || "").trim().toLowerCase();
+  if (!slug) return "";
+  if (!slug.startsWith("news-")) slug = `news-${slug}`;
+  return slug
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+}
+
+async function uploadNewsAsset(kind, file) {
+  const fd = new FormData();
+  fd.append("kind", kind);
+  fd.append("file", file);
+  let res;
+  try {
+    res = await fetch("/api/admin/news/upload", {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+    });
+  } catch (e) {
+    return { ok: false, data: { message: "网络异常，上传失败" } };
+  }
+  let data = {};
+  try {
+    data = await res.json();
+  } catch (e) {
+    data = {};
+  }
+  if (res.status === 401 && state.user) {
+    state.user = null;
+    showAuth();
+  }
+  return { ok: res.ok && data.ok !== false, status: res.status, data };
+}
+
+async function renderNewsAdmin(root) {
+  let allNews = [];
+  let existingSlugs = [];
+  let attachments = [];
+  let editingId = null;
+
+  function renderList() {
+    root.innerHTML = `
+      <section class="card news-admin">
+        <div class="news-admin-head">
+          <div>
+            <h3>新闻管理</h3>
+            <p class="muted">发布的新闻会显示在官网首页「新闻」区块，并拥有独立页面（如 /news-202601）。正文支持 Markdown、图片和附件。</p>
+          </div>
+          <button type="button" id="news-new-btn" class="btn btn-primary">＋ 新建新闻</button>
+        </div>
+        <div id="news-admin-list"><div class="loading">加载中…</div></div>
+      </section>`;
+    $("#news-new-btn", root).addEventListener("click", () => openEditor(null));
+    loadList();
+  }
+
+  async function loadList() {
+    const box = $("#news-admin-list", root);
+    if (!box) return;
+    box.innerHTML = '<div class="loading">加载中…</div>';
+    const { ok, data } = await api("/api/admin/news");
+    if (!ok) {
+      box.innerHTML = `<div class="empty">${esc(data.message || "加载失败，请稍后重试")}</div>`;
+      return;
+    }
+    allNews = Array.isArray(data.news) ? data.news : [];
+    existingSlugs = allNews.map((n) => n.slug);
+    if (!allNews.length) {
+      box.innerHTML = '<div class="empty">还没有新闻，点击右上角「新建新闻」发布第一条。</div>';
+      return;
+    }
+    box.innerHTML = allNews
+      .map(
+        (n) => `
+      <article class="news-admin-item" data-id="${n.id}">
+        <div class="news-admin-item-main">
+          <div class="news-admin-item-title">
+            <strong>${esc(n.title)}</strong>
+            <span class="badge ${n.is_published ? "badge-ok" : "badge-muted"}">${n.is_published ? "已发布" : "草稿"}</span>
+          </div>
+          <div class="news-admin-item-meta">
+            <a href="${esc(n.url)}" target="_blank" rel="noopener">/${esc(n.slug)} ↗</a>
+            <span>${esc(String(n.published_at || "").slice(0, 10))}</span>
+            <span>${esc(n.author || "CASCN")}</span>
+            ${n.attachments && n.attachments.length ? `<span>附件 ${n.attachments.length}</span>` : ""}
+          </div>
+        </div>
+        <div class="news-admin-item-actions">
+          <button type="button" class="btn btn-small" data-action="edit" data-id="${n.id}">编辑</button>
+          <button type="button" class="btn btn-small btn-danger" data-action="delete" data-id="${n.id}">删除</button>
+        </div>
+      </article>`
+      )
+      .join("");
+    $$('[data-action="edit"]', box).forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const item = allNews.find((n) => String(n.id) === String(btn.dataset.id));
+        if (item) openEditor(item);
+      })
+    );
+    $$('[data-action="delete"]', box).forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const item = allNews.find((n) => String(n.id) === String(btn.dataset.id));
+        if (!item) return;
+        if (!confirm(`确定删除《${item.title}》？删除后无法恢复，其附件与图片也会一并清理。`)) return;
+        btn.disabled = true;
+        const { ok, data } = await api(`/api/admin/news/${item.id}`, { method: "DELETE" });
+        if (!ok) {
+          toast(data.message || "删除失败", "err");
+          btn.disabled = false;
+          return;
+        }
+        toast("新闻已删除", "ok");
+        loadList();
+      })
+    );
+  }
+
+  function openEditor(item) {
+    editingId = item ? item.id : null;
+    attachments = item && Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [];
+    const isEdit = !!item;
+    const slug = isEdit ? item.slug : defaultNewsSlug(existingSlugs);
+    const publishedAt = isEdit ? String(item.published_at || "").slice(0, 10) : newsToday();
+    root.innerHTML = `
+      <section class="card news-editor-card">
+        <div class="news-editor-head">
+          <div>
+            <h3>${isEdit ? "编辑新闻" : "新建新闻"}</h3>
+            <p class="muted">页面地址形如 <code>news-202601</code>，保存后独立页面为 <code>https://cascn.us.ci/news-202601</code>。</p>
+          </div>
+          <button type="button" id="news-back-btn" class="btn btn-small">← 返回列表</button>
+        </div>
+        <form id="news-editor-form" class="stack" style="margin-top:12px">
+          <label class="field"><span>标题</span>
+            <input name="title" maxlength="120" required value="${esc(isEdit ? item.title : "")}" placeholder="新闻标题" />
+          </label>
+          <div class="form-row">
+            <label class="field"><span>页面地址（slug）</span>
+              <input name="slug" maxlength="80" required value="${esc(slug)}" placeholder="news-202601" />
+            </label>
+            <label class="field"><span>发布日期</span>
+              <input name="published_at" type="date" value="${esc(publishedAt)}" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="field"><span>作者</span>
+              <input name="author" maxlength="40" value="${esc(isEdit ? item.author || "CASCN" : "CASCN")}" placeholder="CASCN" />
+            </label>
+            <label class="field"><span>发布状态</span>
+              <select name="is_published">
+                <option value="1" ${!isEdit || item.is_published ? "selected" : ""}>发布（显示在官网）</option>
+                <option value="0" ${isEdit && !item.is_published ? "selected" : ""}>草稿（仅成员中心可见）</option>
+              </select>
+            </label>
+          </div>
+          <label class="field"><span>摘要（留空将自动从正文生成）</span>
+            <textarea name="summary" maxlength="300" style="min-height:64px" placeholder="列表卡片和详情页顶部显示的简短摘要">${esc(isEdit ? item.summary || "" : "")}</textarea>
+          </label>
+          <div class="field">
+            <span>正文（Markdown）</span>
+            <div class="news-md-toolbar">
+              <button type="button" id="news-insert-image" class="btn btn-small">插入图片</button>
+              <button type="button" id="news-upload-file" class="btn btn-small">上传附件</button>
+              <span class="muted news-md-tip">图片单张 ≤ 10 MB；附件单个 ≤ 30 MB；支持标题、列表、引用、代码块、粗体、斜体、链接、图片。</span>
+              <input type="file" id="news-image-input" accept="image/png,image/jpeg,image/gif,image/webp,image/avif" hidden />
+              <input type="file" id="news-file-input" hidden />
+            </div>
+            <textarea name="content_md" id="news-content-md" required style="min-height:320px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" placeholder="# 标题&#10;&#10;在这里用 Markdown 写新闻正文…">${esc(isEdit ? item.content_md || "" : "")}</textarea>
+          </div>
+          <div class="news-atts-box">
+            <div class="news-atts-head">
+              <span>附件</span>
+              <span class="muted">最多 20 个；保存新闻后读者可在独立页面下载</span>
+            </div>
+            <div id="news-atts-list"></div>
+          </div>
+          <div class="news-preview-box">
+            <div class="news-atts-head"><span>预览</span><span class="muted">按读者看到的样式实时渲染</span></div>
+            <div id="news-preview" class="markdown-body news-preview"></div>
+          </div>
+          <div class="news-editor-actions">
+            <button class="btn btn-primary" type="submit">${isEdit ? "保存修改" : "发布 / 保存新闻"}</button>
+            <button type="button" id="news-cancel-btn" class="btn">取消</button>
+          </div>
+        </form>
+        <p id="news-edit-hint" class="hint" role="status"></p>
+      </section>`;
+
+    const form = $("#news-editor-form", root);
+    const hint = $("#news-edit-hint", root);
+    const textarea = $("#news-content-md", root);
+    const preview = $("#news-preview", root);
+    const attsList = $("#news-atts-list", root);
+    const imageInput = $("#news-image-input", root);
+    const fileInput = $("#news-file-input", root);
+    const insertImageBtn = $("#news-insert-image", root);
+    const uploadFileBtn = $("#news-upload-file", root);
+
+    function setHint(text, kind = "") {
+      hint.textContent = text || "";
+      hint.className = "hint" + (kind ? " " + kind : "");
+    }
+
+    function renderPreview() {
+      if (!preview) return;
+      if (typeof window.renderMarkdown === "function") {
+        preview.innerHTML = window.renderMarkdown(textarea.value || "");
+      } else {
+        preview.textContent = textarea.value || "";
+      }
+      if (!textarea.value.trim()) {
+        preview.innerHTML = '<span class="muted">正文预览会显示在这里。</span>';
+      }
+    }
+
+    function renderAttachments() {
+      if (!attachments.length) {
+        attsList.innerHTML = '<span class="muted">暂无附件。</span>';
+        return;
+      }
+      attsList.innerHTML = attachments
+        .map(
+          (a, idx) => `
+          <div class="news-att-row">
+            <span class="news-att-row-name">${esc(a.name || "附件")}</span>
+            <span class="news-att-row-size">${esc(formatSize(a.size))}</span>
+            <button type="button" class="news-att-remove" data-idx="${idx}" title="移除附件">移除</button>
+          </div>`
+        )
+        .join("");
+      $$(".news-att-remove", attsList).forEach((btn) =>
+        btn.addEventListener("click", () => {
+          attachments.splice(Number(btn.dataset.idx), 1);
+          renderAttachments();
+        })
+      );
+    }
+
+    function insertImageMarkdown(asset) {
+      const alt = String(asset.name || "图片").replace(/[\[\]\n\r]/g, " ").trim() || "图片";
+      const snippet = `![${alt}](${asset.url})`;
+      const start = textarea.selectionStart ?? textarea.value.length;
+      const end = textarea.selectionEnd ?? textarea.value.length;
+      const before = textarea.value.slice(0, start);
+      const after = textarea.value.slice(end);
+      const prefix = before && !before.endsWith("\n\n") ? (before.endsWith("\n") ? "\n" : "\n\n") : "";
+      const suffix = after && !after.startsWith("\n") ? "\n\n" : after ? "" : "\n";
+      textarea.value = before + prefix + snippet + suffix + after;
+      textarea.focus();
+      const pos = (before + prefix + snippet).length;
+      textarea.setSelectionRange(pos, pos);
+      renderPreview();
+    }
+
+    textarea.addEventListener("input", renderPreview);
+    renderPreview();
+    renderAttachments();
+
+    $("#news-back-btn", root).addEventListener("click", renderList);
+    $("#news-cancel-btn", root).addEventListener("click", renderList);
+
+    insertImageBtn.addEventListener("click", () => imageInput.click());
+    uploadFileBtn.addEventListener("click", () => fileInput.click());
+
+    imageInput.addEventListener("change", async () => {
+      const file = imageInput.files && imageInput.files[0];
+      imageInput.value = "";
+      if (!file) return;
+      insertImageBtn.disabled = true;
+      uploadFileBtn.disabled = true;
+      setHint("图片上传中…");
+      const { ok, data } = await uploadNewsAsset("image", file);
+      insertImageBtn.disabled = false;
+      uploadFileBtn.disabled = false;
+      if (!ok) {
+        setHint(data.message || "图片上传失败", "err");
+        return;
+      }
+      insertImageMarkdown(data.asset);
+      setHint("图片已上传并插入正文。", "ok");
+    });
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = "";
+      if (!file) return;
+      if (attachments.length >= 20) {
+        setHint("附件最多 20 个", "err");
+        return;
+      }
+      insertImageBtn.disabled = true;
+      uploadFileBtn.disabled = true;
+      setHint(`附件「${file.name}」上传中…`);
+      const { ok, data } = await uploadNewsAsset("attachment", file);
+      insertImageBtn.disabled = false;
+      uploadFileBtn.disabled = false;
+      if (!ok) {
+        setHint(data.message || "附件上传失败", "err");
+        return;
+      }
+      attachments.push(data.asset);
+      renderAttachments();
+      setHint("附件已上传，保存新闻后生效。", "ok");
+    });
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const title = String(fd.get("title") || "").trim();
+      const slugValue = normalizeNewsSlugInput(fd.get("slug"));
+      const content = String(fd.get("content_md") || "");
+      if (!title) return setHint("请填写新闻标题", "err");
+      if (!slugValue) return setHint("请填写页面地址", "err");
+      if (!content.trim()) return setHint("请填写新闻正文", "err");
+      const body = {
+        title,
+        slug: slugValue,
+        summary: String(fd.get("summary") || "").trim(),
+        content_md: content,
+        author: String(fd.get("author") || "").trim() || "CASCN",
+        published_at: String(fd.get("published_at") || "").trim(),
+        is_published: Number(fd.get("is_published")) ? 1 : 0,
+        attachments,
+      };
+      const submitBtn = form.querySelector('button[type="submit"]');
+      submitBtn.disabled = true;
+      setHint("保存中…");
+      const r = editingId
+        ? await api(`/api/admin/news/${editingId}`, { method: "PUT", body })
+        : await api("/api/admin/news", { method: "POST", body });
+      submitBtn.disabled = false;
+      if (!r.ok) {
+        setHint(r.data.message || "保存失败，请稍后重试", "err");
+        return;
+      }
+      toast(editingId ? "新闻已保存" : "新闻已创建", "ok");
+      renderList();
+    });
+  }
+
+  renderList();
 }
 
 /* ---------- 启动 ---------- */

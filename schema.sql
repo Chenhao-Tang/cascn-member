@@ -106,3 +106,19 @@ CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_id);
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_uploads_user ON uploads(user_id);
+
+CREATE TABLE IF NOT EXISTS news (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE,                       -- 页面地址，如 news-202601
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  content_md TEXT NOT NULL DEFAULT '',             -- Markdown 正文（图片 URL 指向 /api/news/media/...）
+  attachments TEXT NOT NULL DEFAULT '[]',          -- JSON: [{key,name,size,type}]
+  author TEXT NOT NULL DEFAULT 'CASCN',
+  published_at TEXT NOT NULL,                      -- YYYY-MM-DD
+  is_published INTEGER NOT NULL DEFAULT 1,
+  created_by INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_news_published ON news(is_published, published_at);
