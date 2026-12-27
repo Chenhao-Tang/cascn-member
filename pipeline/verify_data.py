@@ -1464,7 +1464,9 @@ def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0,
     pts = gaia_pixel_coords(wcs, [s for s, _m in sel], h, w)
     for (x, y, _s), (_st, mag) in zip(pts, sel):
         if variable_radius:
-            rad = min(24.0, max(7.0, 7.0 + 2.0 * (mag_limit - mag)))
+            # 按星等变半径：G17 约 6px（≈4.6σ PSF），G14.5 约 10.5px，
+            # G10 约 19px；覆盖 PS1 HiPS 非线性翼部与 L 帧亮星晕。
+            rad = min(26.0, max(6.0, 6.0 + 1.8 * (mag_limit - mag)))
         else:
             rad = float(radius_px)
         r2 = rad * rad
@@ -3165,7 +3167,7 @@ def process_file(path, job, session=None, cache=None):
     )
 
     bright_mask = build_gaia_bright_mask(
-        wcs, gaia_all, h, w, mag_limit=14.5, radius_px=14.0, variable_radius=True
+        wcs, gaia_all, h, w, mag_limit=17.0, radius_px=14.0, variable_radius=True
     )
     comb_mask = (
         np.asarray(sci_invalid, dtype=bool)
@@ -3174,7 +3176,7 @@ def process_file(path, job, session=None, cache=None):
     )
     log(
         f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
-        f"(Gaia G<=14.5, variable r=7-24px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
+        f"(Gaia G<=17.0, variable r=6-26px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
     # 经验 PSF：若星点足够则用经验 PSF，否则退回解析高斯
     psf_new_emp, emp_s_info = build_empirical_psf(
