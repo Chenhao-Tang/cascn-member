@@ -3116,7 +3116,7 @@ def psf_match_subtract_v14(sci, ref, sigma_s, filled_mask, stat_mask, valid_mask
     noise_sci = _robust_std_mask(sci, filled_mask)
     diag = {
         "applied": True,
-        "n_training_stars": int(len(rows_idx)),
+        "n_training_stars": int(used),
         "n_training_pixels": int(A.shape[0]),
         "kernel_sigmas": [float(x) for x in sigmas],
         "kernel_coef": [float(x) for x in coef],
