@@ -1274,6 +1274,51 @@ def gaia_point_sources(wcs, stars, h, w, mag_lo=12.8, mag_hi=16.8, max_n=260):
     return [picked[i] for i in idx]
 
 
+def refine_gaia_point_sources(image, wcs, stars, h, w, mag_lo=13.0, mag_hi=16.8, max_n=220, search=4):
+    """用科学帧局部峰把 Gaia 预测位置校正到图像坐标（WCS 残差/自行会偏 1–3 px）。"""
+    pts = gaia_point_sources(wcs, stars, h, w, mag_lo=mag_lo, mag_hi=mag_hi, max_n=max(360, max_n * 2))
+    arr = np.asarray(image, dtype=float)
+    noise = float(_robust_std_mask(arr))
+    if not np.isfinite(noise) or noise <= 0:
+        return [(x, y, m) for x, y, m in pts][:max_n], []
+    out = []
+    offsets = []
+    for x, y, mag in pts:
+        xi, yi = int(round(x)), int(round(y))
+        if xi < search + 2 or yi < search + 2 or xi >= w - search - 2 or yi >= h - search - 2:
+            continue
+        box = arr[yi - search: yi + search + 1, xi - search: xi + search + 1]
+        if not np.all(np.isfinite(box)):
+            continue
+        bg = float(np.median(box))
+        sub = box - bg
+        iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        if float(sub[iy, ix]) < 6.0 * noise:
+            continue
+        px = xi - search + int(ix)
+        py = yi - search + int(iy)
+        patch = arr[py - 1: py + 2, px - 1: px + 2]
+        if patch.shape != (3, 3) or not np.all(np.isfinite(patch)):
+            continue
+        wgt = np.clip(patch - float(np.percentile(patch, 20.0)), 0.0, None)
+        total = float(wgt.sum())
+        if total <= 0:
+            continue
+        yy, xx = np.mgrid[-1:2, -1:2]
+        cx = px + float((wgt * xx).sum() / total)
+        cy = py + float((wgt * yy).sum() / total)
+        off = math.hypot(cx - x, cy - y)
+        if off > search + 1.0:
+            continue
+        out.append((cx, cy, mag))
+        offsets.append(off)
+        if len(out) >= max_n:
+            break
+    if len(out) < 12:
+        return [(x, y, m) for x, y, m in pts][:max_n], offsets
+    return out, offsets
+
+
 def build_gaia_bright_mask(wcs, stars, h, w, mag_limit=14.5, radius_px=14.0):
     """亮星掩膜：HiPS 模板亮星核心/翼部存在饱和与非线性，必须从差分中遮掉。"""
     mask = np.zeros((h, w), dtype=bool)
@@ -2388,29 +2433,38 @@ def _fit_composite_weights(sci, band_arrays, mask_sci, band_masks):
     if coef is None or int(keep.sum()) < 6:
         return None, {"reason": "多带线性拟合失败", "n_stars": int(len(rows))}
     c = coef / col
-    if c.sum() <= 0:
+    if not np.isfinite(c).all() or c.sum() <= 0:
         return None, {"reason": "多带权重全为 0", "n_stars": int(len(rows))}
     c = c / c.sum()
-    # 与单带最佳相比检查复合模板是否真的降低残差
+
+    # 与单带最佳相比检查复合模板是否真的降低残差。注意 c 已归一化为
+    # 相对权重（和为 1），不能直接拿 F @ c 与科学帧流量比较，必须先乘
+    # 一个整体流量缩放因子，否则 rel_scatter 恒为 ~1 并把合成模板误杀。
     def rel_med(pred):
         r = np.abs(pred - fs) / np.maximum(fs, 1e-9)
         return float(np.median(r[keep]))
-    pred_comp = F @ c
-    best_single = min(
-        rel_med(F[:, i] * (np.dot(F[:, i], fs) / max(np.dot(F[:, i], F[:, i]), 1e-20)))
-        for i in range(nbands)
+
+    shape_pred = F @ c
+    comp_scale = float(
+        np.dot(shape_pred, fs) / max(np.dot(shape_pred, shape_pred), 1e-20)
     )
-    if rel_med(pred_comp) > best_single * 1.04:
-        ibest = int(np.argmin([
-            rel_med(F[:, i] * (np.dot(F[:, i], fs) / max(np.dot(F[:, i], F[:, i]), 1e-20)))
-            for i in range(nbands)
-        ]))
+    pred_comp = shape_pred * comp_scale
+    singles = []
+    for i in range(nbands):
+        s_i = float(np.dot(F[:, i], fs) / max(np.dot(F[:, i], F[:, i]), 1e-20))
+        singles.append((rel_med(F[:, i] * s_i), i))
+    best_single, ibest = min(singles, key=lambda t: t[0])
+    comp_scatter = rel_med(pred_comp)
+    if comp_scatter > best_single * 1.04:
         c = np.zeros(nbands, dtype=float)
         c[ibest] = 1.0
+        comp_scatter = best_single
     return c, {
         "n_stars": int(keep.sum()),
         "n_stars_total": int(len(rows)),
-        "rel_scatter": float(np.median(np.abs((pred_comp - fs) / np.maximum(fs, 1e-9))[keep])),
+        "rel_scatter": float(comp_scatter),
+        "best_single_scatter": float(best_single),
+        "comp_scale": float(comp_scale),
     }
 
 
@@ -2742,8 +2796,13 @@ def process_file(path, job, session=None, cache=None):
     log(f"Gaia cone search radius={radius_deg:.4f} deg (DR4/DR3 with cache)")
     gaia_all, gaia_release = fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=cache)
     log(f"Gaia {gaia_release} stars returned: {len(gaia_all)}")
-    gaia_pt_sources = gaia_point_sources(wcs, gaia_all, h, w)
-    log(f"Gaia point sources for PSF/photometry: {len(gaia_pt_sources)}")
+    gaia_pt_sources, gaia_offsets = refine_gaia_point_sources(
+        data, wcs, gaia_all, h, w, mag_lo=13.0, mag_hi=16.8, max_n=220
+    )
+    off_txt = ""
+    if gaia_offsets:
+        off_txt = f", median refinement={float(np.median(gaia_offsets)):.2f}px"
+    log(f"Gaia point sources for PSF/photometry: {len(gaia_pt_sources)}{off_txt}")
 
     # 先测粗略 PSF，用于星点孔径
     sigma_s_rough, _ = estimate_psf_sigma_single(data, sci_invalid, star_list=gaia_pt_sources)
@@ -2799,7 +2858,8 @@ def process_file(path, job, session=None, cache=None):
     sigma_r = float(psf_info["sigma_r"])
     log(
         f"PSF sigma: science={sigma_s:.3f}px template={sigma_r:.3f}px "
-        f"(paired={psf_info.get('paired')}, pairs={psf_info.get('pairs_used')}/{psf_info.get('pairs_fitted')}, "
+        f"(method={psf_info.get('method')}, paired={psf_info.get('paired')}, "
+        f"stars={psf_info.get('pairs_used')}/{psf_info.get('pairs_fitted')}, "
         f"mad_s={psf_info.get('mad_s', 0):.3f}, mad_r={psf_info.get('mad_r', 0):.3f})"
     )
 
@@ -2813,7 +2873,7 @@ def process_file(path, job, session=None, cache=None):
         f"mad_frac={ratio_info.get('ratio_mad_frac', 0):.3f}, quads={ratio_info.get('quadrants')})"
     )
 
-    bright_mask = build_gaia_bright_mask(wcs, gaia_all, h, w, mag_limit=14.5, radius_px=14.0)
+    bright_mask = build_gaia_bright_mask(wcs, gaia_all, h, w, mag_limit=14.0, radius_px=12.0)
     comb_mask = (
         np.asarray(sci_invalid, dtype=bool)
         | np.asarray(ref_mask_src, dtype=bool)
@@ -2821,7 +2881,7 @@ def process_file(path, job, session=None, cache=None):
     )
     log(
         f"bright-star mask: {float(bright_mask.mean()) * 100:.3f}% "
-        f"(Gaia G<=14.5, r=14px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
+        f"(Gaia G<=14.0, r=12px); combined mask={float(comb_mask.mean()) * 100:.3f}%"
     )
     sci_use = fill_science_mask_with_template(sci_bg, ref_bg, comb_mask, flux_ratio)
     D, S_sigma, zdiag = zogy_difference_v13(
