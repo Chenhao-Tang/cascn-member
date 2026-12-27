@@ -22,6 +22,14 @@
  */
 
 import { AwsClient } from "aws4fetch";
+import {
+  loadCatalog,
+  recommend,
+  makeDevice,
+  describeTarget,
+  deviceMeta,
+  julianDay,
+} from "./allocator.js";
 
 const ALL_PERMS = [
   "manage_accounts",
@@ -88,6 +96,55 @@ const DEVICE_FIELDS = [
   "bortle",
   "availability",
   "notes",
+];
+
+// 目标分配器 v2.7.3 所需的结构化设备参数
+const DEVICE_NUM_FIELDS = [
+  "aperture_mm",
+  "f_ratio",
+  "sensor_w_mm",
+  "sensor_h_mm",
+  "pixel_um",
+  "read_noise",
+  "qe",
+  "dark_current",
+  "lat",
+  "lon",
+];
+const DEVICE_NUM_LABELS = {
+  aperture_mm: "口径（mm）",
+  f_ratio: "焦比 f/",
+  sensor_w_mm: "传感器宽（mm）",
+  sensor_h_mm: "传感器高（mm）",
+  pixel_um: "像元尺寸（μm）",
+  read_noise: "读出噪声（e-）",
+  qe: "量子效率 QE（0–1）",
+  dark_current: "暗电流（e-/s/px）",
+  lat: "观测纬度（°）",
+  lon: "观测经度（°）",
+};
+const DEVICE_NUM_RULES = {
+  aperture_mm: [10, 2000],
+  f_ratio: [0.5, 30],
+  sensor_w_mm: [1, 200],
+  sensor_h_mm: [1, 200],
+  pixel_um: [0.5, 50],
+  read_noise: [0, 50],
+  qe: [0.01, 1],
+  dark_current: [0, 10],
+  lat: [-90, 90],
+  lon: [-180, 180],
+};
+const AUTO_REQUIRED_NUM_FIELDS = [
+  "aperture_mm",
+  "f_ratio",
+  "sensor_w_mm",
+  "sensor_h_mm",
+  "pixel_um",
+  "read_noise",
+  "qe",
+  "lat",
+  "lon",
 ];
 
 function json(data, status = 200, headers = {}) {
@@ -397,6 +454,75 @@ async function handleLogout(request, env) {
   return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookies(request) });
 }
 
+function parseDeviceNumbers(body, existing) {
+  const out = {};
+  for (const field of DEVICE_NUM_FIELDS) {
+    const raw =
+      body && Object.prototype.hasOwnProperty.call(body, field)
+        ? body[field]
+        : existing
+        ? existing[field]
+        : null;
+    if (raw === "" || raw === null || raw === undefined) {
+      out[field] = null;
+      continue;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return { error: `${DEVICE_NUM_LABELS[field]} 不是有效数字` };
+    const [min, max] = DEVICE_NUM_RULES[field];
+    if (n < min || n > max) {
+      return { error: `${DEVICE_NUM_LABELS[field]} 超出范围（${min}–${max}）` };
+    }
+    out[field] = n;
+  }
+  return { values: out };
+}
+
+function parseBortle(raw) {
+  const m = String(raw ?? "").match(/\d+/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return n >= 1 && n <= 9 ? n : null;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function formatBeijingWindow(y, mo, d, hh, mm, durationHours) {
+  const startMin = hh * 60 + mm;
+  const endTotal = startMin + Math.round(durationHours * 60);
+  const endMin = ((endTotal % 1440) + 1440) % 1440;
+  const nextDay = endTotal >= 1440 ? "（次日）" : "";
+  return `${y}-${pad2(mo)}-${pad2(d)} ${pad2(hh)}:${pad2(mm)}–${nextDay}${pad2(
+    Math.floor(endMin / 60)
+  )}:${pad2(endMin % 60)}（北京时间）`;
+}
+
+function buildAutoDescription(item, meta, windowLabel, deviceName, dev) {
+  const parts = [
+    `自动分配（目标分配器 v2.7.3）｜综合评分 ${item.score.toFixed(1)}，设备分 ${
+      item.dev_score >= 0 ? "+" : ""
+    }${item.dev_score.toFixed(1)}`,
+    `PGC ${item.pgc} · 星等 ${item.mag === null ? "未知" : item.mag.toFixed(1)} · 大小 ${item.size.toFixed(
+      1
+    )}′ · 距离 ${item.dist_mpc === null ? "未知" : item.dist_mpc.toFixed(1) + " Mpc"} · logSFR ${
+      item.log_sfrh <= -9 ? "未知" : item.log_sfrh.toFixed(2)
+    } · 银纬 ${item.glat.toFixed(1)}°`,
+    `观测窗口：${windowLabel}`,
+    `高度 ${item.alt.toFixed(1)}°（${item.dir}）· 方位 ${item.az.toFixed(1)}° · 月距 ${Math.round(
+      item.moon_sep
+    )}° · 日距 ${Math.round(item.sun_sep)}° · 同视场候选 ${item.fov_count} 个`,
+    `推荐单帧曝光 ${Math.round(item.exposure_sec)} 秒 · 设备：${deviceName}（焦距 ${meta.focal_len_mm.toFixed(
+      0
+    )} mm · 视场 ${meta.fov_w_deg.toFixed(2)}°×${meta.fov_h_deg.toFixed(2)}° · 像素 ${meta.px_scale_arcsec.toFixed(
+      2
+    )}″/px · 极限 ${meta.limiting_mag.toFixed(1)} 等）`,
+  ];
+  if (item.warnings && item.warnings.length) parts.push(`提示：${item.warnings.join("；")}`);
+  return cleanStr(parts.join("\n"), 1000);
+}
+
 async function handleDevices(request, env, user, path) {
   // /api/devices
   if (path === "/api/devices") {
@@ -417,12 +543,21 @@ async function handleDevices(request, env, user, path) {
       }
       const values = DEVICE_FIELDS.map((f) => cleanStr(body?.[f], f === "notes" ? 500 : 120));
       if (!values[0]) return bad("请填写设备名称");
+      if (values[7] && parseBortle(values[7]) === null) return bad("光害等级 Bortle 需为 1–9");
+      const nums = parseDeviceNumbers(body, null);
+      if (nums.error) return bad(nums.error);
       const now = new Date().toISOString();
+      const cols = ["user_id", ...DEVICE_FIELDS, ...DEVICE_NUM_FIELDS, "updated_at"];
+      const binds = [
+        user.id,
+        ...values,
+        ...DEVICE_NUM_FIELDS.map((f) => nums.values[f]),
+        now,
+      ];
       const result = await env.DB.prepare(
-        `INSERT INTO devices (user_id, name, telescope, aperture, camera, mount, filters, location, bortle, availability, notes, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO devices (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`
       )
-        .bind(user.id, ...values, now)
+        .bind(...binds)
         .run();
       const dev = await env.DB.prepare("SELECT * FROM devices WHERE id = ?")
         .bind(result.meta.last_row_id)
@@ -450,10 +585,20 @@ async function handleDevices(request, env, user, path) {
         body?.[f] !== undefined ? cleanStr(body[f], f === "notes" ? 500 : 120) : dev[f]
       );
       if (!values[0]) return bad("请填写设备名称");
+      if (values[7] && parseBortle(values[7]) === null) return bad("光害等级 Bortle 需为 1–9");
+      const nums = parseDeviceNumbers(body, dev);
+      if (nums.error) return bad(nums.error);
+      const setCols = [...DEVICE_FIELDS, ...DEVICE_NUM_FIELDS, "updated_at"];
       await env.DB.prepare(
-        `UPDATE devices SET name=?, telescope=?, aperture=?, camera=?, mount=?, filters=?, location=?, bortle=?, availability=?, notes=?, updated_at=? WHERE id=? AND user_id=?`
+        `UPDATE devices SET ${setCols.map((c) => `${c}=?`).join(", ")} WHERE id=? AND user_id=?`
       )
-        .bind(...values, new Date().toISOString(), id, user.id)
+        .bind(
+          ...values,
+          ...DEVICE_NUM_FIELDS.map((f) => nums.values[f]),
+          new Date().toISOString(),
+          id,
+          user.id
+        )
         .run();
       const updated = await env.DB.prepare("SELECT * FROM devices WHERE id = ?").bind(id).first();
       return json({ ok: true, device: updated });
@@ -469,15 +614,249 @@ async function handleDevices(request, env, user, path) {
   return bad("接口不存在", 404, "not_found");
 }
 
+async function handleTargetsAuto(request, env, user) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad("请求格式错误");
+  }
+
+  // 选择本次分配使用的设备（只能使用自己的设备）
+  let device = null;
+  if (body?.device_id !== undefined && body?.device_id !== null && body?.device_id !== "") {
+    const did = Number(body.device_id);
+    if (!Number.isInteger(did) || did <= 0) return bad("设备编号无效");
+    device = await env.DB.prepare("SELECT * FROM devices WHERE id = ? AND user_id = ?")
+      .bind(did, user.id)
+      .first();
+    if (!device) return bad("设备不存在或不属于当前账号", 404, "not_found");
+  } else {
+    device = await env.DB.prepare(
+      "SELECT * FROM devices WHERE user_id = ? ORDER BY id DESC LIMIT 1"
+    )
+      .bind(user.id)
+      .first();
+  }
+  if (!device) {
+    return bad("请先在「我的设备」中填写设备参数，再使用自动分配目标", 400, "device_required");
+  }
+
+  const missing = AUTO_REQUIRED_NUM_FIELDS.filter(
+    (f) => device[f] === null || device[f] === undefined || device[f] === "" || !Number.isFinite(Number(device[f]))
+  );
+  const bortle = parseBortle(device.bortle);
+  if (bortle === null) missing.push("bortle");
+  if (missing.length) {
+    const labels = missing.map((f) => (f === "bortle" ? "光害等级 Bortle（1–9）" : DEVICE_NUM_LABELS[f]));
+    return bad(
+      `设备「${device.name || "未命名"}」参数不完整：缺少 ${labels.join("、")}，请到「我的设备」编辑补全。`,
+      400,
+      "device_incomplete"
+    );
+  }
+
+  // 观测窗口（北京时间）
+  const cstNow = new Date(Date.now() + 8 * 3600 * 1000);
+  const defaultDate = `${cstNow.getUTCFullYear()}-${pad2(cstNow.getUTCMonth() + 1)}-${pad2(
+    cstNow.getUTCDate()
+  )}`;
+  const dateStr = cleanStr(body?.date, 10) || defaultDate;
+  const dm = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!dm) return bad("观测日期格式应为 YYYY-MM-DD");
+  const y = Number(dm[1]);
+  const mo = Number(dm[2]);
+  const d = Number(dm[3]);
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (
+    y < 2000 ||
+    y > 2100 ||
+    check.getUTCFullYear() !== y ||
+    check.getUTCMonth() !== mo - 1 ||
+    check.getUTCDate() !== d
+  ) {
+    return bad("观测日期无效");
+  }
+  const startTime = cleanStr(body?.start_time, 5) || "20:00";
+  const tm = startTime.match(/^(\d{1,2}):(\d{2})$/);
+  if (!tm) return bad("开始时间格式应为 HH:MM");
+  const hh = Number(tm[1]);
+  const mm = Number(tm[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return bad("开始时间无效");
+
+  const durationHours = Number(body?.duration_hours ?? 4);
+  if (!Number.isFinite(durationHours) || durationHours < 0.25 || durationHours > 12) {
+    return bad("观测时长需在 0.25–12 小时之间");
+  }
+  const minAlt = Number(body?.min_alt ?? 30);
+  if (!Number.isFinite(minAlt) || minAlt < 0 || minAlt > 90) {
+    return bad("最低高度需在 0–90° 之间");
+  }
+  const n = Math.floor(Number(body?.n ?? 20));
+  if (!Number.isFinite(n) || n < 1 || n > 50) return bad("分配数量需在 1–50 之间");
+  const nearWeight = Number(body?.near_weight ?? 1);
+  if (!Number.isFinite(nearWeight) || nearWeight < 0 || nearWeight > 3) {
+    return bad("近邻权重需在 0–3 之间");
+  }
+
+  const dev = makeDevice({
+    name: device.name || "",
+    aperture_mm: Number(device.aperture_mm),
+    f_ratio: Number(device.f_ratio),
+    sensor_w_mm: Number(device.sensor_w_mm),
+    sensor_h_mm: Number(device.sensor_h_mm),
+    pixel_um: Number(device.pixel_um),
+    read_noise: Number(device.read_noise),
+    qe: Number(device.qe),
+    bortle,
+    dark_current:
+      device.dark_current === null || device.dark_current === undefined
+        ? 0.01
+        : Number(device.dark_current),
+  });
+  const meta = deviceMeta(dev);
+
+  // 北京时间 -> UTC 儒略日（julianDay 的 utcHours 为 UTC 小时）
+  const jdStart = julianDay(y, mo, d, hh + mm / 60 - 8);
+  const jdEnd = jdStart + durationHours / 24;
+
+  let catalog;
+  try {
+    catalog = await loadCatalog(env);
+  } catch (err) {
+    console.error("catalog load error:", err && err.stack ? err.stack : err);
+    return bad("星表数据加载失败，请稍后重试", 500, "catalog_unavailable");
+  }
+
+  let result;
+  try {
+    const candidateLimit = Math.min(300, Math.max(n * 3, n + 30));
+    result = recommend(catalog, {
+      lat: Number(device.lat),
+      lon: Number(device.lon),
+      jdStart,
+      jdEnd,
+      minAlt,
+      n: candidateLimit,
+      nearWeight,
+      dev,
+    });
+  } catch (err) {
+    console.error("allocator error:", err && err.stack ? err.stack : err);
+    return bad("目标分配计算失败", 500, "allocator_error");
+  }
+
+  // 过滤已分配目标（名称或 PGC 重复）、同一次推荐中的同 PGC 别名重复
+  const { results: existingRows } = await env.DB.prepare(
+    "SELECT name, description FROM targets"
+  ).all();
+  const existingNames = new Set((existingRows || []).map((r) => r.name));
+  const existingPgc = new Set();
+  for (const r of existingRows || []) {
+    const pm = String(r.description || "").match(/PGC\s*(\d+)/i);
+    if (pm) existingPgc.add(Number(pm[1]));
+  }
+  const seenPgc = new Set();
+  const picked = [];
+  let skipped = 0;
+  for (const row of result.rows) {
+    const item = describeTarget(catalog, row, dev);
+    if (seenPgc.has(item.pgc)) continue;
+    seenPgc.add(item.pgc);
+    if (existingNames.has(item.name) || existingPgc.has(item.pgc)) {
+      skipped++;
+      continue;
+    }
+    picked.push(item);
+    if (picked.length >= n) break;
+  }
+
+  const windowLabel = formatBeijingWindow(y, mo, d, hh, mm, durationHours);
+  const now = new Date().toISOString();
+  const prepared = picked.map((item) => ({
+    item,
+    description: buildAutoDescription(item, meta, windowLabel, device.name || "未命名设备", dev),
+  }));
+  let createdIds = [];
+  if (prepared.length) {
+    const stmts = prepared.map(({ item, description }) =>
+      env.DB.prepare(
+        `INSERT INTO targets (name, ra, dec, priority, description, assigned_to, status, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        cleanStr(item.name, 120),
+        cleanStr(item.ra_text, 40),
+        cleanStr(item.dec_text, 40),
+        "low",
+        description,
+        user.id,
+        "assigned",
+        user.id,
+        now
+      )
+    );
+    const batchResults = await env.DB.batch(stmts);
+    createdIds = batchResults.map((r) => r?.meta?.last_row_id ?? null);
+  }
+
+  const items = prepared.map(({ item, description }, idx) => ({
+    id: createdIds[idx] ?? null,
+    name: item.name,
+    pgc: item.pgc,
+    ra: item.ra_text,
+    dec: item.dec_text,
+    mag: item.mag,
+    size: item.size,
+    dist_mpc: item.dist_mpc,
+    alt: item.alt,
+    az: item.az,
+    dir: item.dir,
+    score: item.score,
+    dev_score: item.dev_score,
+    sun_sep: item.sun_sep,
+    moon_sep: item.moon_sep,
+    fov_count: item.fov_count,
+    exposure_sec: item.exposure_sec,
+    warnings: item.warnings,
+    description,
+  }));
+
+  return json({
+    ok: true,
+    created: items.length,
+    skipped,
+    message: items.length
+      ? `已为你分配 ${items.length} 个观测目标${skipped ? `（跳过 ${skipped} 个已分配目标）` : ""}`
+      : `推荐列表中的目标都已分配过${skipped ? `（跳过 ${skipped} 个）` : ""}，本次没有新增目标`,
+    items,
+    device: { id: device.id, name: device.name || "未命名设备", meta },
+    window: {
+      label: windowLabel,
+      date: dateStr,
+      start_time: startTime,
+      duration_hours: durationHours,
+      min_alt: minAlt,
+      n,
+      near_weight: nearWeight,
+    },
+    stats: {
+      below_min_alt: result.stats[0],
+      too_close_to_sun: result.stats[1],
+      beyond_device_limit: result.stats[2],
+      candidates: catalog.count,
+      eligible_scored:
+        catalog.count - (result.stats[0] + result.stats[1] + result.stats[2]),
+    },
+    sun_alt: result.sunAlt,
+    moon_phase: result.moonPhase,
+    catalog_version: catalog.version,
+  });
+}
+
 async function handleTargets(request, env, user, path) {
   if (path === "/api/targets/auto") {
     if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
-    // 自动分配算法待接入：预留接口
-    return json({
-      ok: true,
-      status: "pending",
-      message: "自动分配算法尚未接入（接口已预留）。",
-    });
+    return handleTargetsAuto(request, env, user);
   }
 
   if (path === "/api/targets") {
@@ -488,7 +867,7 @@ async function handleTargets(request, env, user, path) {
            FROM targets t
            LEFT JOIN users au ON au.id = t.assigned_to
            LEFT JOIN users cu ON cu.id = t.created_by
-          ORDER BY t.id DESC LIMIT 200`
+          ORDER BY t.id DESC LIMIT 500`
       ).all();
       return json({ ok: true, targets: results || [] });
     }

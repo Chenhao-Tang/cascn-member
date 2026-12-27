@@ -10,9 +10,11 @@ CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储
 ## 功能
 
 - 成员注册 / 登录（HttpOnly Cookie 会话，PBKDF2 密码哈希；注册必须勾选同意《CASCN 参与者共识声明》v1.0，记录 agreed_version / agreed_at）
-- 成员面板：设备信息填写与管理、最近通知、数据上传
+- 成员面板：设备信息填写与管理（支持从模板载入 12 寸 f/4 + ASI533MC、80mm f/6.25 + ASI533MC、Seestar S50 等光学/相机参数，实时计算焦距、视场、像素尺度）、最近通知、数据上传
 - 数据上传：成员面板首页直接上传文件（一次最多 10 个；单个文件最大 5 GB）。浏览器先向 Worker 申请预签名直传地址，文件直传 Backblaze B2 对象存储（私有桶 `cascn-astro`），不经过 Worker 中转；上传完成后由 Worker 校验并写入 D1 `uploads` 表（`storage='b2'`、`remote_id` 记录 B2 fileId）。本人与 system 可下载 / 删除，删除账号时一并彻底清理（按 fileId 删除全部版本，不残留隐藏版本）
-- 观测目标：目标列表、自动分配入口（分配算法待接入，当前返回占位提示）、管理员分配低级/紧急目标、请示最高级用户分配高级紧急目标
+- 观测目标：
+  - **自动分配目标（已接入目标分配器 v2.7.3）**：普通成员选择自己的设备、观测日期/开始时间（北京时间）、时长、最低高度、分配数量和近邻权重后，后端在 Worker 内用内置 208,050 个星系星表（`public/data/catalog-v273.bin.gz`）完成可见性筛选（高度/太阳距/设备极限星等）、基础评分（高度、星等、星暴、HI 空白、非 NGC、大小、近邻距离、比恒星形成率、银纬、月距、低空）与设备感知评分（视场匹配、面亮度、推荐曝光、采样）、前 500 名同视场聚类加分，按综合分输出推荐并写入 `targets`（低优先级、已分配、分配给当前成员），自动按名称与 PGC 跳过已分配目标。接口：`POST /api/targets/auto`（需登录；设备参数需先在「我的设备」补全）
+  - 管理员分配低级 / 紧急目标，管理员请示最高级用户分配高级紧急目标
 - 成员消息：微信式对话界面，左侧会话列表（全体成员群发 + 各成员私聊），右侧气泡聊天，支持未读提醒、Enter 发送、每 6 秒自动刷新；移动端自适应为会话列表 / 聊天页切换
 - 通知：低级通知（管理员直接发布）、高级通知（管理员请示，最高级用户审批发布）
 - 账号管理：添加 / 删除账号、重置密码；最高级用户可任命管理员 / 研究员 / 自定义头衔、赋权
@@ -33,7 +35,7 @@ CASCN 成员系统，部署在 Cloudflare Workers + Static Assets，数据存储
 
 ## 数据库
 
-D1 数据库：`cascn-member-db`，表结构见 `schema.sql`（`users`、`sessions`、`devices`、`targets`、`messages`、`notices`、`requests`、`uploads`、`settings`、`news`）。
+D1 数据库：`cascn-member-db`，表结构见 `schema.sql`（`users`、`sessions`、`devices`、`targets`、`messages`、`notices`、`requests`、`uploads`、`settings`、`news`）。`devices` 表含目标分配器所需结构化参数（`aperture_mm`、`f_ratio`、`sensor_w_mm`、`sensor_h_mm`、`pixel_um`、`read_noise`、`qe`、`dark_current`、`lat`、`lon`），远程迁移脚本见 `migrations/20261227_device_allocator.sql`。
 KV 命名空间：`UPLOADS`（旧版分块存储，仅作历史文件兼容）。
 对象存储：Backblaze B2 私有桶 `cascn-astro`（region `us-west-004`，免费额度 10 GB），Worker Secrets：`B2_KEY_ID`、`B2_APP_KEY`、`B2_BUCKET`、`B2_BUCKET_ID`、`B2_REGION`。
 注：上传文件不再存 KV；浏览器的跨域直传通过桶的 CORS 规则（仅允许 `https://member.cascn.us.ci`）完成。

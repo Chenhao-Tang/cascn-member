@@ -48,6 +48,7 @@ const state = {
   user: null,
   view: "dashboard",
   editingDeviceId: null,
+  autoAssignResult: null,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -135,6 +136,7 @@ function setAuthHint(text, kind = "") {
 
 function showAuth() {
   stopChatPolling();
+  state.autoAssignResult = null;
   $("#app-view").hidden = true;
   $("#auth-view").hidden = false;
   $("#user-chip").hidden = true;
@@ -221,6 +223,7 @@ function bindAuth() {
     await api("/api/auth/logout", { method: "POST" });
     state.user = null;
     state.view = "dashboard";
+    state.autoAssignResult = null;
     showAuth();
   });
 }
@@ -562,17 +565,101 @@ async function renderDashboard(root) {
 
 /* ---------- 我的设备 ---------- */
 
+const DEVICE_TEMPLATES = {
+  "12in": {
+    label: "12 寸 f/4 + ASI533MC（模板）",
+    name: "12 寸 f/4 + ASI533MC",
+    telescope: "12 寸 f/4 反射镜",
+    camera: "ZWO ASI533MC",
+    values: {
+      aperture_mm: 304.8,
+      f_ratio: 4,
+      sensor_w_mm: 11.31,
+      sensor_h_mm: 11.31,
+      pixel_um: 3.76,
+      read_noise: 1.5,
+      qe: 0.8,
+      bortle: 4,
+      dark_current: 0.01,
+    },
+  },
+  "80apo": {
+    label: "80mm f/6.25 + ASI533MC（模板）",
+    name: "80mm f/6.25 + ASI533MC",
+    telescope: "80mm 折射镜",
+    camera: "ZWO ASI533MC",
+    values: {
+      aperture_mm: 80,
+      f_ratio: 6.25,
+      sensor_w_mm: 11.31,
+      sensor_h_mm: 11.31,
+      pixel_um: 3.76,
+      read_noise: 1.5,
+      qe: 0.8,
+      bortle: 4,
+      dark_current: 0.01,
+    },
+  },
+  "s50": {
+    label: "Seestar S50（模板）",
+    name: "Seestar S50",
+    telescope: "Seestar S50 智能望远镜",
+    camera: "Seestar S50 内置相机",
+    values: {
+      aperture_mm: 50,
+      f_ratio: 4.9,
+      sensor_w_mm: 6.15,
+      sensor_h_mm: 6.15,
+      pixel_um: 2.9,
+      read_noise: 3.0,
+      qe: 0.5,
+      bortle: 4,
+      dark_current: 0.01,
+    },
+  },
+};
+
+function pad2Num(n) {
+  return String(n).padStart(2, "0");
+}
+
+function beijingTodayStr() {
+  const d = new Date(Date.now() + 8 * 3600 * 1000);
+  return `${d.getUTCFullYear()}-${pad2Num(d.getUTCMonth() + 1)}-${pad2Num(d.getUTCDate())}`;
+}
+
+function deviceOpticsSummary(d) {
+  const num = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v));
+  const ap = num(d.aperture_mm);
+  const fr = num(d.f_ratio);
+  const sw = num(d.sensor_w_mm);
+  const sh = num(d.sensor_h_mm);
+  const px = num(d.pixel_um);
+  if (![ap, fr, sw, sh, px].every((x) => Number.isFinite(x) && x > 0)) return "";
+  const focal = ap * fr;
+  const rad2deg = 180 / Math.PI;
+  const fovW = 2 * Math.atan(sw / (2 * focal)) * rad2deg;
+  const fovH = 2 * Math.atan(sh / (2 * focal)) * rad2deg;
+  const scale = (px / 1000) * 206265 / focal;
+  return `口径 ${ap} mm · f/${fr} · 焦距 ${Math.round(focal)} mm · 视场 ${fovW.toFixed(2)}°×${fovH.toFixed(2)}° · 像素尺度 ${scale.toFixed(2)}″/px`;
+}
+
 function deviceCard(d) {
   const rows = [
     ["望远镜", d.telescope],
-    ["口径", d.aperture],
+    ["口径描述", d.aperture],
     ["相机", d.camera],
     ["赤道仪 / 支架", d.mount],
     ["滤镜", d.filters],
     ["观测地点", d.location],
-    ["光害等级", d.bortle],
+    ["光害等级（Bortle）", d.bortle],
     ["可观测时段", d.availability],
   ].filter(([, val]) => val);
+  const optics = deviceOpticsSummary(d);
+  const coords =
+    d.lat !== null && d.lat !== undefined && d.lon !== null && d.lon !== undefined && d.lat !== "" && d.lon !== ""
+      ? `观测点坐标：${Number(d.lat).toFixed(3)}°, ${Number(d.lon).toFixed(3)}°`
+      : "";
 
   return `<article class="item-card" style="margin-top:10px">
     <div class="item-head">
@@ -582,6 +669,8 @@ function deviceCard(d) {
         <button class="btn btn-small btn-danger" type="button" data-del-device="${d.id}">删除</button>
       </div>
     </div>
+    ${optics ? `<p class="device-optics">${esc(optics)}</p>` : '<p class="hint err">未填写完整的光学/相机参数，暂时无法用于自动分配目标</p>'}
+    ${coords ? `<p class="muted" style="margin-top:4px">${esc(coords)}</p>` : ""}
     ${rows.length ? `<p class="muted" style="margin-top:8px">${rows.map(([k, val]) => `${esc(k)}：${esc(val)}`).join(" · ")}</p>` : ""}
     ${d.notes ? `<p>${esc(d.notes).replace(/\n/g, "<br>")}</p>` : ""}
     <p class="meta">更新于 ${fmtTime(d.updated_at)}</p>
@@ -592,25 +681,56 @@ async function renderDevices(root) {
   const { data } = await api("/api/devices");
   const devices = data.devices || [];
   const editing = state.editingDeviceId ? devices.find((d) => d.id === state.editingDeviceId) : null;
-  const v = (k) => (editing ? esc(editing[k] || "") : "");
+  const v = (k) => (editing ? esc(editing[k] ?? "") : "");
+  const vNum = (k) => {
+    if (!editing) return "";
+    const val = editing[k];
+    return val === null || val === undefined || val === "" ? "" : esc(val);
+  };
+  const editBortle = editing ? (String(editing.bortle ?? "").match(/[1-9]/) || [""])[0] : "";
 
   root.innerHTML = `
     <section class="card">
       <h3>${editing ? "编辑设备" : "添加设备"}</h3>
-      <p class="muted">填写你的观测设备信息，便于后续自动匹配观测目标。</p>
+      <p class="muted">填写你的观测设备信息与光学参数，用于自动匹配观测目标。带 * 的为自动分配必需参数。</p>
+      <label class="field" style="max-width:360px;margin-top:10px">
+        <span>载入设备模板（自动填入光学/相机参数）</span>
+        <select id="device-template">
+          <option value="">自定义设备（手动填写）</option>
+          ${Object.entries(DEVICE_TEMPLATES).map(([key, t]) => `<option value="${key}">${esc(t.label)}</option>`).join("")}
+        </select>
+      </label>
       <form id="device-form" class="stack" style="margin-top:10px">
+        <h4 class="form-section-title">基本信息</h4>
         <div class="form-row">
           <label class="field"><span>设备名称 *</span><input name="name" required maxlength="120" value="${v("name")}" placeholder="如：C8 + ASI533MC" /></label>
           <label class="field"><span>望远镜</span><input name="telescope" maxlength="120" value="${v("telescope")}" placeholder="如：Celestron C8 EdgeHD" /></label>
-          <label class="field"><span>口径</span><input name="aperture" maxlength="120" value="${v("aperture")}" placeholder="如：203 mm / f/10" /></label>
+          <label class="field"><span>口径描述（可选）</span><input name="aperture" maxlength="120" value="${v("aperture")}" placeholder="如：203 mm / f/10" /></label>
           <label class="field"><span>相机</span><input name="camera" maxlength="120" value="${v("camera")}" placeholder="如：ZWO ASI533MC Pro" /></label>
           <label class="field"><span>赤道仪 / 支架</span><input name="mount" maxlength="120" value="${v("mount")}" placeholder="如：AM5 谐波赤道仪" /></label>
           <label class="field"><span>滤镜</span><input name="filters" maxlength="120" value="${v("filters")}" placeholder="如：L / R / G / B / Ha / OIII" /></label>
           <label class="field"><span>观测地点</span><input name="location" maxlength="120" value="${v("location")}" placeholder="城市 / 区域" /></label>
-          <label class="field"><span>光害等级（Bortle）</span><input name="bortle" maxlength="120" value="${v("bortle")}" placeholder="如：6" /></label>
           <label class="field"><span>可观测时段</span><input name="availability" maxlength="120" value="${v("availability")}" placeholder="如：晴朗夜晚 20:00–24:00" /></label>
         </div>
-        <label class="field"><span>备注</span><textarea name="notes" maxlength="500" placeholder="视场、导星、使用经验等">${v("notes")}</textarea></label>
+
+        <h4 class="form-section-title">光学与相机参数（自动分配必需）</h4>
+        <p class="muted">目标分配器会用这些参数计算焦距、视场、像素尺度、极限星等、面亮度与推荐曝光。</p>
+        <div class="form-row">
+          <label class="field"><span>口径（mm）*</span><input name="aperture_mm" type="number" required min="10" max="2000" step="0.1" value="${vNum("aperture_mm")}" placeholder="如：304.8" /></label>
+          <label class="field"><span>焦比 f/ *</span><input name="f_ratio" type="number" required min="0.5" max="30" step="0.01" value="${vNum("f_ratio")}" placeholder="如：4" /></label>
+          <label class="field"><span>传感器宽（mm）*</span><input name="sensor_w_mm" type="number" required min="1" max="200" step="0.01" value="${vNum("sensor_w_mm")}" placeholder="如：11.31" /></label>
+          <label class="field"><span>传感器高（mm）*</span><input name="sensor_h_mm" type="number" required min="1" max="200" step="0.01" value="${vNum("sensor_h_mm")}" placeholder="如：11.31" /></label>
+          <label class="field"><span>像元尺寸（μm）*</span><input name="pixel_um" type="number" required min="0.5" max="50" step="0.01" value="${vNum("pixel_um")}" placeholder="如：3.76" /></label>
+          <label class="field"><span>读出噪声（e-）*</span><input name="read_noise" type="number" required min="0" max="50" step="0.1" value="${vNum("read_noise")}" placeholder="如：1.5" /></label>
+          <label class="field"><span>量子效率 QE（0–1）*</span><input name="qe" type="number" required min="0.01" max="1" step="0.01" value="${vNum("qe")}" placeholder="如：0.8" /></label>
+          <label class="field"><span>光害等级 Bortle（1–9）*</span><input name="bortle" type="number" required min="1" max="9" step="1" value="${editing ? esc(editBortle) : ""}" placeholder="如：4" /></label>
+          <label class="field"><span>暗电流（e-/s/px）</span><input name="dark_current" type="number" min="0" max="10" step="0.001" value="${vNum("dark_current")}" placeholder="默认 0.01" /></label>
+          <label class="field"><span>观测点纬度（°）*</span><input name="lat" type="number" required min="-90" max="90" step="0.0001" value="${vNum("lat")}" placeholder="北纬为正，如：40.2" /></label>
+          <label class="field"><span>观测点经度（°）*</span><input name="lon" type="number" required min="-180" max="180" step="0.0001" value="${vNum("lon")}" placeholder="东经为正，如：114.2" /></label>
+        </div>
+        <div id="device-optics-preview" class="hint" role="status"></div>
+
+        <label class="field"><span>备注</span><textarea name="notes" maxlength="500" placeholder="导星、使用经验等">${v("notes")}</textarea></label>
         <div class="member-actions">
           <button class="btn btn-primary" type="submit">${editing ? "保存修改" : "添加设备"}</button>
           ${editing ? '<button class="btn" type="button" id="cancel-edit-device">取消编辑</button>' : ""}
@@ -624,6 +744,47 @@ async function renderDevices(root) {
     </section>`;
 
   const form = $("#device-form", root);
+  const preview = $("#device-optics-preview", root);
+  const templateSelect = $("#device-template", root);
+
+  function updatePreview() {
+    const val = (n) => Number(form.elements[n].value);
+    const ap = val("aperture_mm");
+    const fr = val("f_ratio");
+    const sw = val("sensor_w_mm");
+    const sh = val("sensor_h_mm");
+    const px = val("pixel_um");
+    if (![ap, fr, sw, sh, px].every((x) => Number.isFinite(x) && x > 0)) {
+      preview.textContent = "填写口径、焦比、传感器尺寸和像元尺寸后，将实时计算焦距、视场与像素尺度。";
+      preview.className = "hint";
+      return;
+    }
+    const focal = ap * fr;
+    const fovW = 2 * Math.atan(sw / (2 * focal)) * 180 / Math.PI;
+    const fovH = 2 * Math.atan(sh / (2 * focal)) * 180 / Math.PI;
+    const scale = (px / 1000) * 206265 / focal;
+    preview.textContent = `实时计算：焦距 ${Math.round(focal)} mm · 视场 ${fovW.toFixed(2)}° × ${fovH.toFixed(2)}° · 像素尺度 ${scale.toFixed(2)}″/px`;
+    preview.className = "hint ok";
+  }
+  updatePreview();
+  form.addEventListener("input", updatePreview);
+
+  templateSelect.addEventListener("change", () => {
+    const t = DEVICE_TEMPLATES[templateSelect.value];
+    if (!t) return;
+    for (const [k, val] of Object.entries(t.values)) {
+      if (form.elements[k]) form.elements[k].value = val;
+    }
+    const fillIfBlank = (name, value) => {
+      if (form.elements[name] && !form.elements[name].value.trim()) form.elements[name].value = value;
+    };
+    fillIfBlank("name", t.name);
+    fillIfBlank("telescope", t.telescope);
+    fillIfBlank("camera", t.camera);
+    updatePreview();
+    toast("已填入模板参数，可按实际设备修改", "ok");
+  });
+
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const body = Object.fromEntries(new FormData(form).entries());
@@ -706,30 +867,103 @@ function requestCard(r) {
   </article>`;
 }
 
+function autoResultCard(r) {
+  const meta = r.device && r.device.meta ? r.device.meta : {};
+  const items = r.items || [];
+  const metaLine = [
+    r.window?.label,
+    r.device?.name,
+    meta.focal_len_mm ? `焦距 ${Number(meta.focal_len_mm).toFixed(0)} mm` : "",
+    meta.fov_w_deg ? `视场 ${Number(meta.fov_w_deg).toFixed(2)}°×${Number(meta.fov_h_deg).toFixed(2)}°` : "",
+    meta.limiting_mag ? `极限 ${Number(meta.limiting_mag).toFixed(1)} 等` : "",
+  ].filter(Boolean).join(" · ");
+  return `<section class="card highlight" id="auto-result-card">
+    <div class="item-head">
+      <h3>本次自动分配结果</h3>
+      <button class="btn btn-small" type="button" id="clear-auto-result">收起</button>
+    </div>
+    <p class="muted" style="margin-top:6px">${esc(r.message || "")}</p>
+    <p class="meta">${esc(metaLine)}</p>
+    ${
+      items.length
+        ? items
+            .map(
+              (it, idx) => `<article class="item-card" style="margin-top:8px">
+          <div class="item-head">
+            <h4>${idx + 1}. ${esc(it.name)}</h4>
+            <span class="badge badge-ok">综合 ${Number(it.score).toFixed(1)}</span>
+          </div>
+          <p class="mono muted">RA ${esc(it.ra)} · Dec ${esc(it.dec)}</p>
+          <p>PGC ${it.pgc} · 星等 ${it.mag === null || it.mag === undefined ? "未知" : Number(it.mag).toFixed(1)} · 大小 ${Number(it.size).toFixed(1)}′ · 高度 ${Number(it.alt).toFixed(1)}°（${esc(it.dir)}）· 设备分 ${Number(it.dev_score) >= 0 ? "+" : ""}${Number(it.dev_score).toFixed(1)} · 推荐曝光 ${Math.round(it.exposure_sec)} 秒</p>
+          ${it.warnings && it.warnings.length ? `<p class="hint">提示：${esc(it.warnings.join("；"))}</p>` : ""}
+        </article>`
+            )
+            .join("")
+        : '<p class="empty">本次没有新增目标。</p>'
+    }
+  </section>`;
+}
+
 async function renderTargets(root) {
   const u = state.user;
-  const [tRes, rRes, mRes] = await Promise.all([
+  const [tRes, rRes, mRes, dRes] = await Promise.all([
     api("/api/targets"),
     api("/api/requests"),
     api("/api/members"),
+    api("/api/devices"),
   ]);
   const targets = tRes.data.targets || [];
   const requests = rRes.data.requests || [];
   const members = mRes.data.members || [];
+  const devices = dRes.data.devices || [];
   const memberOptions = members
     .map((m) => `<option value="${esc(m.username)}">${esc(m.display_name || m.username)} (@${esc(m.username)})</option>`)
     .join("");
   const priorityOptions = ["low", "urgent", ...(u.role === "system" ? ["high_urgent"] : [])]
     .map((p) => `<option value="${p}">${PRIORITY_LABELS[p][0]}</option>`)
     .join("");
+  const deviceOptions = devices
+    .map((d) => {
+      const optics = deviceOpticsSummary(d);
+      const short = d.aperture_mm && d.f_ratio ? `（${d.aperture_mm} mm f/${d.f_ratio}）` : "（参数未补全）";
+      return `<option value="${d.id}">${esc(d.name)}${esc(short)}${optics ? "" : " · 需补全参数"}</option>`;
+    })
+    .join("");
+  const defaultDate = beijingTodayStr();
+  const autoResultHtml = state.autoAssignResult ? autoResultCard(state.autoAssignResult) : "";
 
   root.innerHTML = `
     <section class="card highlight">
       <h3>自动分配目标</h3>
-      <p class="muted">根据成员设备与目标情况自动分配观测任务（分配算法待接入，当前为预留入口）。</p>
-      <button id="auto-assign-btn" class="btn btn-primary" type="button" style="margin-top:6px">自动分配目标</button>
-      <p id="auto-assign-msg" class="hint" role="status"></p>
+      <p class="muted">基于目标分配器 v2.7.3 内置的 208,050 个星系，按观测窗口的可见高度、太阳距离与设备极限星等筛选，再综合星系参数、月距、设备视场/面亮度/曝光/采样与同视场聚类评分，自动将推荐目标分配给你。</p>
+      ${
+        devices.length
+          ? `<form id="auto-assign-form" class="stack" style="margin-top:10px">
+        <div class="form-row">
+          <label class="field"><span>使用设备</span><select name="device_id" required>${deviceOptions}</select></label>
+          <label class="field"><span>观测日期（北京时间）</span><input type="date" name="date" required value="${defaultDate}" /></label>
+          <label class="field"><span>开始时间（24 小时制）</span><input type="time" name="start_time" required value="20:00" /></label>
+          <label class="field"><span>观测时长（小时）</span><input type="number" name="duration_hours" required min="0.25" max="12" step="0.25" value="4" /></label>
+          <label class="field"><span>最低高度（°）</span><input type="number" name="min_alt" required min="0" max="90" step="1" value="30" /></label>
+          <label class="field"><span>分配数量</span><input type="number" name="n" required min="1" max="50" step="1" value="20" /></label>
+          <label class="field"><span>近邻星系加权</span><select name="near_weight">
+            <option value="1" selected>标准（1）</option>
+            <option value="0">关闭（0）</option>
+            <option value="2">加强（2）</option>
+          </select></label>
+        </div>
+        <p class="hint">会跳过已经分配过的目标（按名称与 PGC 去重）。观测窗口开始时间按北京时间（UTC+8）换算。</p>
+        <div class="member-actions">
+          <button id="auto-assign-btn" class="btn btn-primary" type="submit">自动分配目标</button>
+        </div>
+        <p id="auto-assign-msg" class="hint" role="status"></p>
+      </form>`
+          : `<p class="muted" style="margin-top:8px">你还没有填写可用于自动分配的观测设备。请先到「我的设备」填写光学与相机参数。</p>
+        <div class="member-actions"><button id="go-devices-btn" class="btn btn-primary" type="button" style="margin-top:8px">去填写设备</button></div>`
+      }
     </section>
+
+    ${autoResultHtml}
 
     ${has("assign_low_target") ? `<section class="card">
       <h3>分配目标</h3>
@@ -772,17 +1006,50 @@ async function renderTargets(root) {
       ${requests.length ? requests.map(requestCard).join("") : '<p class="empty">暂无请示记录。</p>'}
     </section>`;
 
-  $("#auto-assign-btn", root).addEventListener("click", async () => {
-    const r = await api("/api/targets/auto", { method: "POST" });
-    const msg = $("#auto-assign-msg", root);
-    if (r.ok) {
-      msg.textContent = r.data.message || "自动分配算法待接入。";
-      msg.className = "hint ok";
-    } else {
-      msg.textContent = r.data.message || "操作失败";
-      msg.className = "hint err";
-    }
-  });
+  const goDevices = $("#go-devices-btn", root);
+  if (goDevices) goDevices.addEventListener("click", () => switchView("devices"));
+
+  const clearAuto = $("#clear-auto-result", root);
+  if (clearAuto) {
+    clearAuto.addEventListener("click", async () => {
+      state.autoAssignResult = null;
+      await switchView("targets");
+    });
+  }
+
+  const autoForm = $("#auto-assign-form", root);
+  if (autoForm) {
+    autoForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const btn = $("#auto-assign-btn", root);
+      const msg = $("#auto-assign-msg", root);
+      const fd = new FormData(autoForm);
+      const body = {
+        device_id: Number(fd.get("device_id")),
+        date: fd.get("date"),
+        start_time: fd.get("start_time"),
+        duration_hours: Number(fd.get("duration_hours")),
+        min_alt: Number(fd.get("min_alt")),
+        n: Number(fd.get("n")),
+        near_weight: Number(fd.get("near_weight")),
+      };
+      btn.disabled = true;
+      btn.textContent = "计算中…";
+      msg.textContent = "正在对 208,050 个星系进行可见性筛选与综合评分，请稍候…";
+      msg.className = "hint";
+      const r = await api("/api/targets/auto", { method: "POST", body });
+      btn.disabled = false;
+      btn.textContent = "自动分配目标";
+      if (!r.ok) {
+        msg.textContent = r.data.message || "自动分配失败";
+        msg.className = "hint err";
+        return;
+      }
+      state.autoAssignResult = r.data;
+      toast(r.data.message || "自动分配完成", r.data.created ? "ok" : "");
+      await switchView("targets");
+    });
+  }
 
   const targetForm = $("#target-form", root);
   if (targetForm) {

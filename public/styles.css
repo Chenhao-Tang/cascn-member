@@ -635,3 +635,7 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
   .news-admin-item { align-items: flex-start; flex-direction: column; }
   .news-admin-item-actions { width: 100%; }
 }
+
+/* 目标分配器：设备参数表单与设备光学摘要 */
+.form-section-title { margin: 14px 0 2px; font-size: .95rem; color: var(--accent-2); letter-spacing: .04em; }
+.device-optics { margin-top: 8px; font-size: .86rem; color: var(--accent-2); }

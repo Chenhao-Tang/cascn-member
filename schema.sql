@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS devices (
   bortle TEXT NOT NULL DEFAULT '',
   availability TEXT NOT NULL DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
+  aperture_mm REAL,                    -- 目标分配器 v2.7.3：口径 mm
+  f_ratio REAL,                        -- 焦比
+  sensor_w_mm REAL,                    -- 传感器宽 mm
+  sensor_h_mm REAL,                    -- 传感器高 mm
+  pixel_um REAL,                       -- 像元尺寸 μm
+  read_noise REAL,                     -- 读出噪声 e-
+  qe REAL,                             -- 量子效率 0-1
+  dark_current REAL,                   -- 暗电流 e-/s/px
+  lat REAL,                            -- 观测点纬度
+  lon REAL,                            -- 观测点经度
   updated_at TEXT NOT NULL
 );
 
