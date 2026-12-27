@@ -91,14 +91,15 @@ const DEVICE_FIELDS = [
 ];
 
 function json(data, status = 200, headers = {}) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      ...headers,
-    },
+  const h = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
   });
+  for (const [k, v] of Object.entries(headers)) {
+    if (Array.isArray(v)) v.forEach((item) => h.append(k, item));
+    else if (v !== undefined && v !== null) h.set(k, v);
+  }
+  return new Response(JSON.stringify(data), { status, headers: h });
 }
 
 function bad(message, status = 400, error = "bad_request") {
@@ -172,6 +173,26 @@ function getCookie(request, name) {
   return null;
 }
 
+// 同名 cookie 可能有多个（旧 host-only cookie + 新 Domain=cascn.us.ci cookie 并存），逐个取出
+function getCookies(request, name) {
+  const cookie = request.headers.get("Cookie") || "";
+  const values = [];
+  for (const part of cookie.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      let val = part.slice(idx + 1).trim();
+      try {
+        val = decodeURIComponent(val);
+      } catch {
+        /* 保持原值 */
+      }
+      if (val) values.push(val);
+    }
+  }
+  return values;
+}
+
 async function createSession(env, userId) {
   const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   const now = new Date();
@@ -198,28 +219,43 @@ function sessionCookie(token, request) {
     SESSION_TTL_MS / 1000
   }${sessionCookieDomain(request)}`;
 }
-function clearSessionCookie(request) {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0${sessionCookieDomain(
-    request
-  )}`;
+function hostOnlyClearCookie() {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+}
+// 登录/注册时下发：先清掉旧版遗留的 host-only 同名 cookie，再设置 Domain=cascn.us.ci 的新 cookie
+function authCookies(request, token) {
+  const cookies = [];
+  if (sessionCookieDomain(request)) cookies.push(hostOnlyClearCookie());
+  cookies.push(sessionCookie(token, request));
+  return cookies;
+}
+function clearSessionCookies(request) {
+  const cookies = [hostOnlyClearCookie()];
+  if (sessionCookieDomain(request)) {
+    cookies.push(`${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Domain=cascn.us.ci`);
+  }
+  return cookies;
 }
 
 async function getAuthUser(request, env) {
-  const token = getCookie(request, SESSION_COOKIE);
-  if (!token) return null;
-  const row = await env.DB.prepare(
-    `SELECT u.id, u.username, u.display_name, u.role, u.title, u.perms, s.expires_at
-       FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.token = ?`
-  )
-    .bind(token)
-    .first();
-  if (!row) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) {
-    await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
-    return null;
+  const tokens = getCookies(request, SESSION_COOKIE);
+  if (!tokens.length) return null;
+  for (const token of tokens) {
+    const row = await env.DB.prepare(
+      `SELECT u.id, u.username, u.display_name, u.role, u.title, u.perms, s.expires_at
+         FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token = ?`
+    )
+      .bind(token)
+      .first();
+    if (!row) continue;
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+      continue;
+    }
+    return row;
   }
-  return row;
+  return null;
 }
 
 function parsePerms(raw) {
@@ -330,7 +366,7 @@ async function handleRegister(request, env) {
   return json(
     { ok: true, user: meShape(user) },
     201,
-    { "Set-Cookie": sessionCookie(token, request) }
+    { "Set-Cookie": authCookies(request, token) }
   );
 }
 
@@ -349,16 +385,16 @@ async function handleLogin(request, env) {
   }
   const token = await createSession(env, user.id);
   return json({ ok: true, user: meShape(user) }, 200, {
-    "Set-Cookie": sessionCookie(token, request),
+    "Set-Cookie": authCookies(request, token),
   });
 }
 
 async function handleLogout(request, env) {
-  const token = getCookie(request, SESSION_COOKIE);
-  if (token) {
+  const tokens = getCookies(request, SESSION_COOKIE);
+  for (const token of tokens) {
     await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
   }
-  return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookie(request) });
+  return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookies(request) });
 }
 
 async function handleDevices(request, env, user, path) {
