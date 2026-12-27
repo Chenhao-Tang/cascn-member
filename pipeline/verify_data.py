@@ -5,11 +5,12 @@
   1. 从内部接口领取查验任务（含 B2 原图预签名下载链接）；
   2. 读取 FITS 图像与 WCS；无 WCS 时调用本地 astrometry.net 索引做离线 WCS 解算
      （上传时填写的中心 RA/Dec 仅作为加速提示与解算失败时的后备）；
-  3. 通过 CDS HiPS2FITS 获取同 WCS 的 SDSS DR9（HiPS9）历史模板；
+  3. 通过 CDS HiPS2FITS 获取同 WCS 历史模板，按 SDSS DR9 → Pan-STARRS1 DR1 → DSS2
+     级联回退并校验有效覆盖；
   4. 星点投票精调平移对齐 + 流量定标；
   5. 按 Zackay/Ofek/Gal-Yam (2016) ZOGY 公式做差分与匹配滤波；
-  6. 通过 ESA Gaia DR4 TAP 做锥形搜索，标注已知星；
-  7. 生成三联图（科学图 / SDSS9 模板 / ZOGY 差分）并回传 Worker。
+  6. 通过 ESA Gaia DR4/DR3 TAP 轮换 + 缓存做锥形搜索，青色圈标已知星、紫色圈标变星；
+  7. 生成黑白差分三联图与三份带 WCS 的 FITS（科学图/模板图/差分图）并回传 Worker。
 
 也支持本地模式：
   python pipeline/verify_data.py --input test.fits --output-dir out --band r
@@ -20,6 +21,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -44,14 +46,21 @@ from scipy import ndimage
 from scipy.interpolate import RectBivariateSpline
 
 MAX_DIM = 1100
-GAIA_TOP = 2500
+GAIA_TOP = 1500
 UA = {"User-Agent": "CASCN-Verify/1.0 (online data verification)"}
 HIPS_URL = "https://alasky.cds.unistra.fr/hips-image-services/hips2fits"
 GAIA_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
+GAIA_RELEASES = [
+    ("DR4", "gaiadr4.gaia_source"),
+    ("DR3", "gaiadr3.gaia_source"),
+]
+
+
+_T0 = time.time()
 
 
 def log(msg):
-    print(f"[verify] {msg}", flush=True)
+    print(f"[verify +{time.time() - _T0:.1f}s] {msg}", flush=True)
 
 
 def robust_std(arr):
@@ -769,66 +778,168 @@ def zogy_difference(new_img, ref_img, sigma_new_px, sigma_ref_px, flux_ratio):
     return D, S_sigma
 
 
-def fetch_sdss9(wcs, width, height, band, session):
-    params = {
-        "hips": f"CDS/P/SDSS9/{band}",
-        "wcs": json.dumps(wcs_to_hips_dict(wcs, width, height)),
-        "width": int(width),
-        "height": int(height),
-        "format": "fits",
-        "projection": "TAN",
-    }
+def template_candidates(band):
+    """历史模板级联：SDSS DR9 → Pan-STARRS1 DR1 → DSS2（红/蓝）。"""
+    b = str(band or "").strip().lower()
+    sdss = {"g": "g", "r": "r", "i": "i"}.get(b, "r")
+    ps1 = {"g": "g", "r": "r", "i": "i", "z": "z", "y": "y", "u": "g"}.get(b, "r")
+    dss_band = "blue" if b in ("g", "u", "b") else "red"
+    return [
+        {
+            "hips": f"CDS/P/SDSS9/{sdss}",
+            "survey": "SDSS DR9",
+            "band": sdss,
+            "label": f"SDSS DR9 {sdss}",
+            "source_band": b,
+        },
+        {
+            "hips": f"CDS/P/PanSTARRS/DR1/{ps1}",
+            "survey": "Pan-STARRS1 DR1",
+            "band": ps1,
+            "label": f"Pan-STARRS1 DR1 {ps1}",
+            "source_band": b,
+        },
+        {
+            "hips": f"CDS/P/DSS2/{dss_band}",
+            "survey": "DSS2",
+            "band": dss_band,
+            "label": f"DSS2 {dss_band}",
+            "source_band": b,
+        },
+    ]
+
+
+def _validate_template_data(data, width, height, label):
+    arr = np.asarray(data, dtype=float)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.shape != (height, width):
+        if arr.shape == (width, height):
+            arr = arr.T
+        else:
+            raise ValueError(f"{label} 模板尺寸异常：{arr.shape}")
+    finite = arr[np.isfinite(arr)]
+    min_finite = max(64, int(0.02 * arr.size))
+    if finite.size < min_finite:
+        raise ValueError(f"{label} 模板无有效覆盖（finite={finite.size}/{arr.size}）")
+    vals = finite[np.abs(finite) < 1e30]
+    if vals.size < min_finite:
+        raise ValueError(f"{label} 模板无有效像素")
+    spread = float(np.nanstd(vals))
+    if not np.isfinite(spread) or spread <= 1e-12:
+        raise ValueError(f"{label} 模板为常量图像（无结构）")
+    return arr, int(finite.size)
+
+
+def _hips_get_limited(session, params, deadline_s=95.0):
+    """下载 HiPS2FITS 响应；按总耗时设硬上限，避免服务器慢速滴流拖垮整个工作流。"""
+    t0 = time.time()
+    with session.get(HIPS_URL, params=params, headers=UA, timeout=(15, 45), stream=True) as r:
+        if r.status_code != 200:
+            snippet = b""
+            try:
+                for chunk in r.iter_content(chunk_size=4096):
+                    snippet += chunk
+                    if len(snippet) >= 600:
+                        break
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {r.status_code}: {snippet.decode('utf-8', 'ignore')[:120]}")
+        chunks = []
+        total = 0
+        for chunk in r.iter_content(chunk_size=256 * 1024):
+            if not chunk:
+                continue
+            chunks.append(chunk)
+            total += len(chunk)
+            if time.time() - t0 > deadline_s:
+                raise TimeoutError(f"HiPS2FITS 总耗时超过 {deadline_s:.0f}s")
+            if total > 80 * 1024 * 1024:
+                raise RuntimeError("HiPS2FITS 响应超过 80 MB")
+        return b"".join(chunks)
+
+
+def _fetch_hips_template(session, hips, params, width, height, label, attempts=2, deadline_s=95.0):
     last = ""
-    for attempt in range(4):
+    for attempt in range(attempts):
         try:
-            r = session.get(HIPS_URL, params=params, headers=UA, timeout=(20, 160))
-            if r.status_code == 200 and r.content[:6] == b"SIMPLE":
-                with fits.open(io.BytesIO(r.content), memmap=False) as hdul:
-                    data = np.asarray(hdul[0].data, dtype=float)
-                if data.ndim == 3:
-                    data = data[0]
-                if data.shape != (height, width):
-                    if data.shape == (width, height):
-                        data = data.T
-                    else:
-                        raise RuntimeError(f"SDSS9 模板尺寸异常：{data.shape}")
-                return data, params, False
-            last = f"HTTP {r.status_code}: {r.text[:120]}"
+            content = _hips_get_limited(session, params, deadline_s=deadline_s)
+            if content[:6] != b"SIMPLE":
+                raise RuntimeError("响应不是 FITS 文件")
+            with fits.open(io.BytesIO(content), memmap=False) as hdul:
+                data = np.asarray(hdul[0].data, dtype=float)
+            return _validate_template_data(data, width, height, label)
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
-        time.sleep(2 + 2 * attempt)
+            log(f"template {label} attempt {attempt + 1}/{attempts} failed after {time.time() - _T0:.1f}s: {last[:160]}")
+        if attempt + 1 < attempts:
+            time.sleep(1.5 + attempt * 2.0)
+    raise RuntimeError(last or "未知错误")
 
-    # 后备：按中心坐标/视场请求（无法保证与科学帧同旋转，但保留可用图像）
-    log(f"HiPS2FITS exact-WCS request failed ({last}); trying center/fov fallback")
+def fetch_template(wcs, width, height, band, session):
+    """按 SDSS DR9 → Pan-STARRS1 → DSS2 依次尝试，校验覆盖与有效像素后返回。"""
+    candidates = template_candidates(band)
+    wcs_dict = wcs_to_hips_dict(wcs, width, height)
+    attempts_log = []
+    for cand in candidates:
+        label = cand["label"]
+        params = {
+            "hips": cand["hips"],
+            "wcs": json.dumps(wcs_dict),
+            "width": int(width),
+            "height": int(height),
+            "format": "fits",
+            "projection": "TAN",
+        }
+        try:
+            log(f"template: trying {label} ({cand['hips']}) exact WCS")
+            data, n_finite = _fetch_hips_template(
+                session, cand["hips"], params, width, height, label, attempts=2, deadline_s=95.0
+            )
+            info = dict(cand)
+            info["fallback_center"] = False
+            info["finite_pixels"] = n_finite
+            info["attempts"] = attempts_log
+            log(f"template: selected {label} (finite={n_finite})")
+            return data, info
+        except Exception as e:
+            reason = f"{label}: {e}"
+            attempts_log.append(reason)
+            log(f"template: {reason}; trying next survey")
+
+    # 所有精确 WCS 请求都失败时，才用中心/视场后备（不保证与科学帧同旋转）
+    log("template: all exact-WCS candidates unavailable; trying center/fov fallback")
     cd = np.asarray(wcs.pixel_scale_matrix, dtype=float)
     scale_deg = math.sqrt(abs(float(np.linalg.det(cd))))
     fov = max(width, height) * scale_deg * 1.02
-    params2 = {
-        "hips": f"CDS/P/SDSS9/{band}",
-        "ra": float(wcs.wcs.crval[0]),
-        "dec": float(wcs.wcs.crval[1]),
-        "fov": float(fov),
-        "width": int(width),
-        "height": int(height),
-        "format": "fits",
-        "projection": "TAN",
-    }
-    for attempt in range(3):
+    for cand in candidates[1:]:
+        label = cand["label"]
+        params2 = {
+            "hips": cand["hips"],
+            "ra": float(wcs.wcs.crval[0]),
+            "dec": float(wcs.wcs.crval[1]),
+            "fov": float(fov),
+            "width": int(width),
+            "height": int(height),
+            "format": "fits",
+            "projection": "TAN",
+        }
         try:
-            r = session.get(HIPS_URL, params=params2, headers=UA, timeout=(20, 160))
-            if r.status_code == 200 and r.content[:6] == b"SIMPLE":
-                with fits.open(io.BytesIO(r.content), memmap=False) as hdul:
-                    data = np.asarray(hdul[0].data, dtype=float)
-                if data.ndim == 3:
-                    data = data[0]
-                if data.shape == (height, width):
-                    return data, params2, True
-            last = f"HTTP {r.status_code}: {r.text[:120]}"
+            log(f"template: trying {label} center/fov fallback")
+            data, n_finite = _fetch_hips_template(
+                session, cand["hips"], params2, width, height, label, attempts=1, deadline_s=75.0
+            )
+            info = dict(cand)
+            info["fallback_center"] = True
+            info["finite_pixels"] = n_finite
+            info["attempts"] = attempts_log
+            log(f"template: selected {label} center/fov fallback (finite={n_finite})")
+            return data, info
         except Exception as e:
-            last = f"{type(e).__name__}: {e}"
-        time.sleep(2 + attempt * 2)
-    raise RuntimeError(f"无法获取 SDSS DR9 历史模板：{last}")
-
+            reason = f"{label} center/fov: {e}"
+            attempts_log.append(reason)
+            log(f"template: {reason}")
+    raise RuntimeError("无法获取可用历史模板（SDSS9/Pan-STARRS1/DSS2）：" + "；".join(attempts_log[-4:]))
 
 def wcs_center(wcs, width, height):
     try:
@@ -863,25 +974,125 @@ def cone_radius_deg(wcs, width, height, center_ra, center_dec):
         return max(0.02, min(15.0, max(width, height) * scale * 0.8))
 
 
-def fetch_gaia_dr4(center_ra, center_dec, radius_deg, session):
-    adql = f"""SELECT TOP {GAIA_TOP} source_id, ra, dec, phot_g_mean_mag
-FROM gaiadr4.gaia_source
+def _short_http_error(resp):
+    txt = re.sub(r"<style.*?</style>", " ", resp.text or "", flags=re.S)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return f"HTTP {resp.status_code}: {txt[:180]}"
+
+
+def _is_variable_flag(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v == 1
+    return str(v or "").strip().upper() in ("VARIABLE", "TRUE", "1", "V")
+
+
+def gaia_cache_get(cache, ra, dec, radius):
+    if not cache or not cache.get("worker_url") or not cache.get("secret"):
+        return None
+    try:
+        r = requests.get(
+            f"{cache['worker_url'].rstrip('/')}/api/verify/internal/gaia-cache",
+            params={"ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "radius": f"{radius:.5f}"},
+            headers={"X-Verify-Secret": cache["secret"], **UA},
+            timeout=(5, 20),
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("hit") and isinstance(data.get("stars"), list):
+                stars = []
+                for s in data["stars"]:
+                    try:
+                        stars.append(
+                            {
+                                "source_id": str(s.get("source_id")),
+                                "ra": float(s.get("ra")),
+                                "dec": float(s.get("dec")),
+                                "mag": float(s.get("mag")),
+                                "variable": bool(s.get("variable")),
+                            }
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                if stars:
+                    log(f"Gaia cache hit: {len(stars)} stars ({data.get('release') or 'cached'})")
+                    return {"stars": stars, "release": str(data.get("release") or "DR4")}
+    except Exception as e:
+        log(f"Gaia cache lookup skipped: {type(e).__name__}: {e}")
+    return None
+
+
+def gaia_cache_put(cache, release, ra, dec, radius, stars):
+    if not cache or not cache.get("worker_url") or not cache.get("secret") or not stars:
+        return
+    try:
+        payload = {
+            "release": release,
+            "ra": f"{ra:.6f}",
+            "dec": f"{dec:.6f}",
+            "radius": f"{radius:.5f}",
+            "stars": [
+                {
+                    "source_id": str(s["source_id"]),
+                    "ra": float(s["ra"]),
+                    "dec": float(s["dec"]),
+                    "mag": float(s["mag"]),
+                    "variable": bool(s.get("variable")),
+                }
+                for s in stars[:GAIA_TOP]
+            ],
+        }
+        r = requests.post(
+            f"{cache['worker_url'].rstrip('/')}/api/verify/internal/gaia-cache",
+            headers={"X-Verify-Secret": cache["secret"], **UA},
+            json=payload,
+            timeout=(5, 25),
+        )
+        if not r.ok:
+            log(f"Gaia cache save failed HTTP {r.status_code}")
+    except Exception as e:
+        log(f"Gaia cache save skipped: {type(e).__name__}: {e}")
+
+
+def fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=None):
+    """Gaia 锥形搜索：优先读 Worker KV 缓存；未命中时在 DR4 / DR3 间轮换并退避重试。
+
+    ESA Gaia TAP 的 503 多为匿名用户共享的同步查询队列（150 条）满，并非固定
+    IP 频率限制；因此并发任务尽量复用缓存，失败时交错尝试 DR4/DR3 并退避。
+    """
+    cached = gaia_cache_get(cache, center_ra, center_dec, radius_deg)
+    if cached:
+        return cached["stars"], cached["release"]
+
+    last = ""
+    max_attempts = 6
+    for attempt in range(max_attempts):
+        release, table = GAIA_RELEASES[attempt % len(GAIA_RELEASES)]
+        adql = f"""SELECT TOP {GAIA_TOP} source_id, ra, dec, phot_g_mean_mag, phot_variable_flag
+FROM {table}
 WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {center_ra:.6f}, {center_dec:.6f}, {radius_deg:.5f}))
 AND phot_g_mean_mag IS NOT NULL
 ORDER BY phot_g_mean_mag ASC"""
-    params = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql}
-    last = ""
-    for attempt in range(5):
+        params = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql}
         try:
-            r = session.get(GAIA_TAP, params=params, headers=UA, timeout=(20, 120))
+            r = session.get(GAIA_TAP, params=params, headers=UA, timeout=(15, 50))
             if r.status_code == 200:
-                payload = r.json()
+                try:
+                    payload = r.json()
+                except Exception:
+                    payload = {}
+                if payload.get("error") or payload.get("exception"):
+                    raise RuntimeError(str(payload.get("error") or payload.get("exception"))[:180])
                 rows = payload.get("data") or []
                 meta = payload.get("metadata") or []
                 names = [m.get("name") for m in meta]
+                if not names:
+                    names = ["source_id", "ra", "dec", "phot_g_mean_mag", "phot_variable_flag"]
                 out = []
                 for row in rows:
-                    d = dict(zip(names, row)) if names else dict(zip(["source_id", "ra", "dec", "phot_g_mean_mag"], row))
+                    d = dict(zip(names, row))
                     try:
                         out.append(
                             {
@@ -889,19 +1100,22 @@ ORDER BY phot_g_mean_mag ASC"""
                                 "ra": float(d.get("ra")),
                                 "dec": float(d.get("dec")),
                                 "mag": float(d.get("phot_g_mean_mag")),
+                                "variable": _is_variable_flag(d.get("phot_variable_flag")),
                             }
                         )
                     except (TypeError, ValueError):
                         continue
-                return out
-            last = f"HTTP {r.status_code}: {r.text[:160]}"
+                log(f"Gaia {release} returned {len(out)} stars (attempt {attempt + 1}/{max_attempts})")
+                gaia_cache_put(cache, release, center_ra, center_dec, radius_deg, out)
+                return out, release
+            last = f"{release} {_short_http_error(r)}"
         except Exception as e:
-            last = f"{type(e).__name__}: {e}"
-        sleep_s = min(20, 3 * (2 ** attempt))
-        log(f"Gaia DR4 attempt {attempt + 1} failed ({last}); retry in {sleep_s}s")
-        time.sleep(sleep_s)
-    raise RuntimeError(f"Gaia DR4 锥形搜索失败：{last}")
-
+            last = f"{release} {type(e).__name__}: {e}"
+        if attempt + 1 < max_attempts:
+            sleep_s = min(28.0, 5.0 + 4.0 * attempt) + random.uniform(0, 2.5)
+            log(f"Gaia attempt {attempt + 1} failed ({last[:200]}); switching release and retrying in {sleep_s:.1f}s")
+            time.sleep(sleep_s)
+    raise RuntimeError(f"Gaia DR4/DR3 锥形搜索失败：{last}")
 
 def nearest_gaia(ra, dec, stars):
     if not stars or ra is None or dec is None or not np.isfinite(ra) or not np.isfinite(dec):
@@ -1037,28 +1251,31 @@ def make_triplet(sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates, filename, 
         ref_disp, origin="lower", extent=extent, cmap="gray", vmin=rvmin, vmax=rvmax,
         interpolation="nearest", aspect="equal",
     )
+    # 差分图使用黑白灰度：白 = 正流量（新增亮源），黑 = 负残差，中灰 = 0
     axes[2].imshow(
-        S_sigma, origin="lower", extent=extent, cmap="RdBu_r", vmin=-8.0, vmax=8.0,
+        S_sigma, origin="lower", extent=extent, cmap="gray", vmin=-8.0, vmax=8.0,
         interpolation="nearest", aspect="equal",
     )
+    template_label = (meta.get("template") or {}).get("label") or "Survey"
     axes[0].set_title("Science (new observation)", color="#e8eefc", fontsize=12, pad=10)
-    axes[1].set_title(f"SDSS DR9 template ({band} band, CDS HiPS9)", color="#e8eefc", fontsize=12, pad=10)
-    axes[2].set_title("ZOGY difference S (sigma)", color="#e8eefc", fontsize=12, pad=10)
+    axes[1].set_title(f"{template_label} template ({band} band, CDS HiPS)", color="#e8eefc", fontsize=12, pad=10)
+    axes[2].set_title("ZOGY difference S (sigma, grayscale)", color="#e8eefc", fontsize=12, pad=10)
 
-    # Gaia DR4 已知星：青色圈，三幅图均标注
+    # Gaia 已知星：非变星青色圈，变星（phot_variable_flag=VARIABLE）紫色圈，三幅图均标注
     star_pts = gaia_pixel_coords(wcs, gaia_draw, h, w)
     circle_r = max(5.0, min(h, w) / 90.0)
     for ax in axes:
         for x, y, star in star_pts:
+            is_var = bool(star.get("variable"))
             ax.add_patch(
                 Circle(
                     (x, y),
-                    radius=circle_r,
+                    radius=circle_r * (1.18 if is_var else 1.0),
                     fill=False,
-                    edgecolor="#39e7ff",
-                    linewidth=0.85,
-                    alpha=0.82,
-                    zorder=5,
+                    edgecolor="#c77dff" if is_var else "#39e7ff",
+                    linewidth=1.35 if is_var else 0.85,
+                    alpha=0.92 if is_var else 0.82,
+                    zorder=5.2 if is_var else 5,
                 )
             )
     # ZOGY 差分候选：黄色圈 + 标注
@@ -1066,28 +1283,30 @@ def make_triplet(sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates, filename, 
         x, y = c["x"], c["y"]
         axes[2].add_patch(
             Circle(
-                (x, y), radius=circle_r * 1.35, fill=False, edgecolor="#ffd84d",
-                linewidth=1.3, zorder=6,
+                (x, y), radius=circle_r * 1.45, fill=False, edgecolor="#ffd84d",
+                linewidth=1.35, zorder=6,
             )
         )
         axes[2].annotate(
             f"S={c['snr']:.1f}",
             xy=(x, y),
-            xytext=(x + circle_r * 1.6, y + circle_r * 1.6),
+            xytext=(x + circle_r * 1.7, y + circle_r * 1.7),
             color="#ffe98a",
             fontsize=8,
             zorder=7,
         )
+    gaia_release = meta.get("gaia_source") or "DR4"
+    var_count = meta.get("gaia_variable_count", 0)
     fig.suptitle(
         f"{filename}  |  {meta['center']['ra']:.5f}, {meta['center']['dec']:+.5f}  |  "
-        f"Gaia DR4 known stars: {meta['gaia_count']} (cyan circles)  |  "
-        f"ZOGY >5 sigma candidates: {len(candidates)} (yellow)",
-        color="#ffffff", fontsize=13, y=0.975,
+        f"Gaia {gaia_release} stars: {meta['gaia_count']} (cyan)  |  "
+        f"variable: {var_count} (purple)  |  ZOGY >5σ: {len(candidates)} (yellow)",
+        color="#ffffff", fontsize=12.5, y=0.975,
     )
     fig.text(
         0.5, 0.025,
-        "Science: uploaded frame  |  Template: SDSS DR9 via CDS HiPS2FITS (resampled to image WCS)  |  "
-        "ZOGY: red = positive flux (new source), blue = negative residual; scale -8 to +8 sigma",
+        f"Science: uploaded frame  |  Template: {template_label} via CDS HiPS2FITS (resampled to image WCS)  |  "
+        "ZOGY S: grayscale, white = positive flux, black = negative residual; scale -8 to +8 sigma",
         ha="center", color="#a9badb", fontsize=9.5,
     )
     fig.subplots_adjust(left=0.01, right=0.99, top=0.90, bottom=0.075, wspace=0.025)
@@ -1099,8 +1318,43 @@ def make_triplet(sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates, filename, 
     plt.close(fig)
     return buf.getvalue()
 
+def fits_with_wcs_bytes(data, wcs, extra=None):
+    """把工作网格上的图像写成带 WCS 的 32-bit float FITS（PrimaryHDU）。"""
+    arr = np.asarray(data, dtype=np.float32)
+    hdr = wcs.to_header(relax=True) if wcs is not None else fits.Header()
+    if "CTYPE1" not in hdr or "CTYPE2" not in hdr:
+        cd = np.asarray(wcs.pixel_scale_matrix, dtype=float)
+        hdr["WCSAXES"] = 2
+        hdr["CTYPE1"] = "RA---TAN"
+        hdr["CTYPE2"] = "DEC--TAN"
+        hdr["CUNIT1"] = "deg"
+        hdr["CUNIT2"] = "deg"
+        hdr["CRVAL1"] = float(wcs.wcs.crval[0])
+        hdr["CRVAL2"] = float(wcs.wcs.crval[1])
+        hdr["CRPIX1"] = float(wcs.wcs.crpix[0])
+        hdr["CRPIX2"] = float(wcs.wcs.crpix[1])
+        hdr["CD1_1"] = float(cd[0, 0])
+        hdr["CD1_2"] = float(cd[0, 1])
+        hdr["CD2_1"] = float(cd[1, 0])
+        hdr["CD2_2"] = float(cd[1, 1])
+    if "RADESYS" not in hdr and "RADECSYS" not in hdr:
+        hdr["RADESYS"] = "ICRS"
+    hdr["EQUINOX"] = 2000.0
+    for k, v in (extra or {}).items():
+        if v is None or v == "":
+            continue
+        if isinstance(v, str):
+            v = re.sub(r"[^\x20-\x7e]", "_", v)[:68]
+            if not v.strip():
+                continue
+        hdr[k] = v
+    hdu = fits.PrimaryHDU(data=arr, header=hdr)
+    buf = io.BytesIO()
+    hdu.writeto(buf, output_verify="silentfix", checksum=False)
+    return buf.getvalue()
 
-def process_file(path, job, session=None):
+
+def process_file(path, job, session=None, cache=None):
     session = session or requests.Session()
     notes = []
     data, wcs, header, load_notes = load_science_frame(path, job)
@@ -1122,12 +1376,16 @@ def process_file(path, job, session=None):
     center_ra, center_dec = wcs_center(wcs, w, h)
     log(f"science center RA={center_ra:.5f} Dec={center_dec:+.5f}, PSF sigma={sigma_s:.2f}px")
 
-    ref_raw, hips_params, fallback_center = fetch_sdss9(wcs, w, h, band, session)
-    if fallback_center:
-        notes.append("SDSS9 模板使用中心/视场后备接口（可能与科学帧存在旋转差异）")
+    ref_raw, tpl_info = fetch_template(wcs, w, h, band, session)
+    tpl_label = tpl_info["label"]
+    notes.append(f"历史模板：{tpl_label}")
+    if tpl_info.get("attempts"):
+        notes.append("模板级联跳过：" + "；".join(a.split(":")[0] for a in tpl_info["attempts"][-3:]))
+    if tpl_info.get("fallback_center"):
+        notes.append(f"{tpl_label} 模板使用中心/视场后备接口（可能与科学帧存在旋转差异）")
     ref_bg, ref_sigma, ref_med = subtract_background(ref_raw)
     sigma_r = estimate_psf_sigma(ref_bg)
-    log(f"SDSS9 template fetched, PSF sigma={sigma_r:.2f}px")
+    log(f"{tpl_label} template fetched, PSF sigma={sigma_r:.2f}px")
 
     dx, dy, votes = refine_shift(sci_bg, ref_bg)
     if dx or dy:
@@ -1135,22 +1393,25 @@ def process_file(path, job, session=None):
     log(f"alignment shift dx={dx:.2f} dy={dy:.2f} (votes={votes})")
 
     flux_ratio = estimate_flux_ratio(sci_bg, ref_bg, sigma_s, sigma_r)
-    log(f"flux ratio science/SDSS9 = {flux_ratio:.4g}")
+    log(f"flux ratio science/{tpl_label} = {flux_ratio:.4g}")
     D, S_sigma = zogy_difference(sci_bg, ref_bg, sigma_s, sigma_r, flux_ratio)
 
     radius_deg = cone_radius_deg(wcs, w, h, center_ra, center_dec)
-    log(f"Gaia DR4 cone search radius={radius_deg:.4f} deg")
-    gaia_all = fetch_gaia_dr4(center_ra, center_dec, radius_deg, session)
-    log(f"Gaia DR4 stars returned: {len(gaia_all)}")
-    gaia_draw = sorted(gaia_all, key=lambda s: s["mag"])[:260]
+    log(f"Gaia cone search radius={radius_deg:.4f} deg (DR4/DR3 with cache)")
+    gaia_all, gaia_release = fetch_gaia_stars(center_ra, center_dec, radius_deg, session, cache=cache)
+    log(f"Gaia {gaia_release} stars returned: {len(gaia_all)}")
+    gaia_draw = sorted(gaia_all, key=lambda s: (0 if s.get("variable") else 1, s["mag"]))[:280]
+    gaia_var_count = sum(1 for s in gaia_all if s.get("variable"))
+    gaia_var_drawn = sum(1 for s in gaia_draw if s.get("variable"))
     candidates = find_candidates(S_sigma, wcs, gaia_all, max_out=10)
-    log(f"ZOGY candidates >5 sigma: {len(candidates)}")
+    log(f"ZOGY candidates >5 sigma: {len(candidates)}, variables: {gaia_var_count}")
 
     scale_arcsec = math.sqrt(abs(float(np.linalg.det(wcs.pixel_scale_matrix)))) * 3600.0
+    filename = job.get("filename") or Path(path).name
     meta = {
-        "pipeline": "cascn-online-verify/1.0",
+        "pipeline": "cascn-online-verify/1.2",
         "processed_at": datetime.now(timezone.utc).isoformat(),
-        "filename": job.get("filename") or Path(path).name,
+        "filename": filename,
         "band": band,
         "shape": [int(h), int(w)],
         "downsample_factor": int(factor),
@@ -1158,26 +1419,70 @@ def process_file(path, job, session=None):
         "center": {"ra": round(center_ra, 6), "dec": round(center_dec, 6)},
         "fwhm": {
             "science_px": round(sigma_s, 3),
+            "template_px": round(sigma_r, 3),
             "sdss_px": round(sigma_r, 3),
             "science_arcsec": round(sigma_s * 2.3548 * scale_arcsec, 3),
         },
         "shift": {"dx": round(dx, 2), "dy": round(dy, 2), "votes": int(votes)},
         "flux_ratio": float(flux_ratio),
+        "template": {
+            "survey": tpl_info.get("survey") or "",
+            "label": tpl_label,
+            "band": tpl_info.get("band") or "",
+            "hips": tpl_info.get("hips") or "",
+            "fallback_center": bool(tpl_info.get("fallback_center")),
+        },
+        "gaia_source": gaia_release,
         "gaia_count": len(gaia_all),
         "gaia_drawn": len(gaia_draw),
+        "gaia_variable_count": gaia_var_count,
+        "gaia_variable_drawn": gaia_var_drawn,
         "gaia_radius_deg": round(radius_deg, 5),
         "gaia_stars": gaia_draw[:80],
         "candidates": candidates,
         "notes": notes,
-        "hips_source": "CDS/P/SDSS9/" + band,
-        "hips_fallback_center": bool(fallback_center),
+        "hips_source": tpl_info.get("hips") or "",
+        "hips_fallback_center": bool(tpl_info.get("fallback_center")),
     }
     png_bytes = make_triplet(
         sci_bg, ref_bg, S_sigma, wcs, gaia_draw, candidates,
-        meta["filename"], band, meta,
+        filename, band, meta,
     )
-    return png_bytes, meta
 
+    base_extra = {
+        "FILTER": band,
+        "TEMPLATE": tpl_label,
+        "SURVEY": tpl_info.get("survey") or "",
+        "HIPS": tpl_info.get("hips") or "",
+        "FLUXRAT": float(flux_ratio),
+        "PSFSIGS": round(float(sigma_s), 4),
+        "PSFSIGR": round(float(sigma_r), 4),
+        "ALIGNDX": round(float(dx), 4),
+        "ALIGNDY": round(float(dy), 4),
+        "ORIGFILE": os.path.basename(str(filename)),
+    }
+    products = {
+        "science": fits_with_wcs_bytes(
+            sci_bg, wcs, {**base_extra, "PROCTYPE": "SCIENCE", "BUNIT": "ADU"}
+        ),
+        "template": fits_with_wcs_bytes(
+            ref_bg, wcs, {**base_extra, "PROCTYPE": "TEMPLATE", "BUNIT": "ADU"}
+        ),
+        "difference": fits_with_wcs_bytes(
+            S_sigma, wcs,
+            {
+                **base_extra,
+                "PROCTYPE": "DIFFERENCE",
+                "BUNIT": "sigma",
+                "ZOGY": True,
+                "COMMENT": "ZOGY S_sigma difference: white/positive = new flux; dark/negative = residual",
+            },
+        ),
+    }
+    log(
+        "FITS products: " + ", ".join(f"{k}={len(v)} bytes" for k, v in products.items())
+    )
+    return png_bytes, meta, products
 
 def trim_meta(meta):
     out = json.loads(json.dumps(meta, ensure_ascii=False))
@@ -1221,19 +1526,25 @@ def report_fail(worker_url, check_id, secret, message):
         log(f"failed to report failure: {e}")
 
 
-def report_result(worker_url, check_id, secret, png_bytes, meta):
+def report_result(worker_url, check_id, secret, png_bytes, meta, products):
     last = ""
     for attempt in range(3):
         try:
+            files = {
+                "image": ("triplet.png", png_bytes, "image/png"),
+                "science_fits": ("science.fits", products["science"], "application/fits"),
+                "template_fits": ("template.fits", products["template"], "application/fits"),
+                "difference_fits": ("difference.fits", products["difference"], "application/fits"),
+            }
             r = requests.post(
                 f"{worker_url}/api/verify/internal/result/{check_id}",
                 headers={"X-Verify-Secret": secret, **UA},
-                files={"image": ("triplet.png", png_bytes, "image/png")},
+                files=files,
                 data={"meta": json.dumps(meta, ensure_ascii=False)},
-                timeout=(30, 120),
+                timeout=(30, 240),
             )
             if r.ok:
-                log(f"result uploaded: HTTP {r.status_code}")
+                log(f"result uploaded: HTTP {r.status_code} ({len(png_bytes)} PNG + 3 FITS)")
                 return
             if r.status_code in (400, 403, 404, 409):
                 raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
@@ -1242,7 +1553,6 @@ def report_result(worker_url, check_id, secret, png_bytes, meta):
             last = f"{type(e).__name__}: {e}"
         time.sleep(3 + 3 * attempt)
     raise RuntimeError(f"回传查验结果失败：{last}")
-
 
 def main():
     parser = argparse.ArgumentParser(description="CASCN online verification pipeline")
@@ -1284,9 +1594,12 @@ def main():
             local_path = workdir / f"check_{check_id}_{safe_name}"
             download_job_file(job, str(local_path))
             session = requests.Session()
-            png_bytes, meta = process_file(str(local_path), job, session=session)
+            cache = {"worker_url": worker, "secret": args.secret}
+            png_bytes, meta, products = process_file(
+                str(local_path), job, session=session, cache=cache
+            )
             meta = trim_meta(meta)
-            report_result(worker, check_id, args.secret, png_bytes, meta)
+            report_result(worker, check_id, args.secret, png_bytes, meta, products)
             log("done")
             return 0
         except Exception as e:
@@ -1311,14 +1624,19 @@ def main():
         "dec": args.dec,
         "note": args.note,
     }
-    png_bytes, meta = process_file(args.input, job, session=session)
+    png_bytes, meta, products = process_file(args.input, job, session=session)
     out_dir = Path(args.output_dir or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "triplet.png").write_bytes(png_bytes)
     (out_dir / "meta.json").write_text(
         json.dumps(trim_meta(meta), ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    log(f"saved {out_dir / 'triplet.png'} ({len(png_bytes)} bytes) and meta.json")
+    for kind, blob in products.items():
+        (out_dir / f"{kind}.fits").write_bytes(blob)
+    log(
+        f"saved {out_dir / 'triplet.png'} ({len(png_bytes)} bytes), meta.json, "
+        + ", ".join(f"{k}.fits ({len(v)} bytes)" for k, v in products.items())
+    )
     return 0
 
 

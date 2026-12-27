@@ -688,3 +688,15 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
   .verify-actions .btn { flex: 1 1 100%; }
   .verify-image-wrap { margin-left: -2px; margin-right: -2px; }
 }
+
+.verify-products {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.verify-products .btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}

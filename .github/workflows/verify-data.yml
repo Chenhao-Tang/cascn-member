@@ -58,11 +58,12 @@ jobs:
           done
           ls -lh
 
-      - name: Run offline WCS + SDSS9 align + ZOGY + Gaia DR4 verification
+      - name: Run offline WCS + survey templates + ZOGY + Gaia DR4/DR3 verification
         env:
           VERIFY_WORKER_URL: ${{ vars.VERIFY_WORKER_URL || 'https://member.cascn.us.ci' }}
           VERIFY_SHARED_SECRET: ${{ secrets.VERIFY_SHARED_SECRET }}
           ASTROMETRY_INDEX_DIR: /home/runner/astrometry-index
           ASTROMETRY_TIMEOUT: "180"
+          PYTHONUNBUFFERED: "1"
         run: |
           python pipeline/verify_data.py --check-id "${{ inputs.check_id }}"

@@ -2516,21 +2516,17 @@ function filenameFromUploadKey(key) {
 async function purgeChecksForUpload(env, rec) {
   const cfg = getB2Config(env);
   const { results } = await env.DB.prepare(
-    "SELECT id, result_key FROM data_checks WHERE upload_id = ? OR object_key = ?"
+    "SELECT id, result_key, result_products FROM data_checks WHERE upload_id = ? OR object_key = ?"
   )
     .bind(rec.id, rec.object_key)
     .all();
   for (const c of results || []) {
-    if (c.result_key && cfg) {
-      try {
-        await b2PurgeKey(cfg, c.result_key);
-      } catch (e) {
-        console.error("purge check image failed", c.id, e && e.message ? e.message : e);
-      }
-    }
+    await purgeCheckAssets(cfg, c);
     await env.DB.prepare("DELETE FROM data_checks WHERE id = ?").bind(c.id).run();
   }
 }
+
+const VERIFY_PRODUCT_KINDS = ["science", "template", "difference"];
 
 function parseCheckMeta(raw) {
   try {
@@ -2541,12 +2537,124 @@ function parseCheckMeta(raw) {
   }
 }
 
+function parseCheckProducts(raw) {
+  let obj = {};
+  try {
+    obj = JSON.parse(raw || "{}");
+  } catch {
+    obj = {};
+  }
+  const out = {};
+  if (obj && typeof obj === "object") {
+    for (const kind of VERIFY_PRODUCT_KINDS) {
+      if (typeof obj[kind] === "string" && obj[kind]) out[kind] = obj[kind];
+    }
+  }
+  return out;
+}
+
+function checkAssetKeys(rec) {
+  const keys = [];
+  if (rec && rec.result_key) keys.push(rec.result_key);
+  const products = parseCheckProducts(rec && rec.result_products);
+  for (const kind of VERIFY_PRODUCT_KINDS) {
+    if (products[kind]) keys.push(products[kind]);
+  }
+  return [...new Set(keys)];
+}
+
+async function purgeCheckAssets(cfg, rec) {
+  if (!cfg || !rec) return;
+  for (const key of checkAssetKeys(rec)) {
+    try {
+      await b2PurgeKey(cfg, key);
+    } catch (e) {
+      console.error("purge check asset failed", rec.id, key, e && e.message ? e.message : e);
+    }
+  }
+}
+
 async function handleVerifyInternal(request, env, url) {
   const path = url.pathname;
   if (!env.VERIFY_SHARED_SECRET) {
     return bad("在线查验处理密钥未配置", 503, "verify_not_configured");
   }
   if (!verifySecretOk(request, env)) return bad("无权访问内部查验接口", 403, "forbidden");
+
+  if (path === "/api/verify/internal/gaia-cache") {
+    if (!env.UPLOADS) return bad("缓存服务未配置", 503, "cache_not_configured");
+    const cacheKeyFromParams = (raRaw, decRaw, radRaw) => {
+      const ra = Number(raRaw);
+      const dec = Number(decRaw);
+      const radius = Number(radRaw);
+      if (![ra, dec, radius].every(Number.isFinite)) return null;
+      if (radius <= 0 || radius > 15) return null;
+      return `gaia:v2:${ra.toFixed(2)}:${dec.toFixed(2)}:${radius.toFixed(2)}`;
+    };
+    if (request.method === "GET") {
+      const key = cacheKeyFromParams(
+        url.searchParams.get("ra"),
+        url.searchParams.get("dec"),
+        url.searchParams.get("radius")
+      );
+      if (!key) return bad("缓存查询参数无效");
+      let cached = null;
+      try {
+        cached = await env.UPLOADS.get(key, "json");
+      } catch {
+        cached = null;
+      }
+      if (cached && Array.isArray(cached.stars) && cached.stars.length) {
+        return json({
+          ok: true,
+          hit: true,
+          release: cleanStr(cached.release || "DR4", 8),
+          stars: cached.stars,
+        });
+      }
+      return json({ ok: true, hit: false });
+    }
+    if (request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return bad("缓存写入格式错误");
+      }
+      const key = cacheKeyFromParams(body?.ra, body?.dec, body?.radius);
+      if (!key) return bad("缓存写入参数无效");
+      const release = String(body?.release || "DR4").toUpperCase() === "DR3" ? "DR3" : "DR4";
+      const rawStars = Array.isArray(body?.stars) ? body.stars : null;
+      if (!rawStars || !rawStars.length || rawStars.length > 5000) {
+        return bad("Gaia 星表为空或超出缓存上限");
+      }
+      const stars = [];
+      for (const s of rawStars) {
+        const ra = Number(s?.ra);
+        const dec = Number(s?.dec);
+        const mag = Number(s?.mag);
+        if (!Number.isFinite(ra) || !Number.isFinite(dec) || !Number.isFinite(mag)) continue;
+        stars.push({
+          source_id: cleanStr(s?.source_id, 40),
+          ra,
+          dec,
+          mag,
+          variable: !!s?.variable,
+        });
+      }
+      if (!stars.length) return bad("没有有效的 Gaia 星记录");
+      try {
+        await env.UPLOADS.put(key, JSON.stringify({ release, stars }), {
+          expirationTtl: 60 * 60 * 24 * 30,
+        });
+      } catch (e) {
+        console.error("gaia cache put failed", e && e.message ? e.message : e);
+        return bad("写入 Gaia 缓存失败", 502, "cache_error");
+      }
+      return json({ ok: true, saved: true, count: stars.length, release });
+    }
+    return bad("方法不允许", 405, "method_not_allowed");
+  }
 
   const jm = path.match(/^\/api\/verify\/internal\/job\/(\d+)$/);
   if (jm) {
@@ -2612,6 +2720,25 @@ async function handleVerifyInternal(request, env, url) {
     if (imgBuf.length < 100 || imgBuf.length > 25 * 1024 * 1024) {
       return bad("三联图大小无效");
     }
+    const productForms = {
+      science: form.get("science_fits"),
+      template: form.get("template_fits"),
+      difference: form.get("difference_fits"),
+    };
+    const productBufs = {};
+    for (const kind of VERIFY_PRODUCT_KINDS) {
+      const f = productForms[kind];
+      if (!f || typeof f === "string" || typeof f.arrayBuffer !== "function") {
+        return bad(`缺少 FITS 产物：${kind}`);
+      }
+      const buf = new Uint8Array(await f.arrayBuffer());
+      if (buf.length < 2880 || buf.length > 30 * 1024 * 1024) {
+        return bad(`FITS 产物大小无效：${kind}`);
+      }
+      const magic = new TextDecoder().decode(buf.slice(0, 6));
+      if (magic !== "SIMPLE") return bad(`FITS 产物格式无效：${kind}`);
+      productBufs[kind] = buf;
+    }
     let metaRaw = String(form.get("meta") || "{}");
     let meta;
     try {
@@ -2620,20 +2747,51 @@ async function handleVerifyInternal(request, env, url) {
       return bad("查验结果元数据格式错误");
     }
     metaRaw = JSON.stringify(meta).slice(0, 60000);
-    const key = `verify/check-${id}-${Date.now().toString(36)}.png`;
+    const ts = Date.now().toString(36);
+    const key = `verify/check-${id}-${ts}.png`;
+    const productKeys = {
+      science: `verify/check-${id}-${ts}-science.fits`,
+      template: `verify/check-${id}-${ts}-template.fits`,
+      difference: `verify/check-${id}-${ts}-difference.fits`,
+    };
+    const uploadedKeys = [];
     try {
       await b2PutBuffer(cfg, key, imgBuf, "image/png");
-      if (check.result_key && check.result_key !== key) await b2PurgeKey(cfg, check.result_key);
+      uploadedKeys.push(key);
+      for (const kind of VERIFY_PRODUCT_KINDS) {
+        await b2PutBuffer(cfg, productKeys[kind], productBufs[kind], "application/fits");
+        uploadedKeys.push(productKeys[kind]);
+      }
     } catch (e) {
-      console.error("save check image failed", e && e.message ? e.message : e);
-      return bad("保存三联图失败", 502, "storage_error");
+      console.error("save check result files failed", e && e.message ? e.message : e);
+      for (const k of uploadedKeys) {
+        try {
+          await b2PurgeKey(cfg, k);
+        } catch {
+          /* ignore cleanup failure */
+        }
+      }
+      return bad("保存查验结果文件失败", 502, "storage_error");
     }
+    const oldKeys = checkAssetKeys(check);
     await env.DB.prepare(
-      "UPDATE data_checks SET status = 'ready', result_key = ?, result_meta = ?, finished_at = ?, error = '' WHERE id = ?"
+      `UPDATE data_checks
+          SET status = 'ready', result_key = ?, result_products = ?, result_meta = ?,
+              finished_at = ?, error = ''
+        WHERE id = ?`
     )
-      .bind(key, metaRaw, new Date().toISOString(), id)
+      .bind(key, JSON.stringify(productKeys), metaRaw, new Date().toISOString(), id)
       .run();
-    return json({ ok: true, key });
+    for (const oldKey of oldKeys) {
+      if (!uploadedKeys.includes(oldKey)) {
+        try {
+          await b2PurgeKey(cfg, oldKey);
+        } catch (e) {
+          console.error("purge old check asset failed", oldKey, e && e.message ? e.message : e);
+        }
+      }
+    }
+    return json({ ok: true, key, products: productKeys });
   }
 
   const fm = path.match(/^\/api\/verify\/internal\/fail\/(\d+)$/);
@@ -2676,7 +2834,14 @@ async function handleVerify(request, env, user, path, url) {
          LEFT JOIN users ru ON ru.id = c.reviewed_by
         ORDER BY c.id DESC LIMIT 200`
     ).all();
-    const checks = (results || []).map((c) => ({
+    const checks = (results || []).map((c) => {
+      const productKeys = parseCheckProducts(c.result_products);
+      const v = encodeURIComponent(c.finished_at || c.updated_at || c.id);
+      const products = {};
+      for (const kind of VERIFY_PRODUCT_KINDS) {
+        products[kind] = productKeys[kind] ? `/api/verify/${c.id}/product/${kind}?v=${v}` : "";
+      }
+      return {
       id: c.id,
       upload_id: c.upload_id,
       object_key: c.object_key,
@@ -2697,6 +2862,8 @@ async function handleVerify(request, env, user, path, url) {
       image_url: c.result_key
         ? `/api/verify/${c.id}/image?v=${encodeURIComponent(c.finished_at || c.updated_at || c.id)}`
         : "",
+      has_products: VERIFY_PRODUCT_KINDS.every((k) => !!productKeys[k]),
+      products,
       created_at: c.created_at,
       started_at: c.started_at,
       finished_at: c.finished_at,
@@ -2706,7 +2873,8 @@ async function handleVerify(request, env, user, path, url) {
       reviewed_at: c.reviewed_at,
       review_note: c.review_note,
       report_request_id: c.report_request_id,
-    }));
+      };
+    });
     return json({ ok: true, checks });
   }
 
@@ -2810,6 +2978,33 @@ async function handleVerify(request, env, user, path, url) {
     return new Response(upstream.body, { status: 200, headers });
   }
 
+  const prodMatch = path.match(/^\/api\/verify\/(\d+)\/product\/(science|template|difference)$/);
+  if (prodMatch) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const check = await env.DB.prepare("SELECT * FROM data_checks WHERE id = ?")
+      .bind(Number(prodMatch[1]))
+      .first();
+    if (!check) return bad("查验任务不存在", 404, "not_found");
+    const kind = prodMatch[2];
+    const productKey = parseCheckProducts(check.result_products)[kind];
+    if (!productKey) return bad("该任务暂无对应的 FITS 产物", 404, "no_product");
+    const cfg = getB2Config(env);
+    if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+    const aws = b2Aws(cfg);
+    let upstream;
+    try {
+      upstream = await aws.fetch(b2ObjectUrl(cfg, productKey), { method: "GET" });
+    } catch (e) {
+      return bad("读取 FITS 产物失败", 502, "storage_error");
+    }
+    if (!upstream.ok) return bad("读取 FITS 产物失败", 502, "storage_error");
+    const headers = new Headers();
+    headers.set("Content-Type", "application/fits");
+    headers.set("Cache-Control", "private, no-store");
+    headers.set("Content-Disposition", `attachment; filename="check-${check.id}-${kind}.fits"`);
+    return new Response(upstream.body, { status: 200, headers });
+  }
+
   const retryMatch = path.match(/^\/api\/verify\/(\d+)\/retry$/);
   if (retryMatch) {
     if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
@@ -2819,8 +3014,16 @@ async function handleVerify(request, env, user, path, url) {
     if (["cleared", "flagged"].includes(check.status)) {
       return bad("该数据已完成审核，不能重新查验", 400, "already_reviewed");
     }
+    const cfg = getB2Config(env);
+    if (checkAssetKeys(check).length) {
+      if (!cfg) return bad("对象存储服务未配置", 503, "storage_not_configured");
+      await purgeCheckAssets(cfg, check);
+    }
     await env.DB.prepare(
-      "UPDATE data_checks SET status = 'queued', error = '', started_at = NULL, finished_at = NULL WHERE id = ?"
+      `UPDATE data_checks
+          SET status = 'queued', error = '', started_at = NULL, finished_at = NULL,
+              result_key = NULL, result_products = '{}'
+        WHERE id = ?`
     )
       .bind(id)
       .run();
@@ -2859,7 +3062,7 @@ async function handleVerify(request, env, user, path, url) {
     if (decision === "no_target") {
       try {
         await b2PurgeKey(cfg, check.object_key);
-        if (check.result_key) await b2PurgeKey(cfg, check.result_key);
+        await purgeCheckAssets(cfg, check);
       } catch (e) {
         console.error("purge reviewed data failed", e && e.message ? e.message : e);
         return bad("删除云端数据失败，请稍后重试", 502, "storage_error");
@@ -2873,7 +3076,7 @@ async function handleVerify(request, env, user, path, url) {
           "UPDATE requests SET status = 'rejected', decision_note = ?, decided_at = ? WHERE kind = 'keep_upload' AND ref_id = ? AND status = 'pending'"
         ).bind("在线查验未发现可疑目标，数据已自动删除", now, check.upload_id || 0),
         env.DB.prepare(
-          "UPDATE data_checks SET status = 'cleared', result_key = NULL, reviewed_by = ?, reviewed_at = ?, review_note = ? WHERE id = ?"
+          "UPDATE data_checks SET status = 'cleared', result_key = NULL, result_products = '{}', reviewed_by = ?, reviewed_at = ?, review_note = ? WHERE id = ?"
         ).bind(user.id, now, note, id),
       ]);
       return json({ ok: true, status: "cleared", message: "已标记为不包含可疑目标，数据已自动删除" });

@@ -1220,16 +1220,23 @@ function scheduleVerifyPolling() {
 function verifyMetaSummary(c) {
   const meta = c.result_meta || {};
   const parts = [];
-  if (meta.band) parts.push(`SDSS9 模板：${esc(meta.band)} 波段`);
+  const tpl = meta.template || {};
+  if (tpl.label) parts.push(`模板：${esc(tpl.label)}`);
+  else if (meta.hips_source) parts.push(`模板：${esc(meta.hips_source)}`);
   if (meta.shape && meta.shape.length === 2) parts.push(`尺寸 ${meta.shape[1]}×${meta.shape[0]}`);
   if (meta.fwhm) {
     const a = meta.fwhm.science_px;
-    const b = meta.fwhm.sdss_px;
+    const b = meta.fwhm.template_px !== undefined ? meta.fwhm.template_px : meta.fwhm.sdss_px;
     parts.push(`FWHM 科学 ${a !== undefined ? Number(a).toFixed(2) : "—"} px / 模板 ${b !== undefined ? Number(b).toFixed(2) : "—"} px`);
   }
   if (meta.shift) parts.push(`对齐偏移 dx=${Number(meta.shift.dx || 0).toFixed(2)} dy=${Number(meta.shift.dy || 0).toFixed(2)} px`);
   if (meta.flux_ratio !== undefined && meta.flux_ratio !== null) parts.push(`流量比 ${Number(meta.flux_ratio).toFixed(3)}`);
-  if (meta.gaia_count !== undefined) parts.push(`Gaia DR4 已知星 ${Number(meta.gaia_count)} 颗`);
+  if (meta.gaia_count !== undefined) {
+    const src = meta.gaia_source || "DR4";
+    let g = `Gaia ${esc(src)} 已知星 ${Number(meta.gaia_count)} 颗`;
+    if (meta.gaia_variable_count !== undefined) g += `（变星 ${Number(meta.gaia_variable_count)} 颗，紫圈）`;
+    parts.push(g);
+  }
   if (Array.isArray(meta.candidates)) parts.push(`差分候选 ${meta.candidates.length} 个${meta.candidates[0] && meta.candidates[0].snr ? `（最高 ${Number(meta.candidates[0].snr).toFixed(1)}σ）` : ""}`);
   return parts;
 }
@@ -1240,11 +1247,23 @@ function verifyCard(c) {
     ? `${esc(c.owner_name || c.owner_username)} (@${esc(c.owner_username || "")})`
     : "未知上传者";
   const summary = verifyMetaSummary(c).map((x) => `<span>${x}</span>`).join("");
-  const canRetry = ["queued", "processing", "failed"].includes(c.status);
+  const canRetry = ["queued", "processing", "failed", "ready"].includes(c.status);
+  const retryLabel = c.status === "failed" ? "重试" : c.status === "ready" ? "重新查验" : "重新提交云端处理";
   const showImage = c.has_image && c.image_url && ["ready", "flagged"].includes(c.status);
+  const p = c.products || {};
+  const hasProducts = !!(p.science && p.template && p.difference);
   let body = "";
   if (showImage) {
-    body += `<div class="verify-image-wrap"><a href="${esc(c.image_url)}" target="_blank" rel="noopener" title="点击查看原图"><img class="verify-triplet" src="${esc(c.image_url)}" loading="lazy" alt="科学图 / SDSS9 模板 / ZOGY 差分三联图" /></a></div>`;
+    body += `<div class="verify-image-wrap"><a href="${esc(c.image_url)}" target="_blank" rel="noopener" title="点击查看原图"><img class="verify-triplet" src="${esc(c.image_url)}" loading="lazy" alt="科学图 / 巡天模板 / ZOGY 差分三联图" /></a></div>`;
+    if (hasProducts) {
+      body += `<div class="verify-products">
+        <a class="btn btn-small" href="${esc(p.science)}" download>下载科学图 FITS（带 WCS）</a>
+        <a class="btn btn-small" href="${esc(p.template)}" download>下载模板图 FITS（带 WCS）</a>
+        <a class="btn btn-small" href="${esc(p.difference)}" download>下载差分图 FITS（带 WCS）</a>
+      </div>`;
+    } else if (c.status === "ready") {
+      body += `<p class="hint">该提交暂无 FITS 产物（由旧版流水线生成），点击下方「重新查验」可生成带 WCS 的科学图、模板图与差分图。</p>`;
+    }
   }
   if (c.status === "ready") {
     body += `<div class="verify-actions">
@@ -1252,15 +1271,15 @@ function verifyCard(c) {
       <button class="btn btn-small btn-danger" type="button" data-verify-review="no_target" data-verify-id="${c.id}">这份数据不包含可疑目标</button>
       <button class="btn btn-small btn-primary" type="button" data-verify-review="suspicious" data-verify-id="${c.id}">这是可疑目标</button>
     </div>
-    <p class="hint">选择「不包含可疑目标」将自动删除桶内原始数据与三联图；选择「这是可疑目标」将保留数据并上报超级管理员。</p>`;
+    <p class="hint">选择「不包含可疑目标」将自动删除桶内原始数据、三联图与全部 FITS 产物；选择「这是可疑目标」将保留数据与产物并上报超级管理员。</p>`;
   } else if (c.status === "queued" || c.status === "processing") {
-    body += `<p class="hint">${c.status === "processing" ? "正在下载数据并生成 SDSS9 模板、对齐与 ZOGY 差分，请稍候（约 1–3 分钟）…" : "已进入云端查验队列，等待处理…"}</p>`;
+    body += `<p class="hint">${c.status === "processing" ? "正在下载数据、匹配 SDSS / Pan-STARRS / DSS 模板、对齐与 ZOGY 差分并标注 Gaia 已知星/变星，请稍候（约 1–4 分钟）…" : "已进入云端查验队列，等待处理…"}</p>`;
   } else if (c.status === "failed") {
     body += `<p class="hint err">处理失败：${esc(c.error || "未知错误")}</p>`;
   } else if (c.status === "cleared") {
-    body += `<p class="hint ok">已确认不包含可疑目标，原数据已自动删除。</p>`;
+    body += `<p class="hint ok">已确认不包含可疑目标，原数据与产物已自动删除。</p>`;
   } else if (c.status === "flagged") {
-    body += `<p class="hint">已标记为可疑目标，数据已保留并上报超级管理员（请示 #${esc(c.report_request_id || "—")}）。</p>`;
+    body += `<p class="hint">已标记为可疑目标，数据与产物已保留并上报超级管理员（请示 #${esc(c.report_request_id || "—")}）。</p>`;
   }
   if (c.error && c.status !== "failed") {
     body += `<p class="hint err">${esc(c.error)}</p>`;
@@ -1286,7 +1305,7 @@ function verifyCard(c) {
     ${body}
     <div class="item-head" style="margin-top:8px">
       <p class="meta" style="margin:0">${reviewed}</p>
-      ${canRetry ? `<button class="btn btn-small" type="button" data-verify-retry="${c.id}">${c.status === "failed" ? "重试" : "重新提交云端处理"}</button>` : ""}
+      ${canRetry ? `<button class="btn btn-small" type="button" data-verify-retry="${c.id}">${retryLabel}</button>` : ""}
     </div>
   </article>`;
 }
