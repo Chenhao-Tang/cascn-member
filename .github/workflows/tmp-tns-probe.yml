@@ -1,6 +1,10 @@
 name: tmp tns probe
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/tmp-tns-probe.yml"
+      - "tmp_trigger.txt"
 jobs:
   probe:
     runs-on: ubuntu-24.04
