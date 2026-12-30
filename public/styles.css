@@ -706,6 +706,8 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
 .fink-scan-card .item-head { flex-wrap: wrap; }
 .fink-results { margin-top: 10px; display: grid; gap: 10px; }
 .fink-alert-card { margin-top: 0; border-color: rgba(138, 180, 255, .28); }
+.fink-triplet-wrap { margin-top: 10px; overflow: hidden; border-radius: 8px; border: 1px solid var(--border); background: #070b14; }
+.fink-triplet { display: block; width: 100%; max-width: 860px; height: auto; margin: 0 auto; }
 .fink-prob-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

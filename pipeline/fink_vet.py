@@ -7,14 +7,20 @@ workflow_dispatch inputs at runtime and are never written into the repository.
 Only alerts predicted as SN, variable, or TDE are sent back to the Worker.
 """
 import argparse
+import base64
+import csv
 import gzip
 import io
 import json
+import math
 import os
+import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 
 import numpy as np
@@ -22,6 +28,8 @@ from astropy.io import fits
 
 ALLOWED_CLASSES = ("SN", "variable", "TDE")
 CUTOUT_FIELDS = ("cutoutScience", "cutoutTemplate", "cutoutDifference")
+TNS_CSV_URL = "https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip"
+TNS_GUEST_UA = 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}'
 
 
 def now_iso():
@@ -76,14 +84,18 @@ def decode_cutout(alert, key):
     if data.ndim != 2:
         raise ValueError(f"unexpected {key} shape {data.shape}")
     if data.shape != (63, 63):
-        # ZTF cutouts are 63x63; keep the central 63x63 for unexpected slightly
-        # different cutouts rather than throwing away an otherwise usable alert.
-        if data.shape[0] > 63 and data.shape[1] > 63:
-            y0 = (data.shape[0] - 63) // 2
-            x0 = (data.shape[1] - 63) // 2
-            data = data[y0 : y0 + 63, x0 : x0 + 63]
-        else:
-            raise ValueError(f"unexpected {key} shape {data.shape}")
+        # ZTF cutouts are normally 63x63.  Some edge-of-CCD alerts arrive
+        # slightly smaller (e.g. 49x63); center-pad/crop to 63x63 so the model
+        # input shape stays fixed and one usable alert is not thrown away.
+        out = np.full((63, 63), float(np.nanmedian(data)) if np.isfinite(data).any() else 0.0, dtype=np.float32)
+        h = min(63, data.shape[0])
+        w = min(63, data.shape[1])
+        y0 = (63 - h) // 2
+        x0 = (63 - w) // 2
+        sy = (data.shape[0] - h) // 2
+        sx = (data.shape[1] - w) // 2
+        out[y0 : y0 + h, x0 : x0 + w] = data[sy : sy + h, sx : sx + w]
+        data = out
     return data
 
 
@@ -228,6 +240,181 @@ def iter_alerts(args):
         consumer.close()
 
 
+# ---------- Fink 三视图渲染（Science / Template / Difference） ----------
+
+def _stretch_gray(arr, symmetric=False):
+    """Robust grayscale stretch for a 63x63 cutout panel."""
+    a = np.asarray(arr, dtype=np.float32)
+    finite = np.isfinite(a)
+    vals = a[finite]
+    if vals.size == 0:
+        return np.zeros(a.shape, dtype=np.uint8)
+    if symmetric:
+        med = float(np.median(vals))
+        vmax = float(np.percentile(np.abs(vals - med), 99.5))
+        if not np.isfinite(vmax) or vmax <= 0:
+            vmax = 1.0
+        scaled = np.clip((a - med) / (2.0 * vmax) + 0.5, 0.0, 1.0)
+    else:
+        lo, hi = np.percentile(vals, [0.5, 99.5])
+        if not np.isfinite(hi) or hi <= lo:
+            hi = lo + 1.0
+        x = np.clip((a - lo) / (hi - lo), 0.0, 1.0)
+        # Mild asinh stretch: keeps faint host/background visible without
+        # blowing out the transient peak.
+        scaled = np.arcsinh(x * 3.0) / np.arcsinh(3.0)
+    scaled = np.clip(scaled, 0.0, 1.0)
+    scaled[~finite] = 0.0
+    return (scaled * 255.0).astype(np.uint8)
+
+
+def render_triplet_png(images, object_id="", pred=""):
+    """Render Fink-style Science / Template / Difference triplet as PNG base64."""
+    from PIL import Image, ImageDraw
+
+    scale = 4
+    panel = 63 * scale
+    pad = 6
+    header = 46
+    width = panel * 3 + pad * 4
+    height = panel + header + pad * 2
+    canvas = Image.new("RGB", (width, height), (10, 12, 18))
+    draw = ImageDraw.Draw(canvas)
+    titles = ("Science", "Template", "Difference")
+    for i, (img, title) in enumerate(zip(images, titles)):
+        gray = _stretch_gray(img, symmetric=(i == 2))
+        panel_img = Image.fromarray(gray, mode="L").resize(
+            (panel, panel), Image.Resampling.BILINEAR
+        ).convert("RGB")
+        x = pad + i * (panel + pad)
+        y = header + pad
+        canvas.paste(panel_img, (x, y))
+        draw.rectangle([x - 1, y - 1, x + panel, y + panel], outline=(60, 70, 90))
+        draw.text((x + 2, 6), title, fill=(230, 235, 245))
+    tag = " · ".join(x for x in (object_id, pred) if x)
+    if tag:
+        draw.text((8, 25), tag[:72], fill=(160, 200, 255))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+# ---------- TNS 已知目标剔除（每日公开 CSV 本地交叉比对，不消耗 Search API 额度） ----------
+
+def download_tns_csv(dest_path, url=TNS_CSV_URL):
+    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+    last_err = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": TNS_GUEST_UA, "Accept": "application/zip"},
+            )
+            tmp_path = dest_path + ".part"
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            if os.path.getsize(tmp_path) < 1024:
+                raise RuntimeError("TNS CSV download too small")
+            os.replace(tmp_path, dest_path)
+            return
+        except Exception as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"TNS daily CSV download failed: {last_err}")
+
+
+def load_tns_catalog(zip_path):
+    """Load the daily TNS public-objects CSV (staged zip) into numpy arrays."""
+    with zipfile.ZipFile(zip_path) as zf:
+        names_in_zip = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+        if not names_in_zip:
+            raise RuntimeError("TNS CSV zip has no .csv member")
+        with zf.open(names_in_zip[0]) as fh:
+            txt = io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace")
+            csv_date = txt.readline().strip()
+            reader = csv.DictReader(txt)
+            ras = []
+            decs = []
+            names = []
+            types = []
+            internal_map = {}
+            name_set = set()
+            for row in reader:
+                try:
+                    ra = float((row.get("ra") or "").strip())
+                    dec = float((row.get("declination") or "").strip())
+                except (TypeError, ValueError):
+                    continue
+                nm = (row.get("name") or "").strip()
+                ras.append(ra)
+                decs.append(dec)
+                names.append(nm)
+                if nm:
+                    name_set.add(nm.lower())
+                types.append((row.get("type") or "").strip())
+                for tok in (row.get("internal_names") or "").split(","):
+                    tok = tok.strip().lower()
+                    if tok and tok not in internal_map:
+                        internal_map[tok] = nm
+    if not ras:
+        raise RuntimeError("TNS CSV contains no valid coordinates")
+    ra_rad = np.radians(np.asarray(ras, dtype=np.float64))
+    dec_rad = np.radians(np.asarray(decs, dtype=np.float64))
+    return {
+        "csv_date": csv_date,
+        "ra_deg": np.asarray(ras, dtype=np.float64),
+        "dec_deg": np.asarray(decs, dtype=np.float64),
+        "ra_rad": ra_rad,
+        "dec_rad": dec_rad,
+        "cos_dec": np.cos(dec_rad),
+        "names": names,
+        "types": types,
+        "internal": internal_map,
+        "name_set": name_set,
+    }
+
+
+def crossmatch_tns(ra, dec, object_id, catalog, radius_arcsec):
+    """Return known-match info against the local TNS daily catalog.
+
+    A candidate is known if its Fink/ZTF objectId appears in TNS
+    `internal_names`, or if any TNS public object lies within radius_arcsec.
+    """
+    info = {"known": False}
+    oid = (object_id or "").strip().lower()
+    if oid:
+        hit = catalog["internal"].get(oid)
+        if hit is None and oid in catalog["name_set"]:
+            hit = oid.upper()
+        if hit:
+            info.update({"known": True, "reason": "internal_name", "matched_name": hit})
+    if ra is None or dec is None:
+        return info
+    ra_c = math.radians(float(ra))
+    dec_c = math.radians(float(dec))
+    sin_ddec = np.sin((catalog["dec_rad"] - dec_c) / 2.0)
+    sin_dra = np.sin((catalog["ra_rad"] - ra_c) / 2.0)
+    h = sin_ddec * sin_ddec + math.cos(dec_c) * catalog["cos_dec"] * sin_dra * sin_dra
+    sep_arcsec = np.degrees(2.0 * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0)))) * 3600.0
+    j = int(np.argmin(sep_arcsec))
+    sep = float(sep_arcsec[j])
+    info["separation_arcsec"] = round(sep, 3)
+    info["nearest_name"] = catalog["names"][j]
+    info["nearest_type"] = catalog["types"][j]
+    if sep <= radius_arcsec:
+        if not info["known"]:
+            info.update(
+                {
+                    "known": True,
+                    "reason": "coordinate",
+                    "matched_name": catalog["names"][j],
+                    "matched_type": catalog["types"][j],
+                }
+            )
+    return info
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--job-id", required=True)
@@ -243,10 +430,14 @@ def main():
     ap.add_argument("--avro-file", default="", help="local test only: read alerts from an Avro file")
     ap.add_argument("--no-callback", action="store_true", help="local test only: do not call Worker")
     ap.add_argument("--result-path", default="")
+    ap.add_argument("--tns-csv-zip", default="", help="local test only: use an existing TNS daily CSV zip")
+    ap.add_argument("--tns-csv-url", default=TNS_CSV_URL)
+    ap.add_argument("--tns-radius-arcsec", type=float, default=30.0)
     args = ap.parse_args()
 
     args.duration_sec = max(1, min(int(args.duration_sec or 90), 600))
     args.max_alerts = max(1, min(int(args.max_alerts or 100), 500))
+    args.tns_radius_arcsec = max(0.5, min(float(args.tns_radius_arcsec or 30.0), 300.0))
     started = now_iso()
     t0 = time.time()
 
@@ -269,10 +460,19 @@ def main():
         "alerts_classified": 0,
         "decode_errors": 0,
         "class_counts": {"bogus": 0, "SN": 0, "variable": 0, "TDE": 0},
+        "model_candidates": 0,
+        "tns_csv_date": "",
+        "tns_catalog_rows": 0,
+        "tns_radius_arcsec": args.tns_radius_arcsec,
+        "tns_excluded": 0,
+        "tns_excluded_classes": {"SN": 0, "variable": 0, "TDE": 0},
+        "tns_unknown": 0,
+        "render_errors": 0,
         "returned": 0,
         "truncated": False,
     }
     results = []
+    model_candidates = []
     seen_keys = set()
     try:
         predict, names, load_model = load_model_module(args.model_dir)
@@ -313,8 +513,8 @@ def main():
                 if label in summary["class_counts"]:
                     summary["class_counts"][label] += 1
                 if label in ALLOWED_CLASSES:
-                    if len(results) < 200:
-                        results.append(rec)
+                    if len(model_candidates) < 500:
+                        model_candidates.append((rec, images))
                     else:
                         summary["truncated"] = True
                 print(
@@ -328,6 +528,65 @@ def main():
                 summary["decode_errors"] += 1
                 print(f"[fink-vet] skip alert #{summary['alerts_seen']}: {type(exc).__name__}: {exc}", flush=True)
 
+        summary["model_candidates"] = len(model_candidates)
+        if model_candidates:
+            csv_path = args.tns_csv_zip or os.path.join(
+                tempfile.gettempdir(), "tns_public_objects.csv.zip"
+            )
+            if not args.tns_csv_zip:
+                print("[fink-vet] downloading TNS daily public CSV (guest access)...", flush=True)
+                download_tns_csv(csv_path, args.tns_csv_url)
+            catalog = load_tns_catalog(csv_path)
+            summary["tns_csv_date"] = catalog["csv_date"]
+            summary["tns_catalog_rows"] = len(catalog["names"])
+            print(
+                f"[fink-vet] TNS catalog rows={summary['tns_catalog_rows']} "
+                f"date={summary['tns_csv_date']} radius={args.tns_radius_arcsec} arcsec",
+                flush=True,
+            )
+            for rec, images in model_candidates:
+                match = crossmatch_tns(
+                    rec.get("ra"), rec.get("dec"), rec.get("objectId"), catalog, args.tns_radius_arcsec
+                )
+                if match.get("known"):
+                    summary["tns_excluded"] += 1
+                    if rec["pred"] in summary["tns_excluded_classes"]:
+                        summary["tns_excluded_classes"][rec["pred"]] += 1
+                    print(
+                        f"[fink-vet] TNS known excluded {rec['objectId']} ({rec['pred']}) -> "
+                        f"{match.get('matched_name')} [{match.get('reason')}, "
+                        f"{match.get('separation_arcsec', '?')} arcsec]",
+                        flush=True,
+                    )
+                    continue
+                rec["tns_check"] = {
+                    "known": False,
+                    "nearest_name": match.get("nearest_name"),
+                    "nearest_type": match.get("nearest_type"),
+                    "separation_arcsec": match.get("separation_arcsec"),
+                    "radius_arcsec": args.tns_radius_arcsec,
+                    "csv_date": catalog["csv_date"],
+                }
+                try:
+                    rec["image_png_base64"] = render_triplet_png(
+                        images, rec.get("objectId", ""), rec.get("pred", "")
+                    )
+                except Exception as exc:
+                    summary["render_errors"] += 1
+                    rec["image_png_base64"] = ""
+                    print(
+                        f"[fink-vet] triplet render failed for {rec.get('objectId')}: "
+                        f"{type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
+                results.append(rec)
+                print(
+                    f"[fink-vet] TNS unknown returned {rec['objectId']} ({rec['pred']}, "
+                    f"nearest TNS {match.get('nearest_name')} at {match.get('separation_arcsec')} arcsec, "
+                    f"triplet={'yes' if rec.get('image_png_base64') else 'no'})",
+                    flush=True,
+                )
+        summary["tns_unknown"] = len(results)
         summary["returned"] = len(results)
         summary["finished_at"] = now_iso()
         summary["elapsed_sec"] = round(time.time() - t0, 1)
@@ -337,8 +596,9 @@ def main():
                 json.dump(payload, f, ensure_ascii=False, indent=2)
         print(
             f"[fink-vet] done: seen={summary['alerts_seen']} classified={summary['alerts_classified']} "
-            f"counts={summary['class_counts']} returned={summary['returned']} "
-            f"decode_errors={summary['decode_errors']}",
+            f"counts={summary['class_counts']} model_candidates={summary['model_candidates']} "
+            f"tns_excluded={summary['tns_excluded']} returned_unknown={summary['returned']} "
+            f"render_errors={summary['render_errors']} decode_errors={summary['decode_errors']}",
             flush=True,
         )
         if not args.no_callback:

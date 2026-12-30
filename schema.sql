@@ -182,3 +182,17 @@ CREATE TABLE IF NOT EXISTS fink_scans (
 );
 CREATE INDEX IF NOT EXISTS idx_fink_scans_status ON fink_scans(status);
 CREATE INDEX IF NOT EXISTS idx_fink_scans_created ON fink_scans(created_at);
+
+-- Fink 查验回传的非已知候选（含三视图 PNG，仅供 superadmin 通过 API 查看）
+CREATE TABLE IF NOT EXISTS fink_alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scan_id INTEGER NOT NULL,
+  object_id TEXT NOT NULL,
+  candid TEXT NOT NULL DEFAULT '',
+  pred TEXT NOT NULL,
+  score REAL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  image_png TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fink_alerts_scan ON fink_alerts(scan_id);

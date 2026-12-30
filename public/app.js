@@ -1457,20 +1457,26 @@ function finkAlertCard(a) {
   const coords = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
     ? `RA ${fmtNum(a.ra, 5)}° · Dec ${fmtNum(a.dec, 5)}°`
     : "";
+  const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : null;
+  const tnsMeta = tc
+    ? `TNS 未见已知${tc.nearest_name ? `（最近 ${esc(tc.nearest_name)} 距 ${fmtNum(tc.separation_arcsec, 1)}″）` : ""}`
+    : "";
   const metaBits = [
     coords,
     a.magpsf !== null && a.magpsf !== undefined ? `mag ${fmtNum(a.magpsf, 2)} ± ${fmtNum(a.sigmapsf, 3)}` : "",
     a.jd !== null && a.jd !== undefined ? `JD ${fmtNum(a.jd, 4)}` : "",
     a.fink_classification ? `Fink 分类：${esc(a.fink_classification)}` : "",
+    tnsMeta,
   ].filter(Boolean).join(" · ");
   return `<article class="item-card fink-alert-card">
     <div class="item-head">
       <div>
-        <h4>${esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span></h4>
+        <h4>${esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> <span class="badge badge-ok">TNS 非已知</span></h4>
         <p class="meta" style="margin-top:4px">${metaBits}</p>
       </div>
       <div class="badges"><span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 3)}</span></div>
     </div>
+    ${a.image_url ? `<div class="fink-triplet-wrap"><img class="fink-triplet" src="${esc(a.image_url)}" alt="${esc(a.objectId || "")} 三视图：Science / Template / Difference" loading="lazy" /></div>` : ""}
     <div class="fink-prob-grid">
       <div class="fink-prob"><span>bogus</span><strong>${fmtNum(p.bogus, 3)}</strong></div>
       <div class="fink-prob"><span>SN</span><strong>${fmtNum(p.SN, 3)}</strong></div>
@@ -1488,7 +1494,14 @@ function finkSummaryBits(s) {
   if (sum.alerts_seen !== undefined) bits.push(`收到警报 ${Number(sum.alerts_seen) || 0} 条`);
   if (sum.alerts_classified !== undefined) bits.push(`模型分类 ${Number(sum.alerts_classified) || 0} 条`);
   bits.push(`SN ${Number(c.SN) || 0} · 变星 ${Number(c.variable) || 0} · TDE ${Number(c.TDE) || 0} · bogus ${Number(c.bogus) || 0}`);
-  if (sum.returned !== undefined) bits.push(`回传 ${Number(sum.returned) || 0} 条`);
+  if (sum.model_candidates !== undefined) bits.push(`模型候选 ${Number(sum.model_candidates) || 0} 条`);
+  if (sum.tns_excluded !== undefined) {
+    const ec = sum.tns_excluded_classes || {};
+    bits.push(`TNS 已知剔除 ${Number(sum.tns_excluded) || 0} 条（SN ${Number(ec.SN) || 0} · 变星 ${Number(ec.variable) || 0} · TDE ${Number(ec.TDE) || 0}）`);
+  }
+  if (sum.tns_radius_arcsec !== undefined) bits.push(`TNS 匹配半径 ${fmtNum(sum.tns_radius_arcsec, 0)}″${sum.tns_csv_date ? ` · CSV ${esc(sum.tns_csv_date)}` : ""}`);
+  if (sum.returned !== undefined) bits.push(`非已知回传 ${Number(sum.returned) || 0} 条`);
+  if (sum.render_errors) bits.push(`三视图渲染失败 ${Number(sum.render_errors)} 条`);
   if (sum.decode_errors) bits.push(`解码失败 ${Number(sum.decode_errors)} 条`);
   if (sum.elapsed_sec !== undefined) bits.push(`耗时 ${fmtNum(sum.elapsed_sec, 1)} s`);
   if (sum.model) bits.push(`模型 ${esc(sum.model)}${sum.model_epoch !== null && sum.model_epoch !== undefined ? `（epoch ${esc(sum.model_epoch)}）` : ""}`);
@@ -1510,7 +1523,7 @@ function finkScanCard(s, detailed = true) {
       body = `${bits ? `<p class="verify-meta mono">${bits}</p>` : ""}
         ${results.length
           ? `<div class="fink-results">${results.map(finkAlertCard).join("")}</div>`
-          : '<p class="hint">本轮没有预测为 SN / 变星 / TDE 的候选（bogus 或未收到候选警报）。</p>'}`;
+          : '<p class="hint">本轮没有非已知的 SN / 变星 / TDE 候选（TNS 已知、bogus 或未收到候选警报）。</p>'}`;
     } else {
       body = bits ? `<p class="verify-meta mono">${bits}</p>` : "";
     }
@@ -1542,7 +1555,7 @@ async function renderFinkVet(root) {
       <div class="news-admin-head">
         <div>
           <h3>Fink 超新星查验</h3>
-          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用模型对 63×63 差分 cutout 做四分类（bogus / SN / variable / TDE）；只把被归类为 <strong>SN（超新星）、变星、TDE</strong> 的候选回传给超级管理员。</p>
+          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，只把非已知的 SN / 变星 / TDE 候选连同 Fink 配套三视图（Science / Template / Difference）回传给超级管理员。</p>
         </div>
         <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
       </div>
