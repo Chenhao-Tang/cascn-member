@@ -45,7 +45,7 @@ concurrency:
 jobs:
   fink-vet:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout public CASCN repository
         uses: actions/checkout@v4
@@ -99,6 +99,8 @@ jobs:
             --model-dir "$PWD/model-repo" \
             --worker-url "$VERIFY_WORKER_URL" \
             --secret "$VERIFY_SHARED_SECRET" \
+            --gaia-radius-arcsec 5 \
+            --gaia-max-attempts 12 \
             --result-path /tmp/fink_result.json
 
       - name: Upload diagnostic result

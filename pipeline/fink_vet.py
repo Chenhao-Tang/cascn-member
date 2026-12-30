@@ -19,7 +19,9 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 
@@ -30,6 +32,15 @@ ALLOWED_CLASSES = ("SN", "variable", "TDE")
 CUTOUT_FIELDS = ("cutoutScience", "cutoutTemplate", "cutoutDifference")
 TNS_CSV_URL = "https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip"
 TNS_GUEST_UA = 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}'
+# Gaia DR4 is not in the CDS VizieR staging yet (VizieR currently stops at the
+# DR3 variability catalogue I/358).  Use the authoritative Gaia DR4 archive
+# cone-search endpoint instead; it serves the same vari_summary/vari_classifier
+# flags consolidated into gaiadr4.gaia_source (phot_variable_flag,
+# phot_variable_score, phot_variable_best_class).
+GAIA_DR4_CONE_URL = "https://gea.esac.esa.int/tap-server/conesearch"
+GAIA_DR4_TABLE = "gaiadr4.gaia_source"
+GAIA_DR4_RADIUS_ARCSEC_DEFAULT = 5.0
+GAIA_DR4_UA = "cascn-fink-vet/1.0 (Gaia DR4 known-variable crossmatch)"
 
 
 def now_iso():
@@ -268,6 +279,144 @@ def _stretch_gray(arr, symmetric=False):
     return (scaled * 255.0).astype(np.uint8)
 
 
+class GaiaLookupError(RuntimeError):
+    """Raised when the Gaia DR4 archive cannot be queried after retries."""
+
+
+def _xml_local_name(tag):
+    return tag.rsplit("}", 1)[-1].split(":")[-1]
+
+
+def _angular_separation_arcsec(ra1, dec1, ra2, dec2):
+    """Great-circle separation between two ICRS positions, in arcseconds."""
+    r1, d1, r2, d2 = map(math.radians, (float(ra1), float(dec1), float(ra2), float(dec2)))
+    dra = r2 - r1
+    ddec = d2 - d1
+    a = math.sin(ddec / 2.0) ** 2 + math.cos(d1) * math.cos(d2) * math.sin(dra / 2.0) ** 2
+    return math.degrees(2.0 * math.asin(min(1.0, math.sqrt(max(0.0, a))))) * 3600.0
+
+
+def parse_gaia_conesearch_votable(text):
+    """Parse a Gaia archive Simple Cone Search VOTable into row dicts."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise GaiaLookupError(f"Gaia archive returned non-XML response: {text[:160]!r}") from exc
+    for elem in root.iter():
+        if _xml_local_name(elem.tag) == "INFO":
+            if elem.attrib.get("ID") == "Error" or elem.attrib.get("name") == "Error":
+                raise GaiaLookupError(elem.attrib.get("value") or "Gaia archive cone-search error")
+    fields = []
+    for elem in root.iter():
+        if _xml_local_name(elem.tag) == "FIELD":
+            name = elem.attrib.get("name")
+            if name:
+                fields.append(name)
+    rows = []
+    for elem in root.iter():
+        if _xml_local_name(elem.tag) != "TR":
+            continue
+        cells = []
+        for child in list(elem):
+            if _xml_local_name(child.tag) == "TD":
+                cells.append("".join(child.itertext()).strip())
+        if len(cells) == len(fields):
+            rows.append(dict(zip(fields, cells)))
+    return rows
+
+
+def query_gaia_dr4_cone(ra, dec, radius_arcsec, max_attempts=10, timeout=40):
+    """Cone-search gaiadr4.gaia_source around a candidate position.
+
+    The ESA TAP sync queue is frequently saturated since the DR4 release, so
+    503 / overload responses are retried with a modest backoff.  A final
+    failure raises GaiaLookupError and aborts the scan (fail-closed): we never
+    silently return candidates whose Gaia known-variable check did not run.
+    """
+    try:
+        ra_f = float(ra)
+        dec_f = float(dec)
+    except (TypeError, ValueError) as exc:
+        raise GaiaLookupError(f"invalid candidate coordinates: ra={ra!r} dec={dec!r}") from exc
+    radius_arcsec = float(radius_arcsec)
+    params = {
+        "TABLE": GAIA_DR4_TABLE,
+        "IDCOL": "source_id",
+        "RACOL": "ra",
+        "DECCOL": "dec",
+        "RA": f"{ra_f:.8f}",
+        "DEC": f"{dec_f:.8f}",
+        "SR": f"{radius_arcsec / 3600.0:.8f}",
+    }
+    url = GAIA_DR4_CONE_URL + "?" + urllib.parse.urlencode(params)
+    last_error = None
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": GAIA_DR4_UA})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", "replace")
+            return parse_gaia_conesearch_votable(body)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            last_error = f"HTTP {exc.code}: {detail}"
+        except Exception as exc:  # timeout, connection reset, overloaded VOTable INFO, etc.
+            last_error = f"{type(exc).__name__}: {exc}"
+        if attempt + 1 < max(1, int(max_attempts)):
+            time.sleep(min(9.0, 3.5 + 1.2 * attempt + 0.5 * (attempt % 3)))
+    raise GaiaLookupError(
+        f"Gaia DR4 cone search failed after {max(1, int(max_attempts))} attempts: {last_error}"
+    )
+
+
+def crossmatch_gaia_dr4(ra, dec, radius_arcsec=GAIA_DR4_RADIUS_ARCSEC_DEFAULT, max_attempts=10):
+    """Find Gaia DR4 sources within radius and flag known VARIABLE sources."""
+    radius_arcsec = float(radius_arcsec)
+    rows = query_gaia_dr4_cone(ra, dec, radius_arcsec, max_attempts=max_attempts)
+    matches = []
+    for row in rows:
+        try:
+            sra = float(row.get("ra"))
+            sdec = float(row.get("dec"))
+        except (TypeError, ValueError):
+            continue
+        sep = _angular_separation_arcsec(ra, dec, sra, sdec)
+        if sep > radius_arcsec + 0.05:
+            continue
+        flag = (row.get("phot_variable_flag") or "").strip().upper()
+        best_class = (row.get("phot_variable_best_class") or "").strip()
+        gmag = None
+        try:
+            if row.get("phot_g_mean_mag") not in (None, "", "null", "NaN"):
+                gmag = float(row["phot_g_mean_mag"])
+        except (TypeError, ValueError):
+            gmag = None
+        matches.append({
+            "source_id": (row.get("source_id") or "").strip(),
+            "ra": sra,
+            "dec": sdec,
+            "separation_arcsec": round(sep, 3),
+            "phot_variable_flag": flag,
+            "phot_variable_score": (row.get("phot_variable_score") or "").strip(),
+            "phot_variable_best_class": best_class,
+            "phot_g_mean_mag": gmag,
+        })
+    matches.sort(key=lambda m: m["separation_arcsec"])
+    variable_matches = [m for m in matches if m["phot_variable_flag"] == "VARIABLE"]
+    possible_matches = [m for m in matches if m["phot_variable_flag"] == "POSSIBLE"]
+    return {
+        "catalog": GAIA_DR4_TABLE,
+        "radius_arcsec": radius_arcsec,
+        "n_sources": len(matches),
+        "variable_matches": variable_matches,
+        "possible_matches": possible_matches,
+        "nearest": matches[0] if matches else None,
+    }
+
+
 def render_triplet_png(images, object_id="", pred=""):
     """Render Fink-style Science / Template / Difference triplet as PNG base64."""
     from PIL import Image, ImageDraw
@@ -433,11 +582,15 @@ def main():
     ap.add_argument("--tns-csv-zip", default="", help="local test only: use an existing TNS daily CSV zip")
     ap.add_argument("--tns-csv-url", default=TNS_CSV_URL)
     ap.add_argument("--tns-radius-arcsec", type=float, default=30.0)
+    ap.add_argument("--gaia-radius-arcsec", type=float, default=GAIA_DR4_RADIUS_ARCSEC_DEFAULT)
+    ap.add_argument("--gaia-max-attempts", type=int, default=10)
     args = ap.parse_args()
 
     args.duration_sec = max(1, min(int(args.duration_sec or 90), 600))
     args.max_alerts = max(1, min(int(args.max_alerts or 100), 500))
     args.tns_radius_arcsec = max(0.5, min(float(args.tns_radius_arcsec or 30.0), 300.0))
+    args.gaia_radius_arcsec = max(0.5, min(float(args.gaia_radius_arcsec or GAIA_DR4_RADIUS_ARCSEC_DEFAULT), 30.0))
+    args.gaia_max_attempts = max(1, min(int(args.gaia_max_attempts or 10), 30))
     started = now_iso()
     t0 = time.time()
 
@@ -467,11 +620,20 @@ def main():
         "tns_excluded": 0,
         "tns_excluded_classes": {"SN": 0, "variable": 0, "TDE": 0},
         "tns_unknown": 0,
+        "gaia_catalog": GAIA_DR4_TABLE,
+        "gaia_radius_arcsec": args.gaia_radius_arcsec,
+        "gaia_checked": 0,
+        "gaia_excluded": 0,
+        "gaia_excluded_classes": {"SN": 0, "variable": 0, "TDE": 0},
+        "gaia_excluded_objects": [],
+        "gaia_unknown": 0,
+        "gaia_lookup_errors": 0,
         "render_errors": 0,
         "returned": 0,
         "truncated": False,
     }
     results = []
+    tns_unknown_count = 0
     model_candidates = []
     seen_keys = set()
     try:
@@ -567,6 +729,58 @@ def main():
                     "radius_arcsec": args.tns_radius_arcsec,
                     "csv_date": catalog["csv_date"],
                 }
+                tns_unknown_count += 1
+                # Gaia DR4 known-variable crossmatch (gaiadr4.gaia_source cone search).
+                summary["gaia_checked"] += 1
+                try:
+                    gmatch = crossmatch_gaia_dr4(
+                        rec.get("ra"),
+                        rec.get("dec"),
+                        radius_arcsec=args.gaia_radius_arcsec,
+                        max_attempts=args.gaia_max_attempts,
+                    )
+                except Exception as gexc:
+                    summary["gaia_lookup_errors"] += 1
+                    raise GaiaLookupError(
+                        f"Gaia DR4 known-variable lookup failed for {rec.get('objectId')}: {gexc}"
+                    ) from gexc
+                if gmatch["variable_matches"]:
+                    gbest = gmatch["variable_matches"][0]
+                    summary["gaia_excluded"] += 1
+                    if rec["pred"] in summary["gaia_excluded_classes"]:
+                        summary["gaia_excluded_classes"][rec["pred"]] += 1
+                    summary["gaia_excluded_objects"].append({
+                        "objectId": rec.get("objectId"),
+                        "pred": rec.get("pred"),
+                        "source_id": gbest.get("source_id"),
+                        "separation_arcsec": gbest.get("separation_arcsec"),
+                        "phot_variable_flag": gbest.get("phot_variable_flag"),
+                        "phot_variable_best_class": gbest.get("phot_variable_best_class"),
+                        "phot_variable_score": gbest.get("phot_variable_score"),
+                        "phot_g_mean_mag": gbest.get("phot_g_mean_mag"),
+                    })
+                    print(
+                        f"[fink-vet] Gaia DR4 known variable excluded {rec['objectId']} ({rec['pred']}) -> "
+                        f"Gaia DR4 {gbest.get('source_id')} [{gbest.get('phot_variable_flag')}, "
+                        f"class={gbest.get('phot_variable_best_class') or '?'}, "
+                        f"G={gbest.get('phot_g_mean_mag')}, {gbest.get('separation_arcsec')} arcsec]",
+                        flush=True,
+                    )
+                    continue
+                gnearest = gmatch.get("nearest") or {}
+                rec["gaia_check"] = {
+                    "checked": True,
+                    "variable": False,
+                    "catalog": GAIA_DR4_TABLE,
+                    "radius_arcsec": args.gaia_radius_arcsec,
+                    "n_sources": gmatch.get("n_sources", 0),
+                    "nearest_source_id": gnearest.get("source_id", ""),
+                    "nearest_flag": gnearest.get("phot_variable_flag", ""),
+                    "nearest_best_class": gnearest.get("phot_variable_best_class", ""),
+                    "nearest_gmag": gnearest.get("phot_g_mean_mag"),
+                    "nearest_separation_arcsec": gnearest.get("separation_arcsec"),
+                    "possible_count": len(gmatch.get("possible_matches") or []),
+                }
                 try:
                     rec["image_png_base64"] = render_triplet_png(
                         images, rec.get("objectId", ""), rec.get("pred", "")
@@ -581,12 +795,17 @@ def main():
                     )
                 results.append(rec)
                 print(
-                    f"[fink-vet] TNS unknown returned {rec['objectId']} ({rec['pred']}, "
+                    f"[fink-vet] TNS+Gaia unknown returned {rec['objectId']} ({rec['pred']}, "
                     f"nearest TNS {match.get('nearest_name')} at {match.get('separation_arcsec')} arcsec, "
+                    f"Gaia DR4 within {args.gaia_radius_arcsec} arcsec: "
+                    f"{gmatch.get('n_sources', 0)} source(s), nearest "
+                    f"{(gnearest or {}).get('phot_variable_flag', 'none')} at "
+                    f"{(gnearest or {}).get('separation_arcsec', '?')} arcsec, "
                     f"triplet={'yes' if rec.get('image_png_base64') else 'no'})",
                     flush=True,
                 )
-        summary["tns_unknown"] = len(results)
+        summary["tns_unknown"] = tns_unknown_count
+        summary["gaia_unknown"] = len(results)
         summary["returned"] = len(results)
         summary["finished_at"] = now_iso()
         summary["elapsed_sec"] = round(time.time() - t0, 1)
@@ -597,7 +816,9 @@ def main():
         print(
             f"[fink-vet] done: seen={summary['alerts_seen']} classified={summary['alerts_classified']} "
             f"counts={summary['class_counts']} model_candidates={summary['model_candidates']} "
-            f"tns_excluded={summary['tns_excluded']} returned_unknown={summary['returned']} "
+            f"tns_excluded={summary['tns_excluded']} tns_unknown={summary['tns_unknown']} "
+            f"gaia_excluded={summary['gaia_excluded']} gaia_unknown={summary['gaia_unknown']} "
+            f"returned_unknown={summary['returned']} "
             f"render_errors={summary['render_errors']} decode_errors={summary['decode_errors']}",
             flush=True,
         )
