@@ -1,0 +1,4 @@
+numpy>=1.23
+astropy>=5.0
+fink-client>=12.0
+pyyaml

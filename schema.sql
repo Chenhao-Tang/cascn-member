@@ -165,3 +165,20 @@ CREATE TABLE IF NOT EXISTS news (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_news_published ON news(is_published, published_at);
+
+-- Fink 超新星查验（仅超级管理员）：Fink 候选流 -> CNN -> SN / variable / TDE
+CREATE TABLE IF NOT EXISTS fink_scans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  requested_by INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',           -- queued | processing | done | failed
+  topic TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '{}',
+  results TEXT NOT NULL DEFAULT '[]',
+  error TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_fink_scans_status ON fink_scans(status);
+CREATE INDEX IF NOT EXISTS idx_fink_scans_created ON fink_scans(created_at);

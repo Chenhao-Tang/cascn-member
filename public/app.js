@@ -54,6 +54,19 @@ const VERIFY_STATUS_LABELS = {
   flagged: ["可疑目标（已上报）", "badge-high"],
 };
 
+const FINK_STATUS_LABELS = {
+  queued: ["排队中", "badge-muted"],
+  processing: ["拉流与分类中", "badge-urgent"],
+  done: ["已完成", "badge-ok"],
+  failed: ["处理失败", "badge-high"],
+};
+
+const FINK_PRED_LABELS = {
+  SN: ["超新星 SN", "badge-high"],
+  variable: ["变星 / AGN", "badge-urgent"],
+  TDE: ["潮汐瓦解 TDE", "badge-low"],
+};
+
 const WPS_FORM_URL = "https://f.wps.cn/g/6UQjtXFt/";
 
 const state = {
@@ -154,6 +167,8 @@ function setAuthHint(text, kind = "") {
 
 function showAuth() {
   stopChatPolling();
+  stopVerifyPolling();
+  stopFinkPolling();
   state.autoAssignResult = null;
   $("#app-view").hidden = true;
   $("#auth-view").hidden = false;
@@ -253,6 +268,7 @@ const NAV_ITEMS = [
   { id: "devices", label: "我的设备" },
   { id: "targets", label: "观测目标" },
   { id: "verify", label: "在线查验", visible: () => isReviewer() },
+  { id: "fink", label: "Fink超新星查验", visible: () => state.user.role === "system" },
   { id: "messages", label: "消息" },
   { id: "notices", label: "通知" },
   { id: "news", label: "新闻管理", visible: () => state.user.role === "system" },
@@ -304,6 +320,7 @@ const VIEW_RENDERERS = {
   devices: renderDevices,
   targets: renderTargets,
   verify: renderVerify,
+  fink: renderFinkVet,
   messages: renderMessages,
   notices: renderNotices,
   news: renderNewsAdmin,
@@ -315,6 +332,7 @@ const VIEW_RENDERERS = {
 async function switchView(view) {
   stopChatPolling();
   stopVerifyPolling();
+  stopFinkPolling();
   state.view = view;
   $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const root = $("#view-root");
@@ -392,19 +410,23 @@ function uploadCard(u) {
 
 async function renderDashboard(root) {
   const u = state.user;
-  const [devRes, noticeRes, targetRes, settingsRes, reqRes, uploadRes] = await Promise.all([
+  const [devRes, noticeRes, targetRes, settingsRes, reqRes, uploadRes, finkRes] = await Promise.all([
     api("/api/devices"),
     api("/api/notices"),
     api("/api/targets"),
     api("/api/settings"),
     u.role === "system" || u.role === "admin" ? api("/api/requests") : Promise.resolve({ ok: false, data: {} }),
     api("/api/uploads"),
+    u.role === "system" ? api("/api/fink/scans") : Promise.resolve({ ok: false, data: {} }),
   ]);
   const devices = devRes.data.devices || [];
   const notices = noticeRes.data.notices || [];
   const targets = targetRes.data.targets || [];
   const settings = settingsRes.data.settings || {};
   const uploads = uploadRes.data.uploads || [];
+  const finkScans = (finkRes.data && finkRes.data.scans) || [];
+  const latestFink = finkScans[0] || null;
+  const finkAlertCount = latestFink && latestFink.status === "done" ? (latestFink.results || []).length : 0;
   const myTargets = targets.filter((t) => t.assigned_to === u.id && t.status !== "done");
   const pendingReq = (reqRes.data.requests || []).filter(
     (r) => r.status === "pending" && (u.role === "system" || r.kind === "keep_upload")
@@ -424,7 +446,20 @@ async function renderDashboard(root) {
       <div class="stat"><strong>${uploads.length}</strong><span>我的上传</span></div>
       <div class="stat"><strong>${notices.length}</strong><span>通知公告</span></div>
       ${u.role === "system" || u.role === "admin" ? `<div class="stat"><strong>${pendingReq}</strong><span>待审批请示</span></div>` : ""}
+      ${u.role === "system" ? `<div class="stat"><strong>${finkAlertCount}</strong><span>Fink 待查看警报</span></div>` : ""}
     </div>
+
+    ${u.role === "system" ? `<section class="card highlight">
+      <div class="news-admin-head">
+        <div>
+          <h3>Fink 超新星查验</h3>
+          <p class="muted">${latestFink
+            ? `最近查验 #${latestFink.id}：${esc((FINK_STATUS_LABELS[latestFink.status] || [latestFink.status])[0])}${latestFink.status === "done" ? `，回传 SN / 变星 / TDE 警报 ${(latestFink.results || []).length} 条` : ""}。`
+            : "从 Fink 候选流拉取警报，使用 CNN 分类并将 SN / 变星 / TDE 候选回传给超级管理员。"}</p>
+        </div>
+        <button class="btn btn-small" type="button" data-go="fink">进入 Fink 超新星查验</button>
+      </div>
+    </section>` : ""}
 
     <section class="card">
       <h3>通知公告${notices.length ? `（${notices.length}）` : ""}</h3>
@@ -1387,6 +1422,156 @@ async function renderVerify(root) {
   );
 
   if (checks.some((c) => ["queued", "processing"].includes(c.status))) scheduleVerifyPolling();
+}
+
+/* ---------- Fink 超新星查验（仅超级管理员，候选流 -> CNN -> SN / variable / TDE） ---------- */
+
+let finkPollTimer = null;
+
+function stopFinkPolling() {
+  if (finkPollTimer) {
+    clearTimeout(finkPollTimer);
+    finkPollTimer = null;
+  }
+}
+
+function scheduleFinkPolling() {
+  stopFinkPolling();
+  finkPollTimer = setTimeout(() => {
+    if (state.view === "fink") switchView("fink");
+  }, 6000);
+}
+
+function fmtNum(v, digits = 3) {
+  if (v === null || v === undefined || v === "") return "—";
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(digits) : "—";
+}
+
+function finkAlertCard(a) {
+  const pl = FINK_PRED_LABELS[a.pred] || [a.pred || "未知", "badge-muted"];
+  const p = a.probabilities || {};
+  const url = a.fink_url && /^https?:\/\//.test(a.fink_url)
+    ? a.fink_url
+    : (a.objectId ? `https://fink-portal.org/${encodeURIComponent(a.objectId)}` : "");
+  const coords = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
+    ? `RA ${fmtNum(a.ra, 5)}° · Dec ${fmtNum(a.dec, 5)}°`
+    : "";
+  const metaBits = [
+    coords,
+    a.magpsf !== null && a.magpsf !== undefined ? `mag ${fmtNum(a.magpsf, 2)} ± ${fmtNum(a.sigmapsf, 3)}` : "",
+    a.jd !== null && a.jd !== undefined ? `JD ${fmtNum(a.jd, 4)}` : "",
+    a.fink_classification ? `Fink 分类：${esc(a.fink_classification)}` : "",
+  ].filter(Boolean).join(" · ");
+  return `<article class="item-card fink-alert-card">
+    <div class="item-head">
+      <div>
+        <h4>${esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span></h4>
+        <p class="meta" style="margin-top:4px">${metaBits}</p>
+      </div>
+      <div class="badges"><span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 3)}</span></div>
+    </div>
+    <div class="fink-prob-grid">
+      <div class="fink-prob"><span>bogus</span><strong>${fmtNum(p.bogus, 3)}</strong></div>
+      <div class="fink-prob"><span>SN</span><strong>${fmtNum(p.SN, 3)}</strong></div>
+      <div class="fink-prob"><span>variable</span><strong>${fmtNum(p.variable, 3)}</strong></div>
+      <div class="fink-prob"><span>TDE</span><strong>${fmtNum(p.TDE, 3)}</strong></div>
+    </div>
+    ${url ? `<p class="meta" style="margin-top:8px"><a href="${esc(url)}" target="_blank" rel="noopener">在 Fink Portal 查看 ${esc(a.objectId || "")}</a></p>` : ""}
+  </article>`;
+}
+
+function finkSummaryBits(s) {
+  const sum = s.summary || {};
+  const c = sum.class_counts || {};
+  const bits = [];
+  if (sum.alerts_seen !== undefined) bits.push(`收到警报 ${Number(sum.alerts_seen) || 0} 条`);
+  if (sum.alerts_classified !== undefined) bits.push(`模型分类 ${Number(sum.alerts_classified) || 0} 条`);
+  bits.push(`SN ${Number(c.SN) || 0} · 变星 ${Number(c.variable) || 0} · TDE ${Number(c.TDE) || 0} · bogus ${Number(c.bogus) || 0}`);
+  if (sum.returned !== undefined) bits.push(`回传 ${Number(sum.returned) || 0} 条`);
+  if (sum.decode_errors) bits.push(`解码失败 ${Number(sum.decode_errors)} 条`);
+  if (sum.elapsed_sec !== undefined) bits.push(`耗时 ${fmtNum(sum.elapsed_sec, 1)} s`);
+  if (sum.model) bits.push(`模型 ${esc(sum.model)}${sum.model_epoch !== null && sum.model_epoch !== undefined ? `（epoch ${esc(sum.model_epoch)}）` : ""}`);
+  return bits;
+}
+
+function finkScanCard(s, detailed = true) {
+  const st = FINK_STATUS_LABELS[s.status] || [s.status, "badge-muted"];
+  const sum = s.summary || {};
+  const results = Array.isArray(s.results) ? s.results : [];
+  const bits = finkSummaryBits(s).map((x) => `<span>${x}</span>`).join("");
+  let body = "";
+  if (s.status === "queued" || s.status === "processing") {
+    body = `<p class="hint">${s.status === "processing" ? "GitHub Action 正在拉取 Fink 候选警报流并用模型分类，完成后只把 SN / 变星 / TDE 回传给超级管理员。页面每 6 秒自动刷新…" : "已进入云端 Fink 查验队列，等待 GitHub Action 启动…"}</p>`;
+  } else if (s.status === "failed") {
+    body = `<p class="hint err">Fink 查验失败：${esc(s.error || "未知错误")}</p>`;
+  } else if (s.status === "done") {
+    if (detailed) {
+      body = `${bits ? `<p class="verify-meta mono">${bits}</p>` : ""}
+        ${results.length
+          ? `<div class="fink-results">${results.map(finkAlertCard).join("")}</div>`
+          : '<p class="hint">本轮没有预测为 SN / 变星 / TDE 的候选（bogus 或未收到候选警报）。</p>'}`;
+    } else {
+      body = bits ? `<p class="verify-meta mono">${bits}</p>` : "";
+    }
+  }
+  return `<article class="item-card fink-scan-card" data-fink-scan-id="${s.id}">
+    <div class="item-head">
+      <div>
+        <h4>Fink 查验 #${s.id}${s.topic ? ` · <span class="mono">${esc(s.topic)}</span>` : ""}</h4>
+        <p class="meta" style="margin-top:4px">发起时间：${fmtTime(s.created_at)}${s.finished_at ? ` · 完成：${fmtTime(s.finished_at)}` : ""}</p>
+      </div>
+      <div class="badges"><span class="badge ${st[1]}">${esc(st[0])}</span></div>
+    </div>
+    ${body}
+  </article>`;
+}
+
+async function renderFinkVet(root) {
+  const r = await api("/api/fink/scans");
+  if (!r.ok) {
+    root.innerHTML = `<section class="card"><p class="hint err">${esc(r.data.message || "读取 Fink 查验记录失败")}</p></section>`;
+    return;
+  }
+  const scans = r.data.scans || [];
+  const latest = scans[0] || null;
+  const active = scans.some((s) => ["queued", "processing"].includes(s.status));
+  const history = scans.slice(1, 11);
+  root.innerHTML = `
+    <section class="card highlight">
+      <div class="news-admin-head">
+        <div>
+          <h3>Fink 超新星查验</h3>
+          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用模型对 63×63 差分 cutout 做四分类（bogus / SN / variable / TDE）；只把被归类为 <strong>SN（超新星）、变星、TDE</strong> 的候选回传给超级管理员。</p>
+        </div>
+        <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
+      </div>
+      <p class="hint">点击「查验警报」后，网站服务器会把 Fink 用户名、组名、警报流地址实时传给公开仓库的 GitHub Action；Action 拉流分类完成后把结果回传到当前页面。每次查验约需 2–4 分钟。</p>
+    </section>
+    <section class="card">
+      <h3>${latest ? `最近一次查验（#${latest.id}）` : "查验结果"}</h3>
+      ${latest ? finkScanCard(latest, true) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
+    </section>
+    ${history.length ? `<section class="card">
+      <h3>历史记录（最近 ${history.length} 次）</h3>
+      ${history.map((s) => finkScanCard(s, false)).join("")}
+    </section>` : ""}`;
+
+  const checkBtn = $("#fink-check", root);
+  if (checkBtn) {
+    checkBtn.addEventListener("click", async () => {
+      checkBtn.disabled = true;
+      checkBtn.textContent = "正在启动…";
+      const res = await api("/api/fink/check", { method: "POST" });
+      if (!res.ok) {
+        toast(res.data.message || "启动 Fink 查验失败", "err");
+      } else {
+        toast(res.data.message || "已启动 Fink 查验", "ok");
+      }
+      await switchView("fink");
+    });
+  }
+  if (active) scheduleFinkPolling();
 }
 
 /* ---------- 消息（微信式对话） ---------- */

@@ -6,7 +6,13 @@
   "vars": {
     "GITHUB_REPO": "Chenhao-Tang/cascn-member",
     "GITHUB_WORKFLOW": "verify-data.yml",
-    "GITHUB_REF": "main"
+    "GITHUB_REF": "main",
+    "FINK_REPO": "Chenhao-Tang/cascn-member",
+    "FINK_WORKFLOW": "fink-vet.yml",
+    "FINK_REF": "main",
+    "FINK_TOPIC": "fink_sn_candidates_ztf",
+    "FINK_DURATION_SEC": "120",
+    "FINK_MAX_ALERTS": "100"
   },
   "assets": {
     "directory": "./public",

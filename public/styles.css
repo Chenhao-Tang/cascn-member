@@ -700,3 +700,30 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
   display: inline-flex;
   align-items: center;
 }
+
+/* Fink 超新星查验（仅超管） */
+.fink-scan-card { margin-top: 10px; }
+.fink-scan-card .item-head { flex-wrap: wrap; }
+.fink-results { margin-top: 10px; display: grid; gap: 10px; }
+.fink-alert-card { margin-top: 0; border-color: rgba(138, 180, 255, .28); }
+.fink-prob-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.fink-prob {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(8, 14, 30, .55);
+  font-size: .78rem;
+  color: var(--muted);
+}
+.fink-prob strong { color: var(--text); font-size: .96rem; font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  .fink-prob-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -1,0 +1,111 @@
+name: Fink supernova vetting
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "CASCN Fink scan id"
+        required: true
+        type: string
+      fink_username:
+        description: "Fink username (runtime input; never stored)"
+        required: true
+        type: string
+      fink_groupid:
+        description: "Fink consumer group id (runtime input; never stored)"
+        required: true
+        type: string
+      fink_server:
+        description: "Fink Kafka server (runtime input; never stored)"
+        required: true
+        type: string
+      fink_topic:
+        description: "Fink candidate topic"
+        required: false
+        type: string
+        default: "fink_sn_candidates_ztf"
+      duration_sec:
+        description: "Polling duration in seconds"
+        required: false
+        type: string
+        default: "90"
+      max_alerts:
+        description: "Maximum alerts to classify"
+        required: false
+        type: string
+        default: "100"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fink-vet
+  cancel-in-progress: false
+
+jobs:
+  fink-vet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout public CASCN repository
+        uses: actions/checkout@v4
+        with:
+          path: app
+
+      - name: Checkout private model repository
+        uses: actions/checkout@v4
+        with:
+          repository: Chenhao-Tang/ztf-transient-cnn
+          token: ${{ secrets.ZTF_REPO_TOKEN }}
+          path: model-repo
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: app/pipeline/fink-requirements.txt
+
+      - name: Install CPU PyTorch and Fink client dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -r app/pipeline/fink-requirements.txt
+
+      - name: Run Fink candidate classification and report to superadmin
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          FINK_USERNAME: ${{ inputs.fink_username }}
+          FINK_GROUPID: ${{ inputs.fink_groupid }}
+          FINK_SERVER: ${{ inputs.fink_server }}
+          FINK_TOPIC: ${{ inputs.fink_topic }}
+          DURATION_SEC: ${{ inputs.duration_sec }}
+          MAX_ALERTS: ${{ inputs.max_alerts }}
+          VERIFY_WORKER_URL: ${{ vars.VERIFY_WORKER_URL || 'https://cascn-member.chenhao-tang.workers.dev' }}
+          VERIFY_SHARED_SECRET: ${{ secrets.VERIFY_SHARED_SECRET }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          echo "::add-mask::$FINK_USERNAME"
+          echo "::add-mask::$FINK_GROUPID"
+          echo "::add-mask::$FINK_SERVER"
+          python app/pipeline/fink_vet.py \
+            --job-id "$JOB_ID" \
+            --username "$FINK_USERNAME" \
+            --groupid "$FINK_GROUPID" \
+            --server "$FINK_SERVER" \
+            --topic "$FINK_TOPIC" \
+            --duration-sec "$DURATION_SEC" \
+            --max-alerts "$MAX_ALERTS" \
+            --model-dir "$PWD/model-repo" \
+            --worker-url "$VERIFY_WORKER_URL" \
+            --secret "$VERIFY_SHARED_SECRET" \
+            --result-path /tmp/fink_result.json
+
+      - name: Upload diagnostic result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fink-result-${{ inputs.job_id }}-${{ github.run_id }}
+          path: /tmp/fink_result.json
+          if-no-files-found: ignore
+          retention-days: 2

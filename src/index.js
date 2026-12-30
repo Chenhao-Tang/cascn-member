@@ -3144,6 +3144,280 @@ async function handleVerify(request, env, user, path, url) {
   return bad("接口不存在", 404, "not_found");
 }
 
+// ---------- Fink 超新星查验（仅超级管理员；候选流 -> CNN -> SN / variable / TDE） ----------
+
+const FINK_ALLOWED_PRED = ["SN", "variable", "TDE"];
+const FINK_TOPIC_DEFAULT = "fink_sn_candidates_ztf";
+
+function finkConfig(env) {
+  const username = cleanStr(env.FINK_USERNAME, 120);
+  const groupid = cleanStr(env.FINK_GROUP_ID, 120);
+  const server = cleanStr(env.FINK_SERVER, 240);
+  if (!username || !groupid || !server) return null;
+  return {
+    username,
+    groupid,
+    server,
+    topic: cleanStr(env.FINK_TOPIC, 120) || FINK_TOPIC_DEFAULT,
+    duration: Math.max(30, Math.min(Number(env.FINK_DURATION_SEC) || 120, 480)),
+    maxAlerts: Math.max(1, Math.min(Number(env.FINK_MAX_ALERTS) || 100, 300)),
+  };
+}
+
+function finkScanShape(row) {
+  let summary = {};
+  let results = [];
+  try {
+    const s = JSON.parse(row.summary || "{}");
+    if (s && typeof s === "object" && !Array.isArray(s)) summary = s;
+  } catch {
+    summary = {};
+  }
+  try {
+    const r = JSON.parse(row.results || "[]");
+    if (Array.isArray(r)) results = r;
+  } catch {
+    results = [];
+  }
+  return {
+    id: row.id,
+    requested_by: row.requested_by,
+    status: row.status,
+    topic: row.topic || "",
+    summary,
+    results,
+    error: row.error || "",
+    created_at: row.created_at,
+    started_at: row.started_at || null,
+    finished_at: row.finished_at || null,
+  };
+}
+
+async function triggerFinkWorkflow(env, scanId, cfg) {
+  if (!env.GITHUB_TOKEN) {
+    return { ok: false, error: "尚未配置 GitHub 凭据（GITHUB_TOKEN）" };
+  }
+  const repo = cleanStr(env.FINK_REPO, 160) || cleanStr(env.GITHUB_REPO, 160) || "Chenhao-Tang/cascn-member";
+  const workflow = cleanStr(env.FINK_WORKFLOW, 80) || "fink-vet.yml";
+  const ref = cleanStr(env.FINK_REF, 80) || cleanStr(env.GITHUB_REF, 80) || "main";
+  const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(
+    workflow
+  )}/dispatches`;
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cascn-member",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ref,
+        inputs: {
+          job_id: String(scanId),
+          fink_username: cfg.username,
+          fink_groupid: cfg.groupid,
+          fink_server: cfg.server,
+          fink_topic: cfg.topic,
+          duration_sec: String(cfg.duration),
+          max_alerts: String(cfg.maxAlerts),
+        },
+      }),
+    });
+    if (res.status === 204) return { ok: true };
+    const text = (await res.text().catch(() => "")).slice(0, 240);
+    return { ok: false, error: `GitHub 触发失败（HTTP ${res.status}）${text ? `：${text}` : ""}` };
+  } catch (e) {
+    return { ok: false, error: `GitHub 触发异常：${e && e.message ? e.message : e}` };
+  }
+}
+
+async function handleFinkInternal(request, env, url) {
+  const path = url.pathname;
+  if (!env.VERIFY_SHARED_SECRET) {
+    return bad("内部处理密钥未配置", 503, "fink_not_configured");
+  }
+  if (!verifySecretOk(request, env)) return bad("无权访问内部 Fink 接口", 403, "forbidden");
+
+  const jm = path.match(/^\/api\/fink\/internal\/job\/(\d+)$/);
+  if (jm) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(jm[1]);
+    const scan = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+    if (!scan) return bad("Fink 查验任务不存在", 404, "not_found");
+    const cfg = finkConfig(env);
+    const topic = scan.topic || (cfg && cfg.topic) || FINK_TOPIC_DEFAULT;
+    if (!["done", "failed"].includes(scan.status)) {
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        "UPDATE fink_scans SET status = 'processing', started_at = COALESCE(started_at, ?), error = '' WHERE id = ?"
+      )
+        .bind(now, id)
+        .run();
+    }
+    return json({
+      ok: true,
+      job: {
+        id,
+        topic,
+        duration_sec: (cfg && cfg.duration) || 120,
+        max_alerts: (cfg && cfg.maxAlerts) || 100,
+      },
+    });
+  }
+
+  const rm = path.match(/^\/api\/fink\/internal\/result\/(\d+)$/);
+  if (rm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(rm[1]);
+    const scan = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+    if (!scan) return bad("Fink 查验任务不存在", 404, "not_found");
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return bad("Fink 结果 JSON 格式错误");
+    }
+    const summaryRaw = body && body.summary && typeof body.summary === "object" ? body.summary : {};
+    const summary = {
+      topic: cleanStr(summaryRaw.topic || scan.topic, 120),
+      started_at: cleanStr(summaryRaw.started_at, 60),
+      finished_at: cleanStr(summaryRaw.finished_at, 60),
+      duration_sec: Number(summaryRaw.duration_sec) || 0,
+      alerts_seen: Number(summaryRaw.alerts_seen) || 0,
+      alerts_classified: Number(summaryRaw.alerts_classified) || 0,
+      decode_errors: Number(summaryRaw.decode_errors) || 0,
+      class_counts: summaryRaw.class_counts && typeof summaryRaw.class_counts === "object"
+        ? {
+            bogus: Number(summaryRaw.class_counts.bogus) || 0,
+            SN: Number(summaryRaw.class_counts.SN) || 0,
+            variable: Number(summaryRaw.class_counts.variable) || 0,
+            TDE: Number(summaryRaw.class_counts.TDE) || 0,
+          }
+        : { bogus: 0, SN: 0, variable: 0, TDE: 0 },
+      returned: 0,
+      truncated: !!summaryRaw.truncated,
+      elapsed_sec: Number(summaryRaw.elapsed_sec) || 0,
+      model: cleanStr(summaryRaw.model, 80),
+      model_epoch: Number(summaryRaw.model_epoch) || null,
+      model_val_acc: Number(summaryRaw.model_val_acc) || null,
+    };
+    const rawAlerts = Array.isArray(body && body.alerts) ? body.alerts : [];
+    const alerts = [];
+    for (const a of rawAlerts.slice(0, 300)) {
+      if (!a || typeof a !== "object") continue;
+      const pred = cleanStr(a.pred, 20);
+      if (!FINK_ALLOWED_PRED.includes(pred)) continue;
+      const probs = {};
+      const pRaw = a.probabilities && typeof a.probabilities === "object" ? a.probabilities : {};
+      for (const k of ["bogus", "SN", "variable", "TDE"]) {
+        const v = Number(pRaw[k]);
+        if (Number.isFinite(v)) probs[k] = Math.round(v * 10000) / 10000;
+      }
+      const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+      alerts.push({
+        objectId: cleanStr(a.objectId, 80),
+        candid: cleanStr(a.candid, 80),
+        ra: num(a.ra),
+        dec: num(a.dec),
+        jd: num(a.jd),
+        magpsf: num(a.magpsf),
+        sigmapsf: num(a.sigmapsf),
+        distnr: num(a.distnr),
+        fink_classification: cleanStr(a.fink_classification, 80),
+        topic: cleanStr(a.topic || summary.topic || scan.topic, 120),
+        pred,
+        pred_index: Number.isInteger(a.pred_index) ? a.pred_index : null,
+        probabilities: probs,
+        score: num(a.score),
+        fink_url: cleanStr(a.fink_url, 300),
+      });
+    }
+    summary.returned = alerts.length;
+    summary.finished_at = summary.finished_at || new Date().toISOString();
+    await env.DB.prepare(
+      `UPDATE fink_scans
+          SET status = 'done', summary = ?, results = ?, error = '', finished_at = ?
+        WHERE id = ?`
+    )
+      .bind(JSON.stringify(summary).slice(0, 30000), JSON.stringify(alerts).slice(0, 300000), new Date().toISOString(), id)
+      .run();
+    return json({ ok: true, saved: alerts.length, status: "done", id });
+  }
+
+  const fm = path.match(/^\/api\/fink\/internal\/fail\/(\d+)$/);
+  if (fm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(fm[1]);
+    const scan = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+    if (!scan) return bad("Fink 查验任务不存在", 404, "not_found");
+    let body = {};
+    try {
+      body = (await request.json()) || {};
+    } catch {
+      body = {};
+    }
+    const err = cleanStr(body.error || "Fink 云端处理失败", 600);
+    await env.DB.prepare(
+      "UPDATE fink_scans SET status = 'failed', error = ?, finished_at = ? WHERE id = ?"
+    )
+      .bind(err, new Date().toISOString(), id)
+      .run();
+    return json({ ok: true });
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
+async function handleFink(request, env, user, path) {
+  if (!user || user.role !== "system") {
+    return bad("仅超级管理员可以使用 Fink 超新星查验", 403, "forbidden");
+  }
+
+  if (path === "/api/fink/scans") {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM fink_scans ORDER BY id DESC LIMIT 20"
+    ).all();
+    return json({ ok: true, scans: (results || []).map(finkScanShape) });
+  }
+
+  if (path === "/api/fink/check") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const cfg = finkConfig(env);
+    if (!cfg) return bad("Fink 凭据尚未配置（用户名 / 组名 / 流地址）", 503, "fink_not_configured");
+    const active = await env.DB.prepare(
+      "SELECT id FROM fink_scans WHERE status IN ('queued', 'processing') ORDER BY id DESC LIMIT 1"
+    ).first();
+    if (active) {
+      return bad(`已有 Fink 查验任务 #${active.id} 正在进行，请等待完成`, 409, "fink_busy");
+    }
+    const now = new Date().toISOString();
+    const ins = await env.DB.prepare(
+      "INSERT INTO fink_scans (requested_by, status, topic, created_at) VALUES (?, 'queued', ?, ?)"
+    )
+      .bind(user.id, cfg.topic, now)
+      .run();
+    const id = ins.meta.last_row_id;
+    const trig = await triggerFinkWorkflow(env, id, cfg);
+    if (!trig.ok) {
+      await env.DB.prepare(
+        "UPDATE fink_scans SET status = 'failed', error = ?, finished_at = ? WHERE id = ?"
+      )
+        .bind(`启动 Fink 查验失败：${trig.error}`.slice(0, 600), new Date().toISOString(), id)
+        .run();
+      const row = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+      return json({ ok: false, error: "fink_trigger_failed", message: `启动 Fink 查验失败：${trig.error}`, scan: finkScanShape(row) }, 502);
+    }
+    const row = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+    return json({ ok: true, scan: finkScanShape(row), message: "已启动 Fink 查验，正在拉取候选警报流" }, 201);
+  }
+
+  return bad("接口不存在", 404, "not_found");
+}
+
 // 定时清理：删除超过 15 天且未获长期保存批准的上传文件（B2 版本 / KV 分块 + D1 记录）
 async function cleanupExpiredUploads(env) {
   const cutoff = new Date(Date.now() - UPLOAD_RETENTION_DAYS * 86400000).toISOString();
@@ -3199,6 +3473,9 @@ async function route(request, env, url) {
   if (path.startsWith("/api/verify/internal/")) {
     return handleVerifyInternal(request, env, url);
   }
+  if (path.startsWith("/api/fink/internal/")) {
+    return handleFinkInternal(request, env, url);
+  }
 
   const user = await getAuthUser(request, env);
   if (!user) return bad("请先登录", 401, "unauthorized");
@@ -3249,6 +3526,9 @@ async function route(request, env, url) {
   }
   if (path === "/api/verify" || path.startsWith("/api/verify/")) {
     return handleVerify(request, env, user, path, url);
+  }
+  if (path === "/api/fink" || path.startsWith("/api/fink/")) {
+    return handleFink(request, env, user, path);
   }
   if (path === "/api/targets" || path.startsWith("/api/targets/")) {
     return handleTargets(request, env, user, path);
