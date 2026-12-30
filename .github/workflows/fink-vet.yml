@@ -43,7 +43,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # TNS's AWS load balancer blocks part of GitHub's hosted-runner egress
+  # ranges (HTTP 403 from awselb/2.0).  A job's IP is fixed for its lifetime,
+  # so fetch the daily public CSV from several fresh runners in parallel and
+  # let the vetting job pick whichever shard succeeded.
+  tns-csv:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            shard: 0
+          - os: ubuntu-24.04
+            shard: 1
+          - os: ubuntu-24.04-arm
+            shard: 2
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download TNS daily public CSV (guest access)
+        id: tnsdl
+        continue-on-error: true
+        shell: bash
+        run: |
+          URL='https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip'
+          rm -f tns_public_objects.csv.zip
+          curl -fsSL --retry 2 --retry-delay 2 --max-time 120 \
+            -A 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}' \
+            -o tns_public_objects.csv.zip "$URL"
+          python3 - <<'PY'
+          import os, zipfile
+          p = 'tns_public_objects.csv.zip'
+          assert os.path.getsize(p) > 1024 * 1024, 'TNS zip too small'
+          with zipfile.ZipFile(p) as z:
+              names = [n for n in z.namelist() if n.lower().endswith('.csv')]
+              assert names, 'no CSV in zip'
+              print('TNS CSV ok:', names[0], z.getinfo(names[0]).file_size)
+          PY
+      - name: Upload TNS CSV artifact
+        if: steps.tnsdl.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tns-csv-${{ matrix.shard }}
+          path: tns_public_objects.csv.zip
+          retention-days: 1
+
   fink-vet:
+    needs: [tns-csv]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -58,6 +103,35 @@ jobs:
           repository: Chenhao-Tang/ztf-transient-cnn
           token: ${{ secrets.ZTF_REPO_TOKEN }}
           path: model-repo
+
+      - name: Download TNS CSV shard artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tns-csv-*
+          path: /tmp/tns-shards
+
+      - name: Select a valid TNS CSV shard
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, shutil, sys, zipfile
+          for p in sorted(glob.glob('/tmp/tns-shards/*/tns_public_objects.csv.zip')):
+              try:
+                  with zipfile.ZipFile(p) as z:
+                      csvs = [n for n in z.namelist() if n.lower().endswith('.csv')]
+                      if not csvs:
+                          continue
+                      if z.getinfo(csvs[0]).file_size < 1000000:
+                          continue
+                  shutil.copy(p, '/tmp/tns_public_objects.csv.zip')
+                  print('using TNS CSV shard', p)
+                  sys.exit(0)
+              except Exception as exc:
+                  print('skip', p, exc)
+          print('ERROR: no valid TNS CSV artifact from matrix shards')
+          sys.exit(1)
+          PY
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -99,6 +173,7 @@ jobs:
             --model-dir "$PWD/model-repo" \
             --worker-url "$VERIFY_WORKER_URL" \
             --secret "$VERIFY_SHARED_SECRET" \
+            --tns-csv-zip /tmp/tns_public_objects.csv.zip \
             --gaia-radius-arcsec 5 \
             --gaia-max-attempts 12 \
             --result-path /tmp/fink_result.json

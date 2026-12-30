@@ -3350,6 +3350,31 @@ async function handleFinkInternal(request, env, url) {
           }
         : { SN: 0, variable: 0, TDE: 0 },
       tns_unknown: Number(summaryRaw.tns_unknown) || 0,
+      gaia_catalog: cleanStr(summaryRaw.gaia_catalog, 80),
+      gaia_radius_arcsec: Number(summaryRaw.gaia_radius_arcsec) || 5,
+      gaia_checked: Number(summaryRaw.gaia_checked) || 0,
+      gaia_excluded: Number(summaryRaw.gaia_excluded) || 0,
+      gaia_excluded_classes: summaryRaw.gaia_excluded_classes && typeof summaryRaw.gaia_excluded_classes === "object"
+        ? {
+            SN: Number(summaryRaw.gaia_excluded_classes.SN) || 0,
+            variable: Number(summaryRaw.gaia_excluded_classes.variable) || 0,
+            TDE: Number(summaryRaw.gaia_excluded_classes.TDE) || 0,
+          }
+        : { SN: 0, variable: 0, TDE: 0 },
+      gaia_excluded_objects: Array.isArray(summaryRaw.gaia_excluded_objects)
+        ? summaryRaw.gaia_excluded_objects.slice(0, 50).map((x) => ({
+            objectId: cleanStr(x && x.objectId, 80),
+            pred: cleanStr(x && x.pred, 20),
+            source_id: cleanStr(x && x.source_id, 40),
+            separation_arcsec: numOrNull(x && x.separation_arcsec),
+            phot_variable_flag: cleanStr(x && x.phot_variable_flag, 40),
+            phot_variable_best_class: cleanStr(x && x.phot_variable_best_class, 80),
+            phot_variable_score: numOrNull(x && x.phot_variable_score),
+            phot_g_mean_mag: numOrNull(x && x.phot_g_mean_mag),
+          }))
+        : [],
+      gaia_unknown: Number(summaryRaw.gaia_unknown) || 0,
+      gaia_lookup_errors: Number(summaryRaw.gaia_lookup_errors) || 0,
       render_errors: Number(summaryRaw.render_errors) || 0,
       returned: 0,
       truncated: !!summaryRaw.truncated,
@@ -3373,6 +3398,7 @@ async function handleFinkInternal(request, env, url) {
       }
       const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : null);
       const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : {};
+      const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : {};
       const rec = {
         objectId: cleanStr(a.objectId, 80),
         candid: cleanStr(a.candid, 80),
@@ -3397,6 +3423,19 @@ async function handleFinkInternal(request, env, url) {
           radius_arcsec: numOrNull(tc.radius_arcsec) ?? summary.tns_radius_arcsec,
           csv_date: cleanStr(tc.csv_date || summary.tns_csv_date, 60),
         },
+        gaia_check: {
+          checked: gc.checked === true,
+          variable: false,
+          catalog: cleanStr(gc.catalog || summary.gaia_catalog || "gaiadr4.gaia_source", 80),
+          radius_arcsec: numOrNull(gc.radius_arcsec) ?? summary.gaia_radius_arcsec,
+          n_sources: Number(gc.n_sources) || 0,
+          nearest_source_id: cleanStr(gc.nearest_source_id, 80),
+          nearest_flag: cleanStr(gc.nearest_flag, 40),
+          nearest_best_class: cleanStr(gc.nearest_best_class, 80),
+          nearest_gmag: numOrNull(gc.nearest_gmag),
+          nearest_separation_arcsec: numOrNull(gc.nearest_separation_arcsec),
+          possible_count: Number(gc.possible_count) || 0,
+        },
       };
       let img = "";
       const rawImg = typeof a.image_png_base64 === "string" ? a.image_png_base64.trim() : "";
@@ -3407,7 +3446,7 @@ async function handleFinkInternal(request, env, url) {
       alertImages.push(img);
     }
     summary.returned = alerts.length;
-    summary.tns_unknown = alerts.length;
+    summary.gaia_unknown = alerts.length;
     summary.finished_at = summary.finished_at || new Date().toISOString();
     const nowIso = new Date().toISOString();
     await env.DB.prepare("DELETE FROM fink_alerts WHERE scan_id = ?").bind(id).run();
