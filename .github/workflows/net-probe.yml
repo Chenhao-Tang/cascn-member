@@ -6,24 +6,51 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
-      - name: Probe mirrors
+      - name: Probe Gaia DR4 async TAP
         run: |
-          echo "== vizier china-vo =="
-          curl -sS -m 30 -A 'Mozilla/5.0' 'https://vizier.china-vo.org/viz-bin/asu-tsv?-source=I/358/vclassre&-out.max=1' -w '\nHTTP %{http_code}\n' | head -c 900
-          echo
-          echo "== vizier cfa =="
-          curl -sSL -m 30 -A 'Mozilla/5.0' 'https://vizier.cfa.harvard.edu/viz-bin/asu-tsv?-source=I/358/vclassre&-out.max=1' -w '\nHTTP %{http_code}\n' | head -c 900
-          echo
-          echo "== gaia aip =="
-          curl -sS -m 30 -G 'https://gaia.aip.de/tap/sync' --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' --data-urlencode "QUERY=SELECT TOP 1 table_name FROM TAP_SCHEMA.tables" -w '\nHTTP %{http_code}\n' | head -c 700
-          echo
-          echo "== gaia ari =="
-          curl -sS -m 30 -G 'https://gaia.ari.uni-heidelberg.de/tap/sync' --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' --data-urlencode "QUERY=SELECT TOP 1 table_name FROM TAP_SCHEMA.tables" -w '\nHTTP %{http_code}\n' | head -c 700
-          echo
-          echo "== gaia esa async capability =="
-          curl -sS -m 30 'https://gea.esac.esa.int/tap-server/tap/capabilities' -w '\nHTTP %{http_code}\n' | head -c 1500
-          echo
-          echo "== gaia esa sync retry =="
-          curl -sS -m 45 -G 'https://gea.esac.esa.int/tap-server/tap/sync' --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' --data-urlencode "QUERY=SELECT TOP 2 source_id, ra, dec, phot_variable_flag FROM gaiadr4.gaia_source WHERE phot_variable_flag = 'VARIABLE' AND ra BETWEEN 180 AND 181" -w '\nHTTP %{http_code}\n' | head -c 900
+          python3 - <<'PY'
+          import urllib.request, urllib.parse, json, time, re
+          base='https://gea.esac.esa.int/tap-server/tap'
+          q=("SELECT TOP 20 source_id, ra, dec, phot_variable_flag, phot_g_mean_mag "
+             "FROM gaiadr4.gaia_source "
+             "WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 180.0, 0.0, 0.05)) "
+             "AND phot_variable_flag = 'VARIABLE'")
+          params={'REQUEST':'doQuery','LANG':'ADQL','FORMAT':'json','QUERY':q}
+          url=base+'/async?'+urllib.parse.urlencode(params)
+          req=urllib.request.Request(url,headers={'User-Agent':'cascn-fink-vet/1.0'})
+          for attempt in range(3):
+              try:
+                  r=urllib.request.urlopen(req,timeout=45)
+                  print('async status',r.status,'url',r.geturl(),'loc',r.headers.get('Location'))
+                  loc=r.headers.get('Location') or r.geturl()
+                  print(r.read()[:300])
+                  break
+              except Exception as e:
+                  print('start ERR',type(e).__name__,e)
+                  if hasattr(e,'read'): print(e.read().decode('utf-8','replace')[:300])
+                  time.sleep(3)
+          else:
+              raise SystemExit(1)
+          if loc.startswith('/'):
+              loc=base.split('/tap')[0]+loc
+          for i in range(35):
+              time.sleep(4)
+              try:
+                  rr=urllib.request.urlopen(urllib.request.Request(loc,headers={'User-Agent':'cascn-fink-vet/1.0'}),timeout=30)
+                  body=rr.read().decode('utf-8','replace')
+                  m=re.search(r'<phase>([^<]+)</phase>',body)
+                  phase=m.group(1) if m else '?'
+                  print('poll',i,phase,body[:120].replace('\n',' '))
+                  if phase=='COMPLETED':
+                      res=urllib.request.urlopen(urllib.request.Request(loc.rstrip('/')+'/results?format=json',headers={'User-Agent':'cascn-fink-vet/1.0'}),timeout=30)
+                      print('RESULT',res.status,res.read().decode('utf-8','replace')[:1500])
+                      break
+                  if phase=='ERROR':
+                      print('ERRBODY',body[:1500]); break
+              except Exception as e:
+                  print('poll ERR',type(e).__name__,e)
+          else:
+              print('timed out polling')
+          PY
