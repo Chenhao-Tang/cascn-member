@@ -1,0 +1,33 @@
+name: tmp tns probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: probe
+        run: |
+          URL='https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip'
+          echo '--- curl default UA'
+          curl -sS -o /tmp/a.bin -D /tmp/a.hdr -w 'code=%{http_code} size=%{size_download}\n' -A 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}' "$URL" || true
+          head -8 /tmp/a.hdr || true; head -c 300 /tmp/a.bin; echo
+          echo '--- curl browser UA'
+          curl -sS -o /tmp/b.bin -w 'code=%{http_code} size=%{size_download}\n' -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36' "$URL" || true
+          head -c 200 /tmp/b.bin; echo
+          echo '--- wget guest UA'
+          wget -q -S -U 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}' -O /tmp/c.bin "$URL" 2>&1 | head -12 || true
+          ls -l /tmp/c.bin || true
+          echo '--- python urllib'
+          python3 - <<'PY'
+import urllib.request
+u='https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip'
+r=urllib.request.Request(u, headers={'User-Agent':'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}','Accept':'application/zip'})
+try:
+    with urllib.request.urlopen(r, timeout=30) as f:
+        print('status', f.status, 'len', f.headers.get('content-length'), 'server', f.headers.get('server'))
+        print('first', f.read(100)[:100])
+except Exception as e:
+    print('ERR', repr(e))
+    if hasattr(e,'read'): print(e.read()[:300])
+PY
+          echo '--- action ip'
+          curl -sS https://api.ipify.org; echo
