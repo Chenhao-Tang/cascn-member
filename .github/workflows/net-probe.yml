@@ -6,27 +6,24 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
-      - name: Probe VizieR and Gaia DR4 TAP
+      - name: Probe mirrors
         run: |
-          echo "== VizieR TAP schema =="
-          curl -sS -m 45 -G 'https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync' \
-            --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' \
-            --data-urlencode "QUERY=SELECT TOP 20 table_name, description FROM TAP_SCHEMA.tables WHERE table_name LIKE 'I/%' AND (description LIKE '%Gaia DR4%' OR table_name LIKE 'I/36%' OR table_name LIKE 'I/37%')" \
-            -w '\nHTTP %{http_code}\n' | head -c 3000
+          echo "== vizier china-vo =="
+          curl -sS -m 30 -A 'Mozilla/5.0' 'https://vizier.china-vo.org/viz-bin/asu-tsv?-source=I/358/vclassre&-out.max=1' -w '\nHTTP %{http_code}\n' | head -c 900
           echo
-          echo "== VizieR ASU DR3 test =="
-          curl -sS -m 30 -A 'Mozilla/5.0' 'https://vizier.cds.unistra.fr/viz-bin/asu-tsv?-source=I/358/vclassre&-out.max=1' -w '\nHTTP %{http_code}\n' | head -c 800
+          echo "== vizier cfa =="
+          curl -sSL -m 30 -A 'Mozilla/5.0' 'https://vizier.cfa.harvard.edu/viz-bin/asu-tsv?-source=I/358/vclassre&-out.max=1' -w '\nHTTP %{http_code}\n' | head -c 900
           echo
-          echo "== Gaia ESA TAP DR4 =="
-          curl -sS -m 60 -G 'https://gea.esac.esa.int/tap-server/tap/sync' \
-            --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' \
-            --data-urlencode "QUERY=SELECT TOP 3 source_id, ra, dec, phot_variable_flag FROM gaiadr4.gaia_source WHERE phot_variable_flag = 'VARIABLE'" \
-            -w '\nHTTP %{http_code}\n' | head -c 1200
+          echo "== gaia aip =="
+          curl -sS -m 30 -G 'https://gaia.aip.de/tap/sync' --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' --data-urlencode "QUERY=SELECT TOP 1 table_name FROM TAP_SCHEMA.tables" -w '\nHTTP %{http_code}\n' | head -c 700
           echo
-          echo "== Gaia ESA TAP vari_classifier_result =="
-          curl -sS -m 60 -G 'https://gea.esac.esa.int/tap-server/tap/sync' \
-            --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' \
-            --data-urlencode "QUERY=SELECT TOP 3 source_id, classifier_name, classifier_best_class_name, classifier_best_class_prob, prob_variable, prob_sn FROM gaiadr4.vari_classifier_result WHERE classifier_name = 'Ovr' AND classifier_best_class_name IS NOT NULL" \
-            -w '\nHTTP %{http_code}\n' | head -c 1200
+          echo "== gaia ari =="
+          curl -sS -m 30 -G 'https://gaia.ari.uni-heidelberg.de/tap/sync' --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' --data-urlencode "QUERY=SELECT TOP 1 table_name FROM TAP_SCHEMA.tables" -w '\nHTTP %{http_code}\n' | head -c 700
+          echo
+          echo "== gaia esa async capability =="
+          curl -sS -m 30 'https://gea.esac.esa.int/tap-server/tap/capabilities' -w '\nHTTP %{http_code}\n' | head -c 1500
+          echo
+          echo "== gaia esa sync retry =="
+          curl -sS -m 45 -G 'https://gea.esac.esa.int/tap-server/tap/sync' --data-urlencode 'REQUEST=doQuery' --data-urlencode 'LANG=ADQL' --data-urlencode 'FORMAT=json' --data-urlencode "QUERY=SELECT TOP 2 source_id, ra, dec, phot_variable_flag FROM gaiadr4.gaia_source WHERE phot_variable_flag = 'VARIABLE' AND ra BETWEEN 180 AND 181" -w '\nHTTP %{http_code}\n' | head -c 900
