@@ -23,16 +23,16 @@ jobs:
           ls -l /tmp/c.bin || true
           echo '--- python urllib'
           python3 - <<'PY'
-import urllib.request
-u='https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip'
-r=urllib.request.Request(u, headers={'User-Agent':'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}','Accept':'application/zip'})
-try:
-    with urllib.request.urlopen(r, timeout=30) as f:
-        print('status', f.status, 'len', f.headers.get('content-length'), 'server', f.headers.get('server'))
-        print('first', f.read(100)[:100])
-except Exception as e:
-    print('ERR', repr(e))
-    if hasattr(e,'read'): print(e.read()[:300])
-PY
+          import urllib.request
+          u='https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip'
+          r=urllib.request.Request(u, headers={'User-Agent':'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}','Accept':'application/zip'})
+          try:
+              with urllib.request.urlopen(r, timeout=30) as f:
+                  print('status', f.status, 'len', f.headers.get('content-length'), 'server', f.headers.get('server'))
+                  print('first', f.read(100)[:100])
+          except Exception as e:
+              print('ERR', repr(e))
+              if hasattr(e,'read'): print(e.read()[:300])
+          PY
           echo '--- action ip'
           curl -sS https://api.ipify.org; echo
