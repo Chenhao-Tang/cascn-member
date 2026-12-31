@@ -1,4 +1,4 @@
-name: SDSS DR9 manual nearest-galaxy check
+name: SDSS nearest-galaxy manual check
 
 on:
   workflow_dispatch:
@@ -41,7 +41,7 @@ jobs:
       - name: Checkout public CASCN repository
         uses: actions/checkout@v4
 
-      - name: Query SDSS DR9 nearest galaxy and report back to Worker
+      - name: Query SDSS nearest galaxy and report back to Worker
         env:
           ALERT_ID: ${{ inputs.alert_id }}
           OBJECT_ID: ${{ inputs.object_id }}

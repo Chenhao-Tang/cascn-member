@@ -1752,9 +1752,9 @@ function scheduleCandidatePolling(slug, alertId) {
       else if (gPending && timedOut) { toast("Gaia DR4 查询较慢，请稍后刷新页面查看结果", "err"); gaiaNotified = true; }
     }
     if (!sdssNotified) {
-      if (sStatus === "done") { toast("SDSS DR9 最近星系查询完成", "ok"); sdssNotified = true; }
-      else if (sStatus === "failed") { toast(sc.manual_error || "SDSS DR9 最近星系查询失败", "err"); sdssNotified = true; }
-      else if (sPending && timedOut) { toast("SDSS DR9 查询较慢，请稍后刷新页面查看结果", "err"); sdssNotified = true; }
+      if (sStatus === "done") { toast("SDSS 最近星系查询完成", "ok"); sdssNotified = true; }
+      else if (sStatus === "failed") { toast(sc.manual_error || "SDSS 最近星系查询失败", "err"); sdssNotified = true; }
+      else if (sPending && timedOut) { toast("SDSS 查询较慢，请稍后刷新页面查看结果", "err"); sdssNotified = true; }
     }
     const root = $("#view-root");
     if (root && state.view === "finkCandidate") await renderFinkCandidate(root);
@@ -1946,11 +1946,11 @@ async function renderFinkCandidate(root) {
   let sdssBadge;
   if (sStatus === "done") {
     sdssBadge = sdssNearest
-      ? `<span class="badge badge-ok">SDSS DR9 最近星系 ${fmtNum(sdssNearest.separation_arcsec, 2)}″</span>`
-      : '<span class="badge badge-muted">SDSS DR9 半径内无星系</span>';
-  } else if (sStatus === "pending") sdssBadge = '<span class="badge badge-urgent">SDSS DR9 查询中…</span>';
-  else if (sStatus === "failed") sdssBadge = '<span class="badge badge-high">SDSS DR9 查询失败</span>';
-  else sdssBadge = '<span class="badge badge-muted">SDSS DR9 未查询</span>';
+      ? `<span class="badge badge-ok">SDSS 最近星系 ${fmtNum(sdssNearest.separation_arcsec, 2)}″</span>`
+      : '<span class="badge badge-muted">SDSS 半径内无星系</span>';
+  } else if (sStatus === "pending") sdssBadge = '<span class="badge badge-urgent">SDSS 查询中…</span>';
+  else if (sStatus === "failed") sdssBadge = '<span class="badge badge-high">SDSS 查询失败</span>';
+  else sdssBadge = '<span class="badge badge-muted">SDSS 未查询</span>';
 
   const coordDeg = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
     ? `RA ${fmtNum(a.ra, 6)}° · Dec ${fmtNum(a.dec, 6)}°`
@@ -2050,7 +2050,7 @@ async function renderFinkCandidate(root) {
         <td>${esc(candVal(g.clean))}</td>
       </tr>`;
     }).join("");
-    sdssMatchesHtml = `<p class="hint">半径内共 ${Number(sc && sc.n_galaxies) || sdssMatches.length} 个 SDSS DR9 星系（最多列出前 20 个）。</p>
+    sdssMatchesHtml = `<p class="hint">半径内共 ${Number(sc && sc.n_galaxies) || sdssMatches.length} 个 SDSS 星系（最多列出前 20 个）。</p>
       <div class="cand-table-wrap"><table class="cand-table">
         <thead><tr><th>objID</th><th>RA (°)</th><th>Dec (°)</th><th>角距</th><th>r 星等</th><th>clean</th></tr></thead>
         <tbody>${rows}</tbody>
@@ -2219,25 +2219,25 @@ async function renderFinkCandidate(root) {
 
       <section class="card">
         <div class="cand-section-head">
-          <div><h3>SDSS DR9 最近星系查询</h3><p class="hint">通过 SDSS DR9 SkyServer 的 <span class="mono">Galaxy</span> 表做锥形搜索，返回最近星系的坐标、角距、星等、形态参数、Photo-z 与 SpecObj 光谱红移；手动查询由公开仓库 GitHub Action 执行并回传结果。</p></div>
+          <div><h3>SDSS 最近星系查询（DR9 天区 / SkyServer DR18）</h3><p class="hint">官方 DR9 SQL 端点已返回 404，因此改用 SDSS SkyServer 当前累积的 <span class="mono">DR18 Galaxy</span> 视图（包含 SDSS DR9 成像天区与目标）做锥形搜索，返回最近星系的坐标、角距、星等、形态参数、Photo-z 与 SpecObj 光谱红移；手动查询由公开仓库 GitHub Action 执行并回传结果。</p></div>
           ${sdssBadge}
         </div>
         ${sdssNearest
           ? `<h4 class="cand-subhead">最近星系参数</h4>${candKvRows(sdssRows)}`
           : (sStatus === "done"
-            ? '<p class="hint">该搜索半径内没有找到 SDSS DR9 Galaxy 表中的星系。</p>'
-            : '<p class="hint">尚未查询 SDSS DR9 最近星系。</p>')}
+            ? '<p class="hint">该搜索半径内没有找到 SDSS Galaxy 表中的星系。</p>'
+            : '<p class="hint">尚未查询 SDSS 最近星系。</p>')}
         ${sm ? candKvRows([
-          ["查询来源", esc(sm.source || sm.catalog || "SDSS SkyServer DR9 SQL Search")],
+          ["查询来源", esc(sm.source || sm.catalog || "SDSS SkyServer DR18 SQL Search")],
           ["完成时间", esc(fmtTime(sm.checked_at) || sm.checked_at || "—")],
           ...(sm.elapsed_sec !== null && sm.elapsed_sec !== undefined ? [["云端耗时", `${fmtNum(sm.elapsed_sec, 1)} s`]] : []),
           ["半径内星系数量", String(Number(sm.n_galaxies) || 0)],
         ]) : ""}
         ${sdssMatchesHtml}
-        ${sStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 SDSS DR9 SkyServer 提交 Galaxy/Photoz/SpecObj 查询，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
+        ${sStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 SDSS SkyServer 提交 Galaxy/Photoz/SpecObj 查询，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
         <div class="cand-action-row">
           <label class="cand-inline-label">搜索半径 <input id="cand-sdss-radius" class="cand-radius-input" type="number" min="5" max="120" step="1" value="${sc && sc.manual_radius_arcsec ? Number(sc.manual_radius_arcsec) : (sc && sc.radius_arcsec ? Number(sc.radius_arcsec) : 30)}"> 角秒</label>
-          <button id="cand-sdss-btn" class="btn" type="button" ${sStatus === "pending" ? "disabled" : ""}>${sStatus === "pending" ? "SDSS 查询中…" : "查询 SDSS DR9 最近星系"}</button>
+          <button id="cand-sdss-btn" class="btn" type="button" ${sStatus === "pending" ? "disabled" : ""}>${sStatus === "pending" ? "SDSS 查询中…" : "查询 SDSS 最近星系"}</button>
           <span class="hint">返回最近一个 Galaxy 的完整参数与角距，并附带半径内星系列表。</span>
         </div>
       </section>
@@ -2327,8 +2327,8 @@ async function renderFinkCandidate(root) {
         method: "POST",
         body: { radius_arcsec: radius },
       });
-      if (!res.ok) toast(res.data.message || "启动 SDSS DR9 最近星系查询失败", "err");
-      else toast(res.data.message || "已提交 SDSS DR9 最近星系查询", "ok");
+      if (!res.ok) toast(res.data.message || "启动 SDSS 最近星系查询失败", "err");
+      else toast(res.data.message || "已提交 SDSS 最近星系查询", "ok");
       await renderFinkCandidate(root);
     });
   }

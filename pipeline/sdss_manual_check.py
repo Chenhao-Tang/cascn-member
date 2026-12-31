@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Manual SDSS DR9 nearest-galaxy lookup for one CASCN Fink candidate.
+"""Manual SDSS nearest-galaxy lookup (DR9 imaging fields; SkyServer DR18 catalog) for one CASCN Fink candidate.
 
 Triggered by the member-center Worker through GitHub Actions workflow_dispatch,
 because the Cloudflare Worker egress cannot reliably reach the SDSS SkyServer.
-The runner queries the SDSS DR9 Galaxy view around the candidate, computes the
+The runner queries the SDSS Galaxy view (SkyServer DR18, cumulative DR9+ imaging) around the candidate, computes the
 angular separation, fetches photo-z / spectroscopic redshift for the nearest
 galaxy, and POSTs the result back to the Worker with the shared internal secret.
 """
@@ -19,15 +19,12 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-SDSS_CATALOG = "SDSS DR9 Galaxy (SkyServer)"
+SDSS_CATALOG = "SDSS DR18 Galaxy (SkyServer, cumulative SDSS DR9+ imaging)"
 SDSS_UA = "cascn-fink-sdss-manual/1.0"
 # SkyServer DR9 SQL Search web service.  The SciScript-Python client uses the
 # same SearchTools/SqlSearch endpoint (format=csv) under the release path.
 SDSS_SQL_ENDPOINTS = [
     "https://skyserver.sdss.org/dr18/SkyServerWS/SearchTools/SqlSearch",
-    "https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch",
-    "https://skyserver.sdss.org/dr16/SkyServerWS/SearchTools/SqlSearch",
-    "https://skyserver.sdss.org/dr9/SkyServerWS/SearchTools/SqlSearch",
 ]
 
 GALAXY_COLUMNS = [
@@ -151,7 +148,7 @@ def query_sdss(sql, max_attempts=3, timeout=35):
                 errors.append(f"{endpoint} -> {type(exc).__name__}: {exc}")
         if attempt + 1 < max(1, int(max_attempts)):
             time.sleep(2.0 + 2.0 * attempt)
-    raise SdssLookupError("SDSS DR9 SQL query failed: " + " | ".join(errors[-8:]))
+    raise SdssLookupError("SDSS SQL query failed: " + " | ".join(errors[-8:]))
 
 
 def galaxy_dict(row, cand_ra, cand_dec):
@@ -186,7 +183,7 @@ def galaxy_dict(row, cand_ra, cand_dec):
 
 
 def attach_redshifts(galaxy):
-    """Attach SDSS DR9 Photoz and SpecObj values for the nearest galaxy."""
+    """Attach SDSS Photoz and SpecObj values for the nearest galaxy."""
     obj_id = galaxy.get("objID")
     if obj_id:
         try:
@@ -301,7 +298,7 @@ def main():
             "checked_at": now_iso(),
             "elapsed_sec": round(time.time() - started, 2),
             "catalog": SDSS_CATALOG,
-            "source": "SDSS SkyServer DR9 SQL Search (Galaxy + Photoz + SpecObj)",
+            "source": "SDSS SkyServer DR18 SQL Search (Galaxy + Photoz + SpecObj)",
             "radius_arcsec": radius,
             "n_galaxies": len(matches),
             "nearest": nearest,

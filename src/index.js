@@ -4053,8 +4053,8 @@ async function handleFinkInternal(request, env, url) {
     const outSc = {
       ...prevSc,
       checked: true,
-      catalog: cleanStr(sc.catalog || "SDSS DR9 Galaxy (SkyServer)", 120),
-      source: cleanStr(sc.source || "SDSS SkyServer DR9 SQL Search", 160),
+      catalog: cleanStr(sc.catalog || "SDSS DR18 Galaxy (SkyServer, cumulative SDSS DR9+ imaging)", 120),
+      source: cleanStr(sc.source || "SDSS SkyServer DR18 SQL Search", 160),
       radius_arcsec: radius,
       n_galaxies: nGalaxies === null ? matches.length : Math.max(0, Math.floor(nGalaxies)),
       nearest,
@@ -4063,8 +4063,8 @@ async function handleFinkInternal(request, env, url) {
       manual_checked_at: checkedAt,
       manual_error: "",
       manual: {
-        source: cleanStr(sc.source || "SDSS SkyServer DR9 SQL Search", 160),
-        catalog: cleanStr(sc.catalog || "SDSS DR9 Galaxy (SkyServer)", 120),
+        source: cleanStr(sc.source || "SDSS SkyServer DR18 SQL Search", 160),
+        catalog: cleanStr(sc.catalog || "SDSS DR18 Galaxy (SkyServer, cumulative SDSS DR9+ imaging)", 120),
         checked_at: checkedAt,
         radius_arcsec: radius,
         elapsed_sec: finkNumOrNull(body.elapsed_sec ?? sc.elapsed_sec),
@@ -4094,7 +4094,7 @@ async function handleFinkInternal(request, env, url) {
     prev.sdss_check = {
       ...prevSc,
       manual_status: "failed",
-      manual_error: cleanStr(body.error || "SDSS DR9 最近星系查询失败", 400),
+      manual_error: cleanStr(body.error || "SDSS 最近星系查询失败", 400),
       manual_failed_at: now,
     };
     prev.updated_at = now;
@@ -4273,7 +4273,7 @@ async function handleFink(request, env, user, path) {
     const meta = finkPayload(alert);
     const ra = finkNumOrNull(meta.ra);
     const dec = finkNumOrNull(meta.dec);
-    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 SDSS DR9 星系", 400, "bad_coords");
+    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 SDSS 星系", 400, "bad_coords");
     const radius = Math.max(5, Math.min(Number(body.radius_arcsec) || 30, 120));
     const now = new Date().toISOString();
     const prevSc = meta.sdss_check && typeof meta.sdss_check === "object" ? meta.sdss_check : {};
@@ -4292,7 +4292,7 @@ async function handleFink(request, env, user, path) {
     const trig = await dispatchSdssWorkflow(env, id, meta, radius);
     if (!trig.ok) {
       meta.sdss_check.manual_status = "failed";
-      meta.sdss_check.manual_error = cleanStr(`启动云端 SDSS DR9 查询失败：${trig.error}`, 400);
+      meta.sdss_check.manual_error = cleanStr(`启动云端 SDSS 查询失败：${trig.error}`, 400);
       meta.sdss_check.manual_failed_at = new Date().toISOString();
       await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
         .bind(JSON.stringify(meta), id)
@@ -4307,7 +4307,7 @@ async function handleFink(request, env, user, path) {
     const detail = await candidateDetailShape(env, alert, meta);
     return json({
       ok: true, pending: true, alert_id: id,
-      message: "已提交 SDSS DR9 最近星系查询任务，等待 GitHub Action 返回结果…",
+      message: "已提交 SDSS 最近星系查询任务，等待 GitHub Action 返回结果…",
       candidate: detail.candidate,
     }, 202);
   }
