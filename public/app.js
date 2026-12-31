@@ -1722,13 +1722,14 @@ async function renderCandidateView() {
   }
 }
 
-function scheduleCandidatePolling(slug, alertId) {
+function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPendingInit = false) {
   stopCandidatePolling();
   const started = Date.now();
   const maxMs = 5 * 60 * 1000;
   const path = `/api/fink/candidates/${encodeURIComponent(slug)}${alertId ? `?alert=${alertId}` : ""}`;
-  let gaiaNotified = false;
-  let sdssNotified = false;
+  // Only toast for checks that were pending when polling started.
+  let gaiaNotified = !gaiaPendingInit;
+  let sdssNotified = !sdssPendingInit;
   const tick = async () => {
     const cur = state.candidate;
     if (state.view !== "finkCandidate" || !cur || cur.slug !== slug) return;
@@ -2332,7 +2333,9 @@ async function renderFinkCandidate(root) {
       await renderFinkCandidate(root);
     });
   }
-  if (gStatus === "pending" || sStatus === "pending") scheduleCandidatePolling(slug, alertId);
+  if (gStatus === "pending" || sStatus === "pending") {
+    scheduleCandidatePolling(slug, alertId, gStatus === "pending", sStatus === "pending");
+  }
 }
 
 /* 候选详情页 URL 路由：点击 [data-candidate-link] 走前端路由，支持浏览器前进/后退 */
