@@ -481,7 +481,7 @@ async function renderDashboard(root) {
           <h3>Fink 超新星查验</h3>
           <p class="muted">${latestFink
             ? `最近查验 #${latestFink.id}：${esc((FINK_STATUS_LABELS[latestFink.status] || [latestFink.status])[0])}${latestFink.status === "done" ? `，回传 SN / 变星 / TDE 警报 ${(latestFink.results || []).length} 条` : ""}。`
-            : "从 Fink 候选流拉取警报，使用 CNN 分类并将 SN / 变星 / TDE 候选回传给超级管理员。"}</p>
+            : "从 Fink 候选流拉取警报，使用 ASTER 模型分类并将 SN / 变星 / TDE 候选回传给超级管理员。"}</p>
         </div>
         <button class="btn btn-small" type="button" data-go="fink">进入 Fink 超新星查验</button>
       </div>
@@ -1450,7 +1450,7 @@ async function renderVerify(root) {
   if (checks.some((c) => ["queued", "processing"].includes(c.status))) scheduleVerifyPolling();
 }
 
-/* ---------- Fink 超新星查验（仅超级管理员，候选流 -> CNN -> SN / variable / TDE） ---------- */
+/* ---------- Fink 超新星查验（仅超级管理员，候选流 -> ASTER -> SN / variable / TDE） ---------- */
 
 let finkPollTimer = null;
 
@@ -1513,7 +1513,7 @@ function finkAlertCard(a, showTriage = false) {
         <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? (tnsKnown ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 非已知</span>') : ""} ${gc && gc.checked ? (gc.variable ? `<span class="badge badge-high">${esc(varLabel)} 已知变星</span>` : `<span class="badge badge-ok">${esc(varLabel)} 非已知</span>`) : ""}</h4>
         <p class="meta" style="margin-top:4px">${metaBits}</p>
       </div>
-      <div class="badges"><span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 3)}</span></div>
+      <div class="badges"><span class="badge badge-muted">ASTER 置信度 ${fmtNum(a.score, 3)}</span></div>
     </div>
     ${a.image_url ? `<div class="fink-triplet-wrap"><img class="fink-triplet" src="${esc(a.image_url)}" alt="${esc(a.objectId || "")} 三视图：Science / Template / Difference" loading="lazy" /></div>` : ""}
     <div class="fink-prob-grid">
@@ -1538,9 +1538,9 @@ function finkSummaryBits(s) {
   const c = sum.class_counts || {};
   const bits = [];
   if (sum.alerts_seen !== undefined) bits.push(`收到警报 ${Number(sum.alerts_seen) || 0} 条`);
-  if (sum.alerts_classified !== undefined) bits.push(`模型分类 ${Number(sum.alerts_classified) || 0} 条`);
+  if (sum.alerts_classified !== undefined) bits.push(`ASTER 分类 ${Number(sum.alerts_classified) || 0} 条`);
   bits.push(`SN ${Number(c.SN) || 0} · 变星 ${Number(c.variable) || 0} · TDE ${Number(c.TDE) || 0} · bogus ${Number(c.bogus) || 0}`);
-  if (sum.model_candidates !== undefined) bits.push(`模型候选 ${Number(sum.model_candidates) || 0} 条`);
+  if (sum.model_candidates !== undefined) bits.push(`ASTER 候选 ${Number(sum.model_candidates) || 0} 条`);
   if (sum.tns_excluded !== undefined) {
     const ec = sum.tns_excluded_classes || {};
     bits.push(`TNS 已知剔除 ${Number(sum.tns_excluded) || 0} 条（SN ${Number(ec.SN) || 0} · 变星 ${Number(ec.variable) || 0} · TDE ${Number(ec.TDE) || 0}）`);
@@ -1561,7 +1561,7 @@ function finkSummaryBits(s) {
   if (sum.render_errors) bits.push(`三视图渲染失败 ${Number(sum.render_errors)} 条`);
   if (sum.decode_errors) bits.push(`解码失败 ${Number(sum.decode_errors)} 条`);
   if (sum.elapsed_sec !== undefined) bits.push(`耗时 ${fmtNum(sum.elapsed_sec, 1)} s`);
-  if (sum.model) bits.push(`模型 ${esc(sum.model)}${sum.model_epoch !== null && sum.model_epoch !== undefined ? `（epoch ${esc(sum.model_epoch)}）` : ""}`);
+  if (sum.model) bits.push(`ASTER${sum.model === "ASTER" ? "" : `（旧记录 ${esc(sum.model)}）`}${sum.model_epoch !== null && sum.model_epoch !== undefined ? `（epoch ${esc(sum.model_epoch)}）` : ""}`);
   return bits;
 }
 
@@ -1572,7 +1572,7 @@ function finkScanCard(s, detailed = true) {
   const bits = finkSummaryBits(s).map((x) => `<span>${x}</span>`).join("");
   let body = "";
   if (s.status === "queued" || s.status === "processing") {
-    body = `<p class="hint">${s.status === "processing" ? "GitHub Action 正在拉取 Fink 候选警报流并用模型分类，完成后只把 SN / 变星 / TDE 回传给超级管理员。页面每 6 秒自动刷新…" : "已进入云端 Fink 查验队列，等待 GitHub Action 启动…"}</p>`;
+    body = `<p class="hint">${s.status === "processing" ? "GitHub Action 正在拉取 Fink 候选警报流并用 ASTER 模型分类，完成后只把 SN / 变星 / TDE 回传给超级管理员。页面每 6 秒自动刷新…" : "已进入云端 Fink 查验队列，等待 GitHub Action 启动…"}</p>`;
   } else if (s.status === "failed") {
     body = `<p class="hint err">Fink 查验失败：${esc(s.error || "未知错误")}</p>`;
   } else if (s.status === "done") {
@@ -1613,7 +1613,7 @@ async function renderFinkVet(root) {
       <div class="news-admin-head">
         <div>
           <h3>Fink 超新星查验</h3>
-          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星即剔除）<strong>剔除已知变星</strong>；只把 TNS 与 VSX 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
+          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用 ASTER 模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星即剔除）<strong>剔除已知变星</strong>；只把 TNS 与 VSX 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
         </div>
         <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
       </div>
@@ -2331,9 +2331,9 @@ async function renderFinkCandidate(root) {
       ["查验状态", esc(FINK_STATUS_LABELS[scan.status] ? FINK_STATUS_LABELS[scan.status][0] : (scan.status || "—"))],
       ["发起时间", esc(fmtTime(scan.created_at) || "—")],
       ["完成时间", esc(fmtTime(scan.finished_at) || "—")],
-      ["模型", scan.summary && scan.summary.model ? `${esc(scan.summary.model)}${scan.summary.model_epoch ? `（epoch ${esc(scan.summary.model_epoch)}）` : ""}` : "—"],
+      ["ASTER", scan.summary && scan.summary.model ? `${esc(scan.summary.model)}${scan.summary.model_epoch ? `（epoch ${esc(scan.summary.model_epoch)}）` : ""}` : "—"],
       ["本轮统计", scan.summary && scan.summary.returned !== undefined
-        ? `收到警报 ${Number(scan.summary.alerts_seen) || 0} 条 · 模型候选 ${Number(scan.summary.model_candidates) || 0} 条 · TNS 已知剔除 ${Number(scan.summary.tns_excluded) || 0} 条 · ${/vsx/i.test(scan.summary.gaia_catalog || "") || !scan.summary.gaia_catalog ? "VSX" : "Gaia DR4"} 已知变星剔除 ${Number(scan.summary.gaia_excluded) || 0} 条 · 非已知回传 ${Number(scan.summary.returned) || 0} 条`
+        ? `收到警报 ${Number(scan.summary.alerts_seen) || 0} 条 · ASTER 候选 ${Number(scan.summary.model_candidates) || 0} 条 · TNS 已知剔除 ${Number(scan.summary.tns_excluded) || 0} 条 · ${/vsx/i.test(scan.summary.gaia_catalog || "") || !scan.summary.gaia_catalog ? "VSX" : "Gaia DR4"} 已知变星剔除 ${Number(scan.summary.gaia_excluded) || 0} 条 · 非已知回传 ${Number(scan.summary.returned) || 0} 条`
         : "—"],
     ])}
   </section>` : "";
@@ -2354,7 +2354,7 @@ async function renderFinkCandidate(root) {
             <h2 class="cand-title">${esc(objectId)}</h2>
             <div class="cand-badge-line">
               <span class="badge ${pl[1]}">${esc(pl[0])}</span>
-              <span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 4)}</span>
+              <span class="badge badge-muted">ASTER 置信度 ${fmtNum(a.score, 4)}</span>
               ${tnsBadge}
               ${gaiaBadge}
               ${alertStatus === "false_positive" ? '<span class="badge badge-high">已标记为假目标</span>' : ""}
@@ -2376,17 +2376,17 @@ async function renderFinkCandidate(root) {
       </section>
 
       <section class="card">
-        <h3>模型判断</h3>
+        <h3>ASTER 判断</h3>
         ${candProbGrid(p)}
         ${candKvRows([
-          ["模型预测类型", `<span class="badge ${pl[1]}">${esc(pl[0])}</span>`],
-          ["模型置信度（最高概率）", fmtNum(a.score, 4)],
+          ["ASTER 预测类型", `<span class="badge ${pl[1]}">${esc(pl[0])}</span>`],
+          ["ASTER 置信度（最高概率）", fmtNum(a.score, 4)],
           ["预测类别索引", esc(candVal(a.pred_index))],
           ["Fink 原始分类（v:classification）", esc(a.fink_classification || "—")],
           ["警报流 topic", `<span class="mono">${esc(a.topic || "—")}</span>`],
           ["candid", `<span class="mono">${esc(a.candid || "—")}</span>`],
         ])}
-        <p class="hint">模型四分类概率由 Fink 候选警报经 CNN 计算：bogus / SN / variable / TDE。只有 TNS 与 VSX（旧记录为 Gaia DR4）均未知的 SN / 变星 / TDE 才回传到本页。</p>
+        <p class="hint">ASTER 四分类概率由 Fink 候选警报经 ASTER 模型计算：bogus / SN / variable / TDE。只有 TNS 与 VSX（旧记录为 Gaia DR4）均未知的 SN / 变星 / TDE 才回传到本页。</p>
       </section>
 
       <section class="card">

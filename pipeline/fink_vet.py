@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fink candidate stream -> ZTF/BGO transient CNN -> CASCN superadmin.
+"""Fink candidate stream -> ASTER transient classifier -> CASCN superadmin.
 
 Runs inside the public CASCN GitHub Action. Fink credentials are passed in as
 workflow_dispatch inputs at runtime and are never written into the repository.
@@ -719,7 +719,8 @@ def main():
         predict, names, load_model = load_model_module(args.model_dir)
         model_path = os.path.join(args.model_dir, "model", "model_v5.pt")
         net, ck = load_model(model_path)
-        summary["model"] = os.path.basename(model_path)
+        summary["model"] = "ASTER"
+        summary["model_file"] = os.path.basename(model_path)
         summary["model_epoch"] = ck.get("epoch")
         summary["model_val_acc"] = (ck.get("val") or {}).get("acc")
         print(
