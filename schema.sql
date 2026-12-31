@@ -193,6 +193,10 @@ CREATE TABLE IF NOT EXISTS fink_alerts (
   score REAL,
   payload TEXT NOT NULL DEFAULT '{}',
   image_png TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  triaged_at TEXT,
+  triaged_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_fink_alerts_scan ON fink_alerts(scan_id);
+CREATE INDEX IF NOT EXISTS idx_fink_alerts_status ON fink_alerts(status);

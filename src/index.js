@@ -3176,10 +3176,14 @@ function shapeFinkAlertRow(a) {
   return {
     ...meta,
     alert_id: a.id,
+    scan_id: a.scan_id ?? meta.scan_id ?? null,
     objectId: a.object_id || meta.objectId || "",
     candid: a.candid || meta.candid || "",
     pred: a.pred || meta.pred || "",
     score: a.score !== null && a.score !== undefined ? a.score : meta.score ?? null,
+    status: a.status || meta.status || "open",
+    triaged_at: a.triaged_at || meta.triaged_at || null,
+    created_at: a.created_at || meta.created_at || null,
     image_url: hasImage ? `/api/fink/alerts/${a.id}/image` : meta.image_url || "",
   };
 }
@@ -3196,7 +3200,7 @@ async function finkScanShape(env, row, alertRows = null) {
   if (alertRows === null) {
     try {
       const r = await env.DB.prepare(
-        `SELECT id, scan_id, object_id, candid, pred, score, payload,
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, created_at,
                 (image_png IS NOT NULL AND image_png != '') AS has_image
            FROM fink_alerts WHERE scan_id = ? ORDER BY score DESC, id ASC`
       )
@@ -3529,7 +3533,7 @@ async function dispatchGaiaWorkflow(env, alertId, meta, radiusArcsec) {
 
 async function finkAlertById(env, id) {
   return env.DB.prepare(
-    `SELECT id, scan_id, object_id, candid, pred, score, payload, created_at,
+    `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, triaged_by, created_at,
             (image_png IS NOT NULL AND image_png != '') AS has_image
        FROM fink_alerts WHERE id = ?`
   ).bind(Number(id)).first();
@@ -3568,12 +3572,13 @@ async function candidateDetailShape(env, row, metaOverride = null) {
   if (slug) {
     try {
       const r = await env.DB.prepare(
-        `SELECT id, scan_id, candid, pred, score, created_at
+        `SELECT id, scan_id, candid, pred, score, status, created_at
            FROM fink_alerts WHERE LOWER(object_id) = ? ORDER BY created_at DESC, id DESC LIMIT 20`
       ).bind(slug).all();
       related = (r.results || []).map((x) => ({
         alert_id: x.id, scan_id: x.scan_id, candid: x.candid, pred: x.pred,
-        score: x.score, created_at: x.created_at, page_url: finkCandidatePath(shaped.objectId, x.id),
+        score: x.score, status: x.status || "open", created_at: x.created_at,
+        page_url: finkCandidatePath(shaped.objectId, x.id),
       }));
     } catch {}
   }
@@ -3760,7 +3765,35 @@ async function handleFinkInternal(request, env, url) {
     summary.finished_at = summary.finished_at || new Date().toISOString();
     const nowIso = new Date().toISOString();
     await env.DB.prepare("DELETE FROM fink_alerts WHERE scan_id = ?").bind(id).run();
-    const stmts = alerts.map((rec, idx) =>
+    // 旧查验中尚未处理的警报必须保留；同一对象已在警报库中（无论待处理还是已标记假目标）时不重复入箱。
+    const existingOids = new Set();
+    try {
+      const ex = await env.DB.prepare("SELECT LOWER(object_id) AS oid FROM fink_alerts").all();
+      for (const row of ex.results || []) {
+        if (row && row.oid) existingOids.add(String(row.oid));
+      }
+    } catch {}
+    const orderedAlerts = alerts
+      .map((rec, idx) => ({ rec, img: alertImages[idx] || "", idx }))
+      .sort((a, b) => (Number(b.rec.score) || 0) - (Number(a.rec.score) || 0) || a.idx - b.idx);
+    const newAlerts = [];
+    const newImages = [];
+    const seenNewOids = new Set();
+    let duplicatesSkipped = 0;
+    for (const item of orderedAlerts) {
+      const oid = String(item.rec.objectId || "").toLowerCase();
+      if (!oid) continue;
+      if (existingOids.has(oid) || seenNewOids.has(oid)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      seenNewOids.add(oid);
+      newAlerts.push(item.rec);
+      newImages.push(item.img);
+    }
+    summary.new_alerts = newAlerts.length;
+    summary.duplicates_skipped = duplicatesSkipped;
+    const stmts = newAlerts.map((rec, idx) =>
       env.DB.prepare(
         `INSERT INTO fink_alerts (scan_id, object_id, candid, pred, score, payload, image_png, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -3771,7 +3804,7 @@ async function handleFinkInternal(request, env, url) {
         rec.pred,
         rec.score,
         JSON.stringify(rec),
-        alertImages[idx] || "",
+        newImages[idx] || "",
         nowIso
       )
     );
@@ -3785,7 +3818,14 @@ async function handleFinkInternal(request, env, url) {
     )
       .bind(JSON.stringify(summary).slice(0, 30000), JSON.stringify(alerts).slice(0, 300000), nowIso, id)
       .run();
-    return json({ ok: true, saved: alerts.length, images: alertImages.filter(Boolean).length, status: "done", id });
+    return json({
+      ok: true,
+      saved: newAlerts.length,
+      duplicates_skipped: duplicatesSkipped,
+      images: newImages.filter(Boolean).length,
+      status: "done",
+      id,
+    });
   }
 
   const fm = path.match(/^\/api\/fink\/internal\/fail\/(\d+)$/);
@@ -3950,13 +3990,13 @@ async function handleFink(request, env, user, path) {
     let primary = null;
     if (wantAlert > 0) {
       primary = await env.DB.prepare(
-        `SELECT id, scan_id, object_id, candid, pred, score, payload, created_at,
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, created_at,
                 (image_png IS NOT NULL AND image_png != '') AS has_image
            FROM fink_alerts WHERE id = ? AND LOWER(object_id) = ?`
       ).bind(wantAlert, slug).first();
     } else {
       primary = await env.DB.prepare(
-        `SELECT id, scan_id, object_id, candid, pred, score, payload, created_at,
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, created_at,
                 (image_png IS NOT NULL AND image_png != '') AS has_image
            FROM fink_alerts WHERE LOWER(object_id) = ?
           ORDER BY created_at DESC, id DESC LIMIT 1`
@@ -4065,6 +4105,29 @@ async function handleFink(request, env, user, path) {
     }, 202);
   }
 
+  const fpm = path.match(/^\/api\/fink\/alerts\/(\d+)\/(?:false-positive|dismiss)$/);
+  if (fpm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(fpm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const now = new Date().toISOString();
+    const note = cleanStr(body.note, 300);
+    await env.DB.prepare(
+      `UPDATE fink_alerts SET status = 'false_positive', triaged_at = ?, triaged_by = ? WHERE id = ?`
+    ).bind(now, user.id, id).run();
+    if (note) {
+      // 记录处置备注，便于后续审计（不改变 status）
+      const meta = finkPayload(alert);
+      meta.triage_note = note;
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id).run();
+    }
+    return json({ ok: true, alert_id: id, status: "false_positive", triaged_at: now });
+  }
+
   if (path === "/api/fink/scans") {
     if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
     const { results: scanRows } = await env.DB.prepare(
@@ -4077,7 +4140,7 @@ async function handleFink(request, env, user, path) {
         const ids = rows.map((r) => r.id);
         const placeholders = ids.map(() => "?").join(",");
         const { results: alertRows } = await env.DB.prepare(
-          `SELECT id, scan_id, object_id, candid, pred, score, payload,
+          `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, created_at,
                   (image_png IS NOT NULL AND image_png != '') AS has_image
              FROM fink_alerts WHERE scan_id IN (${placeholders})
             ORDER BY score DESC, id ASC`
@@ -4095,7 +4158,21 @@ async function handleFink(request, env, user, path) {
     }
     const scans = [];
     for (const row of rows) scans.push(await finkScanShape(env, row, alertMap[row.id] || []));
-    return json({ ok: true, scans });
+    let inbox = [];
+    try {
+      const ib = await env.DB.prepare(
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, created_at,
+                (image_png IS NOT NULL AND image_png != '') AS has_image
+           FROM fink_alerts
+          WHERE status = 'open'
+          ORDER BY scan_id DESC, score DESC, id ASC
+          LIMIT 500`
+      ).all();
+      inbox = (ib.results || []).map(shapeFinkAlertRow);
+    } catch {
+      inbox = [];
+    }
+    return json({ ok: true, scans, inbox, inbox_count: inbox.length });
   }
 
   if (path === "/api/fink/check") {

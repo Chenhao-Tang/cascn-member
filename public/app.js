@@ -1474,7 +1474,7 @@ function fmtNum(v, digits = 3) {
   return Number.isFinite(n) ? n.toFixed(digits) : "—";
 }
 
-function finkAlertCard(a) {
+function finkAlertCard(a, showTriage = false) {
   const pl = FINK_PRED_LABELS[a.pred] || [a.pred || "未知", "badge-muted"];
   const p = a.probabilities || {};
   const url = a.fink_url && /^https?:\/\//.test(a.fink_url)
@@ -1484,17 +1484,21 @@ function finkAlertCard(a) {
     ? `RA ${fmtNum(a.ra, 5)}° · Dec ${fmtNum(a.dec, 5)}°`
     : "";
   const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : null;
+  const tnsKnown = !!(tc && (tc.known || (tc.manual && tc.manual.known)));
   const tnsMeta = tc
-    ? `TNS 未见已知${tc.nearest_name ? `（最近 ${esc(tc.nearest_name)} 距 ${fmtNum(tc.separation_arcsec, 1)}″）` : ""}`
+    ? (tnsKnown ? `TNS 已知${tc.nearest_name ? `（${esc(tc.nearest_name)}）` : ""}` : `TNS 未见已知${tc.nearest_name ? `（最近 ${esc(tc.nearest_name)} 距 ${fmtNum(tc.separation_arcsec, 1)}″）` : ""}`)
     : "";
   const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : null;
   const gaiaMeta = gc && gc.checked
-    ? `Gaia DR4 未见已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源${gc.nearest_flag ? `，最近 ${esc(gc.nearest_flag)}${gc.nearest_gmag !== null && gc.nearest_gmag !== undefined ? ` G=${fmtNum(gc.nearest_gmag, 2)}` : ""} 距 ${fmtNum(gc.nearest_separation_arcsec, 2)}″` : ""}）`
+    ? (gc.variable
+      ? `Gaia DR4 已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源）`
+      : `Gaia DR4 未见已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源${gc.nearest_flag ? `，最近 ${esc(gc.nearest_flag)}${gc.nearest_gmag !== null && gc.nearest_gmag !== undefined ? ` G=${fmtNum(gc.nearest_gmag, 2)}` : ""} 距 ${fmtNum(gc.nearest_separation_arcsec, 2)}″` : ""}）`)
     : "";
   const href = a.objectId
     ? `/psn-${finkSlugJs(a.objectId)}${a.alert_id ? `?alert=${a.alert_id}` : ""}`
     : "";
   const metaBits = [
+    a.scan_id ? `来自查验 #${esc(a.scan_id)}` : "",
     coords,
     a.magpsf !== null && a.magpsf !== undefined ? `mag ${fmtNum(a.magpsf, 2)} ± ${fmtNum(a.sigmapsf, 3)}` : "",
     a.jd !== null && a.jd !== undefined ? `JD ${fmtNum(a.jd, 4)}` : "",
@@ -1502,10 +1506,10 @@ function finkAlertCard(a) {
     tnsMeta,
     gaiaMeta,
   ].filter(Boolean).join(" · ");
-  return `<article class="item-card fink-alert-card">
+  return `<article class="item-card fink-alert-card" data-fink-alert-id="${esc(a.alert_id || "")}">
     <div class="item-head">
       <div>
-        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? '<span class="badge badge-ok">TNS 非已知</span>' : ""} ${gc && gc.checked ? '<span class="badge badge-ok">Gaia DR4 非已知</span>' : ""}</h4>
+        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? (tnsKnown ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 非已知</span>') : ""} ${gc && gc.checked ? (gc.variable ? '<span class="badge badge-high">Gaia DR4 已知变星</span>' : '<span class="badge badge-ok">Gaia DR4 非已知</span>') : ""}</h4>
         <p class="meta" style="margin-top:4px">${metaBits}</p>
       </div>
       <div class="badges"><span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 3)}</span></div>
@@ -1521,6 +1525,10 @@ function finkAlertCard(a) {
       ${href ? `<a class="btn btn-primary fink-detail-btn" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">查看完整候选详情页 →</a>` : ""}
       ${url ? `<a class="fink-portal-link" href="${esc(url)}" target="_blank" rel="noopener">在 Fink Portal 查看 ${esc(a.objectId || "")} ↗</a>` : ""}
     </div>
+    ${showTriage && a.alert_id ? `<div class="fink-triage-row">
+      <button type="button" class="btn btn-danger fink-false-btn" data-false-positive="${esc(a.alert_id)}" data-object-id="${esc(a.objectId || "")}">标记为假目标并删除</button>
+      <span class="hint">标记后不再显示在待处理警报中（保留审计记录）</span>
+    </div>` : ""}
   </article>`;
 }
 
@@ -1546,6 +1554,8 @@ function finkSummaryBits(s) {
     bits.push(`Gaia 剔除：${sum.gaia_excluded_objects.map((x) => `${esc(x.objectId || "")}${x.source_id ? `→${esc(x.source_id)}` : ""}`).join("、")}`);
   }
   if (sum.returned !== undefined) bits.push(`非已知回传 ${Number(sum.returned) || 0} 条`);
+  if (sum.new_alerts !== undefined) bits.push(`新增待处理 ${Number(sum.new_alerts) || 0} 条`);
+  if (sum.duplicates_skipped) bits.push(`已在警报库跳过 ${Number(sum.duplicates_skipped) || 0} 条`);
   if (sum.render_errors) bits.push(`三视图渲染失败 ${Number(sum.render_errors)} 条`);
   if (sum.decode_errors) bits.push(`解码失败 ${Number(sum.decode_errors)} 条`);
   if (sum.elapsed_sec !== undefined) bits.push(`耗时 ${fmtNum(sum.elapsed_sec, 1)} s`);
@@ -1592,6 +1602,7 @@ async function renderFinkVet(root) {
     return;
   }
   const scans = r.data.scans || [];
+  const inbox = Array.isArray(r.data.inbox) ? r.data.inbox : [];
   const latest = scans[0] || null;
   const active = scans.some((s) => ["queued", "processing"].includes(s.status));
   const history = scans.slice(1, 11);
@@ -1604,16 +1615,43 @@ async function renderFinkVet(root) {
         </div>
         <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
       </div>
-      <p class="hint">点击「查验警报」后，网站服务器会把 Fink 用户名、组名、警报流地址实时传给公开仓库的 GitHub Action；Action 拉流分类完成后把结果回传到当前页面。每次查验约需 2–4 分钟。</p>
+      <p class="hint">点击「查验警报」后，网站服务器会把 Fink 用户名、组名、警报流地址实时传给公开仓库的 GitHub Action；Action 拉流分类完成后把结果回传到当前页面。每次查验约需 2–4 分钟。开启新查验不会清除旧的未处理警报。</p>
+    </section>
+    <section class="card" id="fink-inbox-card">
+      <h3>待处理警报（${inbox.length}）</h3>
+      <p class="hint">所有查验中尚未处理的警报都会保留在这里；新查验只会把新对象加入，已在警报库里的对象不会重复入箱。确认是假目标后，点击警报下方的「标记为假目标并删除」。</p>
+      ${inbox.length
+        ? `<div class="fink-results fink-inbox-list">${inbox.map((a) => finkAlertCard(a, true)).join("")}</div>`
+        : '<p class="empty">目前没有待处理的警报。</p>'}
     </section>
     <section class="card">
       <h3>${latest ? `最近一次查验（#${latest.id}）` : "查验结果"}</h3>
-      ${latest ? finkScanCard(latest, true) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
+      ${latest ? finkScanCard(latest, false) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
+      ${latest && latest.status === "done" ? '<p class="hint">本轮回传的候选已并入上方「待处理警报」。</p>' : ""}
     </section>
     ${history.length ? `<section class="card">
       <h3>历史记录（最近 ${history.length} 次）</h3>
       ${history.map((s) => finkScanCard(s, false)).join("")}
     </section>` : ""}`;
+
+  $$(".fink-false-btn", root).forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.falsePositive);
+      const oid = btn.dataset.objectId || `#${id}`;
+      if (!window.confirm(`确认把 ${oid} 标记为假目标并删除？\n\n删除后该警报不会再显示在待处理警报中。`)) return;
+      btn.disabled = true;
+      btn.textContent = "删除中…";
+      const res = await api(`/api/fink/alerts/${id}/false-positive`, { method: "POST", body: {} });
+      if (!res.ok) {
+        toast(res.data.message || "标记失败，请重试", "err");
+        btn.disabled = false;
+        btn.textContent = "标记为假目标并删除";
+        return;
+      }
+      toast(`已将 ${oid} 标记为假目标并删除`, "ok");
+      await renderFinkVet(root);
+    });
+  });
 
   const checkBtn = $("#fink-check", root);
   if (checkBtn) {
@@ -1864,6 +1902,7 @@ async function renderFinkCandidate(root) {
   const objectId = a.objectId || cur.slug;
   const slug = finkSlugJs(objectId || cur.slug);
   const alertId = Number(a.alert_id || cur.alertId || 0);
+  const alertStatus = a.status || "open";
   const pl = FINK_PRED_LABELS[a.pred] || [a.pred || "未知", "badge-muted"];
   const p = a.probabilities && typeof a.probabilities === "object" ? a.probabilities : {};
   const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : null;
@@ -1977,9 +2016,10 @@ async function renderFinkCandidate(root) {
   const relatedRows = related.map((x) => {
     const xpl = FINK_PRED_LABELS[x.pred] || [x.pred || "未知", "badge-muted"];
     const isCur = Number(x.alert_id) === alertId;
+    const isFalse = String(x.status || "open") === "false_positive";
     const xHref = `/psn-${slug}?alert=${Number(x.alert_id) || 0}`;
     return `<tr class="${isCur ? "is-current" : ""}">
-      <td><strong>#${esc(x.alert_id)}</strong>${isCur ? ' <span class="badge badge-muted">当前</span>' : ""}</td>
+      <td><strong>#${esc(x.alert_id)}</strong>${isCur ? ' <span class="badge badge-muted">当前</span>' : ""}${isFalse ? ' <span class="badge badge-high">已标记假目标</span>' : ""}</td>
       <td>#${esc(x.scan_id !== null && x.scan_id !== undefined ? x.scan_id : "—")}</td>
       <td><span class="badge ${xpl[1]}">${esc(xpl[0])}</span></td>
       <td class="mono">${fmtNum(x.score, 4)}</td>
@@ -2021,6 +2061,7 @@ async function renderFinkCandidate(root) {
               <span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 4)}</span>
               ${tnsBadge}
               ${gaiaBadge}
+              ${alertStatus === "false_positive" ? '<span class="badge badge-high">已标记为假目标</span>' : ""}
             </div>
             <p class="meta cand-page-url mono">${esc(location.origin + `/psn-${slug}${alertId ? `?alert=${alertId}` : ""}`)}</p>
           </div>
