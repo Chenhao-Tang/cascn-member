@@ -3320,6 +3320,56 @@ function finkSdssGalaxyShape(g) {
   return out;
 }
 
+function finkGalaxyEntryShape(g) {
+  if (!g || typeof g !== "object" || Array.isArray(g)) return null;
+  const out = finkScalarMap(g, 90);
+  for (const k of ["ra", "dec", "separation_arcsec", "separation_arcmin", "z", "z_unc", "distance_mpc", "period"]) {
+    if (g[k] !== undefined && g[k] !== null && g[k] !== "") out[k] = finkNumOrNull(g[k]);
+  }
+  out.name = cleanStr(g.name || g.designation || g.prefname || g.objID || "", 120);
+  if (g.objID !== undefined && g.objID !== null) out.objID = cleanStr(g.objID, 60);
+  return out;
+}
+
+function finkCatalogResultShape(c, fallbackRadius) {
+  if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+  const id = cleanStr(c.id, 30).toLowerCase();
+  const shapeOne = (g) => (id === "sdss" ? finkSdssGalaxyShape(g) : finkGalaxyEntryShape(g));
+  const rawMatches = Array.isArray(c.matches) ? c.matches.slice(0, 40) : [];
+  const matches = rawMatches.map(shapeOne).filter(Boolean).sort((a, b) => {
+    const sa = a.separation_arcsec === null || a.separation_arcsec === undefined ? Infinity : a.separation_arcsec;
+    const sb = b.separation_arcsec === null || b.separation_arcsec === undefined ? Infinity : b.separation_arcsec;
+    return sa - sb;
+  });
+  let nearest = shapeOne(c.nearest);
+  if (!nearest && matches.length) nearest = matches[0];
+  const nRaw = finkNumOrNull(c.n_galaxies);
+  const covRaw = c.coverage === true || c.coverage === false ? c.coverage : null;
+  const sdssCovRaw = c.sdss_coverage === true || c.sdss_coverage === false ? c.sdss_coverage : null;
+  return {
+    id,
+    name: cleanStr(c.name, 160),
+    short_name: cleanStr(c.short_name, 60),
+    source: cleanStr(c.source, 200),
+    ok: c.ok === true,
+    error: cleanStr(c.error, 400),
+    note: cleanStr(c.note, 240),
+    coverage: covRaw,
+    radius_arcsec: finkNumOrNull(c.radius_arcsec) ?? fallbackRadius,
+    elapsed_sec: finkNumOrNull(c.elapsed_sec),
+    n_galaxies: nRaw === null ? matches.length : Math.max(0, Math.floor(nRaw)),
+    n_objects_seen: finkNumOrNull(c.n_objects_seen),
+    n_non_galaxy_skipped: finkNumOrNull(c.n_non_galaxy_skipped),
+    nearest,
+    matches,
+    sdss_coverage: sdssCovRaw,
+    coverage_checked: c.coverage_checked === true,
+    photoobj_count_2arcmin: finkNumOrNull(c.photoobj_count_2arcmin),
+    coverage_radius_arcsec: finkNumOrNull(c.coverage_radius_arcsec),
+    coverage_error: cleanStr(c.coverage_error, 240),
+  };
+}
+
 function finkScalarMap(obj, maxKeys = 120) {
   const out = {};
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
@@ -3732,7 +3782,7 @@ async function handleFinkInternal(request, env, url) {
           }
         : { SN: 0, variable: 0, TDE: 0 },
       tns_unknown: Number(summaryRaw.tns_unknown) || 0,
-      gaia_catalog: cleanStr(summaryRaw.gaia_catalog, 80),
+      gaia_catalog: cleanStr(summaryRaw.gaia_catalog, 120),
       gaia_radius_arcsec: Number(summaryRaw.gaia_radius_arcsec) || 5,
       gaia_checked: Number(summaryRaw.gaia_checked) || 0,
       gaia_excluded: Number(summaryRaw.gaia_excluded) || 0,
@@ -3747,12 +3797,16 @@ async function handleFinkInternal(request, env, url) {
         ? summaryRaw.gaia_excluded_objects.slice(0, 50).map((x) => ({
             objectId: cleanStr(x && x.objectId, 80),
             pred: cleanStr(x && x.pred, 20),
-            source_id: cleanStr(x && x.source_id, 40),
+            source_id: cleanStr(x && (x.source_id || x.name), 120),
+            name: cleanStr(x && (x.name || x.source_id), 120),
             separation_arcsec: numOrNull(x && x.separation_arcsec),
-            phot_variable_flag: cleanStr(x && x.phot_variable_flag, 40),
-            phot_variable_best_class: cleanStr(x && x.phot_variable_best_class, 80),
+            phot_variable_flag: cleanStr(x && (x.phot_variable_flag || "VSX"), 40),
+            variability_type: cleanStr(x && x.variability_type, 60),
+            phot_variable_best_class: cleanStr(x && (x.phot_variable_best_class || x.variability_type), 80),
             phot_variable_score: numOrNull(x && x.phot_variable_score),
-            phot_g_mean_mag: numOrNull(x && x.phot_g_mean_mag),
+            phot_g_mean_mag: numOrNull(x && (x.phot_g_mean_mag ?? x.max_mag)),
+            max_mag: numOrNull(x && x.max_mag),
+            period: numOrNull(x && x.period),
           }))
         : [],
       gaia_unknown: Number(summaryRaw.gaia_unknown) || 0,
@@ -3808,14 +3862,16 @@ async function handleFinkInternal(request, env, url) {
         gaia_check: {
           checked: gc.checked === true,
           variable: false,
-          catalog: cleanStr(gc.catalog || summary.gaia_catalog || "gaiadr4.gaia_source", 80),
+          catalog: cleanStr(gc.catalog || summary.gaia_catalog || "AAVSO VSX (HEASARC aavsovsx VO cone search)", 120),
+          is_vsx: gc.is_vsx === true || /vsx/i.test(cleanStr(gc.catalog || summary.gaia_catalog || "", 120)),
           radius_arcsec: numOrNull(gc.radius_arcsec) ?? summary.gaia_radius_arcsec,
           n_sources: Number(gc.n_sources) || 0,
-          nearest_source_id: cleanStr(gc.nearest_source_id, 80),
+          nearest_source_id: cleanStr(gc.nearest_source_id || gc.name, 120),
           nearest_flag: cleanStr(gc.nearest_flag, 40),
-          nearest_best_class: cleanStr(gc.nearest_best_class, 80),
-          nearest_gmag: numOrNull(gc.nearest_gmag),
+          nearest_best_class: cleanStr(gc.nearest_best_class || gc.variability_type, 80),
+          nearest_gmag: numOrNull(gc.nearest_gmag ?? gc.max_mag),
           nearest_separation_arcsec: numOrNull(gc.nearest_separation_arcsec),
+          nearest_period: numOrNull(gc.nearest_period ?? gc.period),
           possible_count: Number(gc.possible_count) || 0,
         },
         fink_candidate: finkScalarMap(a.fink_candidate, 140),
@@ -3929,54 +3985,73 @@ async function handleFinkInternal(request, env, url) {
     try {
       body = (await request.json()) || {};
     } catch {
-      return bad("Gaia 结果 JSON 格式错误");
+      return bad("变星核查结果 JSON 格式错误");
     }
     if (body.alert_id !== undefined && body.alert_id !== null && body.alert_id !== "" && Number(body.alert_id) !== id) {
       return bad("alert_id 不匹配");
     }
     const gc = body.gaia_check && typeof body.gaia_check === "object" ? body.gaia_check : body;
+    const catalogRaw = cleanStr(gc.catalog || body.catalog || "gaiadr4.gaia_source", 120);
     const rawMatches = Array.isArray(gc.matches) ? gc.matches.slice(0, 100) : [];
+    const isVsx = /vsx/i.test(catalogRaw) || rawMatches.some((m) => m && (typeof m.name === "string" || typeof m.variability_type === "string"));
     const matches = rawMatches.map((m) => ({
+      name: cleanStr(m && (m.name || m.source_id), 120),
       source_id: cleanStr(m && m.source_id, 80),
       ra: finkNumOrNull(m && m.ra),
       dec: finkNumOrNull(m && m.dec),
       separation_arcsec: finkNumOrNull(m && m.separation_arcsec),
+      variability_type: cleanStr(m && m.variability_type, 60),
+      period: finkNumOrNull(m && m.period),
+      period_flag: cleanStr(m && m.period_flag, 30),
+      max_mag: finkNumOrNull(m && m.max_mag),
+      max_mag_limit: cleanStr(m && m.max_mag_limit, 30),
+      max_mag_flag: cleanStr(m && m.max_mag_flag, 30),
+      max_mag_system: cleanStr(m && m.max_mag_system, 30),
+      spect_type: cleanStr(m && m.spect_type, 60),
+      ref_bibcode_1: cleanStr(m && m.ref_bibcode_1, 60),
+      ref_bibcode_2: cleanStr(m && m.ref_bibcode_2, 60),
       phot_variable_flag: cleanStr(m && m.phot_variable_flag, 40).toUpperCase(),
       phot_variable_score: finkNumOrNull(m && m.phot_variable_score),
       phot_variable_best_class: cleanStr(m && m.phot_variable_best_class, 80),
       phot_g_mean_mag: finkNumOrNull(m && m.phot_g_mean_mag),
-    })).filter((m) => m.source_id || m.phot_variable_flag).sort((a, b) => {
+    })).filter((m) => m.name || m.source_id || m.variability_type || m.phot_variable_flag).sort((a, b) => {
       const sa = a.separation_arcsec === null ? Infinity : a.separation_arcsec;
       const sb = b.separation_arcsec === null ? Infinity : b.separation_arcsec;
       return sa - sb;
     });
-    const variableMatches = matches.filter((m) => m.phot_variable_flag === "VARIABLE");
+    const variableMatches = isVsx
+      ? matches.filter((m) => m.variability_type || m.name || m.source_id)
+      : matches.filter((m) => m.phot_variable_flag === "VARIABLE");
     const nearest = matches[0] || null;
     const now = new Date().toISOString();
     const checkedAt = cleanStr(gc.checked_at || body.checked_at, 60) || now;
-    const radius = finkNumOrNull(gc.radius_arcsec ?? body.radius_arcsec) ?? 5;
+    const radius = finkNumOrNull(gc.radius_arcsec ?? body.radius_arcsec) ?? (isVsx ? 30 : 5);
     const prev = finkPayload(alert);
     const prevGc = prev.gaia_check && typeof prev.gaia_check === "object" ? prev.gaia_check : {};
     const outGaia = {
       ...prevGc,
       checked: true,
       variable: variableMatches.length > 0,
-      catalog: cleanStr(gc.catalog || "gaiadr4.gaia_source", 80),
+      catalog: catalogRaw,
+      is_vsx: isVsx,
       radius_arcsec: radius,
       n_sources: matches.length,
-      nearest_source_id: nearest ? nearest.source_id : "",
-      nearest_flag: nearest ? nearest.phot_variable_flag : "",
-      nearest_best_class: nearest ? nearest.phot_variable_best_class : "",
-      nearest_gmag: nearest ? nearest.phot_g_mean_mag : null,
+      nearest_source_id: nearest ? (isVsx ? nearest.name : nearest.source_id) : "",
+      nearest_flag: nearest ? (isVsx ? "VSX" : nearest.phot_variable_flag) : "",
+      nearest_best_class: nearest ? (isVsx ? nearest.variability_type : nearest.phot_variable_best_class) : "",
+      nearest_gmag: nearest ? (isVsx ? nearest.max_mag : nearest.phot_g_mean_mag) : null,
       nearest_separation_arcsec: nearest ? nearest.separation_arcsec : null,
-      possible_count: matches.filter((m) => m.phot_variable_flag === "POSSIBLE").length,
+      nearest_period: nearest ? nearest.period : null,
+      possible_count: isVsx ? 0 : matches.filter((m) => m.phot_variable_flag === "POSSIBLE").length,
       matches,
       manual_status: "done",
       manual_checked_at: checkedAt,
       manual_error: "",
       manual: {
-        source: "Gaia DR4 Archive cone search",
-        catalog: cleanStr(gc.catalog || "gaiadr4.gaia_source", 80),
+        source: isVsx
+          ? "HEASARC xamin VO cone search, table aavsovsx (AAVSO VSX mirror)"
+          : "Gaia DR4 Archive cone search",
+        catalog: catalogRaw,
         checked_at: checkedAt,
         radius_arcsec: radius,
         elapsed_sec: finkNumOrNull(body.elapsed_sec ?? gc.elapsed_sec),
@@ -4007,7 +4082,7 @@ async function handleFinkInternal(request, env, url) {
     prev.gaia_check = {
       ...prevGc,
       manual_status: "failed",
-      manual_error: cleanStr(body.error || "Gaia DR4 查询失败", 400),
+      manual_error: cleanStr(body.error || "VSX 变星核查失败", 400),
       manual_failed_at: now,
     };
     prev.updated_at = now;
@@ -4047,6 +4122,20 @@ async function handleFinkInternal(request, env, url) {
     const now = new Date().toISOString();
     const checkedAt = cleanStr(sc.checked_at || body.checked_at, 60) || now;
     const radius = finkNumOrNull(sc.radius_arcsec ?? body.radius_arcsec) ?? 30;
+    const rawCatalogs = Array.isArray(sc.catalogs) ? sc.catalogs.slice(0, 8) : [];
+    const catalogsOut = rawCatalogs.map((c) => finkCatalogResultShape(c, radius)).filter(Boolean);
+    let nearestAny = null;
+    if (sc.nearest_any && typeof sc.nearest_any === "object" && !Array.isArray(sc.nearest_any)) {
+      const na = sc.nearest_any;
+      nearestAny = {
+        catalog_id: cleanStr(na.catalog_id, 30),
+        catalog: cleanStr(na.catalog, 80),
+        name: cleanStr(na.name, 120),
+        ra: finkNumOrNull(na.ra),
+        dec: finkNumOrNull(na.dec),
+        separation_arcsec: finkNumOrNull(na.separation_arcsec),
+      };
+    }
     const nGalaxies = finkNumOrNull(sc.n_galaxies);
     const sdssCoverageRaw = sc.sdss_coverage ?? body.sdss_coverage;
     const sdssCoverage = typeof sdssCoverageRaw === "boolean" ? sdssCoverageRaw : null;
@@ -4071,6 +4160,8 @@ async function handleFinkInternal(request, env, url) {
       photoobj_count_2arcmin: photoobjCount,
       coverage_radius_arcsec: coverageRadius,
       coverage_error: coverageError,
+      catalogs: catalogsOut,
+      nearest_any: nearestAny,
       manual_status: "done",
       manual_checked_at: checkedAt,
       manual_error: "",
@@ -4086,6 +4177,9 @@ async function handleFinkInternal(request, env, url) {
         photoobj_count_2arcmin: photoobjCount,
         coverage_radius_arcsec: coverageRadius,
         coverage_error: coverageError,
+        n_catalogs: catalogsOut.length,
+        n_catalogs_ok: catalogsOut.filter((c) => c.ok).length,
+        catalog_ids: catalogsOut.map((c) => c.id),
       },
     };
     prev.sdss_check = outSc;
@@ -4229,7 +4323,7 @@ async function handleFink(request, env, user, path) {
     }
   }
 
-  const gam = path.match(/^\/api\/fink\/alerts\/(\d+)\/gaia-check$/);
+  const gam = path.match(/^\/api\/fink\/alerts\/(\d+)\/(?:gaia|vsx)-check$/);
   if (gam) {
     if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
     const id = Number(gam[1]);
@@ -4240,8 +4334,8 @@ async function handleFink(request, env, user, path) {
     const meta = finkPayload(alert);
     const ra = finkNumOrNull(meta.ra);
     const dec = finkNumOrNull(meta.dec);
-    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 Gaia DR4", 400, "bad_coords");
-    const radius = Math.max(0.5, Math.min(Number(body.radius_arcsec) || 5, 60));
+    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 AAVSO VSX", 400, "bad_coords");
+    const radius = Math.max(2, Math.min(Number(body.radius_arcsec) || 30, 120));
     const now = new Date().toISOString();
     const prevGc = meta.gaia_check && typeof meta.gaia_check === "object" ? meta.gaia_check : {};
     meta.gaia_check = {
@@ -4259,14 +4353,14 @@ async function handleFink(request, env, user, path) {
     const trig = await dispatchGaiaWorkflow(env, id, meta, radius);
     if (!trig.ok) {
       meta.gaia_check.manual_status = "failed";
-      meta.gaia_check.manual_error = cleanStr(`启动云端 Gaia DR4 查询失败：${trig.error}`, 400);
+      meta.gaia_check.manual_error = cleanStr(`启动云端 VSX 查询失败：${trig.error}`, 400);
       meta.gaia_check.manual_failed_at = new Date().toISOString();
       await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
         .bind(JSON.stringify(meta), id)
         .run();
       const detail = await candidateDetailShape(env, alert, meta);
       return json({
-        ok: false, error: "gaia_trigger_failed",
+        ok: false, error: "vsx_trigger_failed",
         message: meta.gaia_check.manual_error,
         candidate: detail.candidate,
       }, 502);
@@ -4274,7 +4368,7 @@ async function handleFink(request, env, user, path) {
     const detail = await candidateDetailShape(env, alert, meta);
     return json({
       ok: true, pending: true, alert_id: id,
-      message: "已提交 Gaia DR4 手动查询任务，等待 GitHub Action 返回结果…",
+      message: "已提交 AAVSO VSX 手动查询任务，等待 GitHub Action 返回结果…",
       candidate: detail.candidate,
     }, 202);
   }

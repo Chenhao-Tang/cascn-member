@@ -1,4 +1,4 @@
-name: Gaia DR4 manual candidate check
+name: VSX manual variable-star candidate check
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ on:
         description: "Cone-search radius in arcsec"
         required: false
         type: string
-        default: "5"
+        default: "30"
 
 permissions:
   contents: read
@@ -41,7 +41,7 @@ jobs:
       - name: Checkout public CASCN repository
         uses: actions/checkout@v4
 
-      - name: Query Gaia DR4 and report back to Worker
+      - name: Query AAVSO VSX (HEASARC) and report back to Worker
         env:
           ALERT_ID: ${{ inputs.alert_id }}
           OBJECT_ID: ${{ inputs.object_id }}
@@ -52,7 +52,7 @@ jobs:
           VERIFY_SHARED_SECRET: ${{ secrets.VERIFY_SHARED_SECRET }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python3 pipeline/gaia_manual_check.py \
+          python3 pipeline/vsx_manual_check.py \
             --alert-id "$ALERT_ID" \
             --object-id "$OBJECT_ID" \
             --ra "$RA" \
@@ -60,4 +60,4 @@ jobs:
             --radius-arcsec "$RADIUS_ARCSEC" \
             --worker-url "$VERIFY_WORKER_URL" \
             --secret "$VERIFY_SHARED_SECRET" \
-            --max-attempts 15
+            --max-attempts 8

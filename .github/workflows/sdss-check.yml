@@ -1,4 +1,4 @@
-name: SDSS nearest-galaxy manual check
+name: Multi-catalog nearest-galaxy manual check
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ on:
         required: true
         type: string
       radius_arcsec:
-        description: "Cone-search radius in arcsec"
+        description: "Cone-search radius in arcsec (SDSS / NED / Pan-STARRS1 / 2MASS XSC)"
         required: false
         type: string
         default: "30"
@@ -41,7 +41,7 @@ jobs:
       - name: Checkout public CASCN repository
         uses: actions/checkout@v4
 
-      - name: Query SDSS nearest galaxy and report back to Worker
+      - name: Query SDSS / NED / Pan-STARRS1 / 2MASS XSC and report back to Worker
         env:
           ALERT_ID: ${{ inputs.alert_id }}
           OBJECT_ID: ${{ inputs.object_id }}

@@ -1489,10 +1489,11 @@ function finkAlertCard(a, showTriage = false) {
     ? (tnsKnown ? `TNS 已知${tc.nearest_name ? `（${esc(tc.nearest_name)}）` : ""}` : `TNS 未见已知${tc.nearest_name ? `（最近 ${esc(tc.nearest_name)} 距 ${fmtNum(tc.separation_arcsec, 1)}″）` : ""}`)
     : "";
   const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : null;
+  const varLabel = gc && !(gc.is_vsx || /vsx/i.test(gc.catalog || "")) && /gaiadr4/i.test(gc.catalog || "") ? "Gaia DR4" : "VSX";
   const gaiaMeta = gc && gc.checked
     ? (gc.variable
-      ? `Gaia DR4 已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源）`
-      : `Gaia DR4 未见已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源${gc.nearest_flag ? `，最近 ${esc(gc.nearest_flag)}${gc.nearest_gmag !== null && gc.nearest_gmag !== undefined ? ` G=${fmtNum(gc.nearest_gmag, 2)}` : ""} 距 ${fmtNum(gc.nearest_separation_arcsec, 2)}″` : ""}）`)
+      ? `${varLabel} 已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源）`
+      : `${varLabel} 未见已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源${gc.nearest_separation_arcsec !== null && gc.nearest_separation_arcsec !== undefined ? `，最近 ${esc(gc.nearest_best_class || gc.nearest_flag || gc.nearest_source_id || "")} 距 ${fmtNum(gc.nearest_separation_arcsec, 2)}″` : ""}）`)
     : "";
   const href = a.objectId
     ? `/psn-${finkSlugJs(a.objectId)}${a.alert_id ? `?alert=${a.alert_id}` : ""}`
@@ -1509,7 +1510,7 @@ function finkAlertCard(a, showTriage = false) {
   return `<article class="item-card fink-alert-card" data-fink-alert-id="${esc(a.alert_id || "")}">
     <div class="item-head">
       <div>
-        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? (tnsKnown ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 非已知</span>') : ""} ${gc && gc.checked ? (gc.variable ? '<span class="badge badge-high">Gaia DR4 已知变星</span>' : '<span class="badge badge-ok">Gaia DR4 非已知</span>') : ""}</h4>
+        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? (tnsKnown ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 非已知</span>') : ""} ${gc && gc.checked ? (gc.variable ? `<span class="badge badge-high">${esc(varLabel)} 已知变星</span>` : `<span class="badge badge-ok">${esc(varLabel)} 非已知</span>`) : ""}</h4>
         <p class="meta" style="margin-top:4px">${metaBits}</p>
       </div>
       <div class="badges"><span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 3)}</span></div>
@@ -1545,13 +1546,14 @@ function finkSummaryBits(s) {
     bits.push(`TNS 已知剔除 ${Number(sum.tns_excluded) || 0} 条（SN ${Number(ec.SN) || 0} · 变星 ${Number(ec.variable) || 0} · TDE ${Number(ec.TDE) || 0}）`);
   }
   if (sum.tns_radius_arcsec !== undefined) bits.push(`TNS 匹配半径 ${fmtNum(sum.tns_radius_arcsec, 0)}″${sum.tns_csv_date ? ` · CSV ${esc(sum.tns_csv_date)}` : ""}`);
-  if (sum.gaia_checked !== undefined) bits.push(`Gaia DR4 已核验 ${Number(sum.gaia_checked) || 0} 条${sum.gaia_radius_arcsec !== undefined ? `（半径 ${fmtNum(sum.gaia_radius_arcsec, 0)}″）` : ""}`);
+  const varSumLabel = /vsx/i.test(sum.gaia_catalog || "") || !sum.gaia_catalog ? "VSX" : "Gaia DR4";
+  if (sum.gaia_checked !== undefined) bits.push(`${varSumLabel} 已核验 ${Number(sum.gaia_checked) || 0} 条${sum.gaia_radius_arcsec !== undefined ? `（半径 ${fmtNum(sum.gaia_radius_arcsec, 0)}″）` : ""}`);
   if (sum.gaia_excluded !== undefined) {
     const gc = sum.gaia_excluded_classes || {};
-    bits.push(`Gaia DR4 已知变星剔除 ${Number(sum.gaia_excluded) || 0} 条（SN ${Number(gc.SN) || 0} · 变星 ${Number(gc.variable) || 0} · TDE ${Number(gc.TDE) || 0}）`);
+    bits.push(`${varSumLabel} 已知变星剔除 ${Number(sum.gaia_excluded) || 0} 条（SN ${Number(gc.SN) || 0} · 变星 ${Number(gc.variable) || 0} · TDE ${Number(gc.TDE) || 0}）`);
   }
   if (sum.gaia_excluded_objects && sum.gaia_excluded_objects.length) {
-    bits.push(`Gaia 剔除：${sum.gaia_excluded_objects.map((x) => `${esc(x.objectId || "")}${x.source_id ? `→${esc(x.source_id)}` : ""}`).join("、")}`);
+    bits.push(`${varSumLabel} 剔除：${sum.gaia_excluded_objects.map((x) => `${esc(x.objectId || "")}${x.source_id ? `→${esc(x.source_id)}` : ""}${x.variability_type ? `（${esc(x.variability_type)}）` : ""}`).join("、")}`);
   }
   if (sum.returned !== undefined) bits.push(`非已知回传 ${Number(sum.returned) || 0} 条`);
   if (sum.new_alerts !== undefined) bits.push(`新增待处理 ${Number(sum.new_alerts) || 0} 条`);
@@ -1578,7 +1580,7 @@ function finkScanCard(s, detailed = true) {
       body = `${bits ? `<p class="verify-meta mono">${bits}</p>` : ""}
         ${results.length
           ? `<div class="fink-results">${results.map(finkAlertCard).join("")}</div>`
-          : '<p class="hint">本轮没有非已知的 SN / 变星 / TDE 候选（TNS 已知、Gaia DR4 已知变星、bogus 或未收到候选警报）。</p>'}`;
+          : '<p class="hint">本轮没有非已知的 SN / 变星 / TDE 候选（TNS 已知、VSX 已知变星、bogus 或未收到候选警报）。</p>'}`;
     } else {
       body = bits ? `<p class="verify-meta mono">${bits}</p>` : "";
     }
@@ -1611,7 +1613,7 @@ async function renderFinkVet(root) {
       <div class="news-admin-head">
         <div>
           <h3>Fink 超新星查验</h3>
-          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 Gaia DR4 锥形搜索（<span class="mono">gaiadr4.gaia_source</span>，5″ 内 <span class="mono">phot_variable_flag=VARIABLE</span>）<strong>剔除已知变星</strong>；只把 TNS 与 Gaia DR4 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
+          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星即剔除）<strong>剔除已知变星</strong>；只把 TNS 与 VSX 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
         </div>
         <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
       </div>
@@ -1748,14 +1750,14 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
     }
     const timedOut = Date.now() - started >= maxMs;
     if (!gaiaNotified) {
-      if (gStatus === "done") { toast("Gaia DR4 手动查询完成", "ok"); gaiaNotified = true; }
-      else if (gStatus === "failed") { toast(gc.manual_error || "Gaia DR4 手动查询失败", "err"); gaiaNotified = true; }
-      else if (gPending && timedOut) { toast("Gaia DR4 查询较慢，请稍后刷新页面查看结果", "err"); gaiaNotified = true; }
+      if (gStatus === "done") { toast("VSX 变星手动查询完成", "ok"); gaiaNotified = true; }
+      else if (gStatus === "failed") { toast(gc.manual_error || "VSX 变星手动查询失败", "err"); gaiaNotified = true; }
+      else if (gPending && timedOut) { toast("VSX 变星查询较慢，请稍后刷新页面查看结果", "err"); gaiaNotified = true; }
     }
     if (!sdssNotified) {
-      if (sStatus === "done") { toast("SDSS 最近星系查询完成", "ok"); sdssNotified = true; }
-      else if (sStatus === "failed") { toast(sc.manual_error || "SDSS 最近星系查询失败", "err"); sdssNotified = true; }
-      else if (sPending && timedOut) { toast("SDSS 查询较慢，请稍后刷新页面查看结果", "err"); sdssNotified = true; }
+      if (sStatus === "done") { toast("多星表宿主星系查询完成", "ok"); sdssNotified = true; }
+      else if (sStatus === "failed") { toast(sc.manual_error || "多星表宿主星系查询失败", "err"); sdssNotified = true; }
+      else if (sPending && timedOut) { toast("星系星表查询较慢，请稍后刷新页面查看结果", "err"); sdssNotified = true; }
     }
     const root = $("#view-root");
     if (root && state.view === "finkCandidate") await renderFinkCandidate(root);
@@ -1897,6 +1899,171 @@ function candGaiaMatchesHtml(matches) {
   </table></div>`;
 }
 
+function candVsxMatchesHtml(matches) {
+  const list = Array.isArray(matches) ? matches : [];
+  if (!list.length) return '<p class="hint">该半径内没有 AAVSO VSX 变星。</p>';
+  const rows = list.map((m) => `<tr>
+      <td class="mono">${esc(m.name || m.source_id || "—")}</td>
+      <td class="mono">${m.separation_arcsec !== null && m.separation_arcsec !== undefined ? `${fmtNum(m.separation_arcsec, 3)}″` : "—"}</td>
+      <td>${esc(m.variability_type || "—")}</td>
+      <td class="mono">${m.max_mag !== null && m.max_mag !== undefined ? `${fmtNum(m.max_mag, 2)}${m.max_mag_system ? ` ${esc(m.max_mag_system)}` : ""}` : "—"}</td>
+      <td class="mono">${m.period !== null && m.period !== undefined ? `${fmtNum(m.period, 5)}${m.period_flag ? ` ${esc(m.period_flag)}` : ""}` : "—"}</td>
+      <td>${esc(m.spect_type || "—")}</td>
+      <td class="mono">${esc(m.ref_bibcode_1 || "—")}</td>
+    </tr>`).join("");
+  return `<div class="cand-table-wrap"><table class="cand-table">
+    <thead><tr><th>VSX 名称</th><th>角距</th><th>变星类型</th><th>最大亮度星等</th><th>周期</th><th>光谱型</th><th>参考文献</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+function candGalaxyNum(v, d = 2) {
+  return v !== null && v !== undefined && Number.isFinite(Number(v)) ? fmtNum(v, d) : "—";
+}
+
+function candGalaxyMagLine(g, bands) {
+  return bands.map((b) => `${b}=${candGalaxyNum(g[b], 3)}`).join(" · ");
+}
+
+function candGalaxyCatalogRows(cat) {
+  const n = cat.nearest || {};
+  const id = String(cat.id || "").toLowerCase();
+  const rows = [
+    ["最近星系", `<strong>${esc(n.name || n.objID || "—")}</strong>`],
+    ["到候选体角距", `<strong>${candGalaxyNum(n.separation_arcsec, 3)}″</strong>（${candGalaxyNum(n.separation_arcmin, 4)}′）`],
+    ["坐标（J2000）", `RA ${candGalaxyNum(n.ra, 6)}° · Dec ${candGalaxyNum(n.dec, 6)}°`],
+  ];
+  if (id === "sdss") {
+    rows.push(
+      ["SDSS objID", `<span class="mono">${esc(n.objID || "—")}</span>`],
+      ["type / clean / flags", `type=${esc(candVal(n.type))} · clean=${esc(candVal(n.clean))} · flags=${esc(candVal(n.flags))}`],
+      ["模型星等（modelMag）", candGalaxyMagLine(n, ["u", "g", "r", "i", "z"])],
+      ["模型星等误差", candGalaxyMagLine(n, ["err_u", "err_g", "err_r", "err_i", "err_z"])],
+      ["消光改正星等（dered）", candGalaxyMagLine(n, ["dered_u", "dered_g", "dered_r", "dered_i", "dered_z"])],
+      ["Petrosian 半径 R50 / R90 / Rad", `${candGalaxyNum(n.petroR50_r, 3)}″ / ${candGalaxyNum(n.petroR90_r, 3)}″ / ${candGalaxyNum(n.petroRad_r, 3)}″`],
+      ["指数盘 / deVaucouleurs 尺度半径", `expRad_r=${candGalaxyNum(n.expRad_r, 3)}″ · deVRad_r=${candGalaxyNum(n.deVRad_r, 3)}″ · fracDeV_r=${candGalaxyNum(n.fracDeV_r, 3)}`],
+      ["轴比 / 位置角", `expAB_r=${candGalaxyNum(n.expAB_r, 3)} · expPhi_r=${candGalaxyNum(n.expPhi_r, 2)}° · deVAB_r=${candGalaxyNum(n.deVAB_r, 3)} · deVPhi_r=${candGalaxyNum(n.deVPhi_r, 2)}°`],
+      ["自适应形状", `mE1_r=${candGalaxyNum(n.mE1_r, 4)} · mE2_r=${candGalaxyNum(n.mE2_r, 4)} · mRrCc_r=${candGalaxyNum(n.mRrCc_r, 3)}`],
+      ["光谱红移 SpecObj", n.spec_z !== null && n.spec_z !== undefined
+        ? `z = ${candGalaxyNum(n.spec_z, 5)} ± ${candGalaxyNum(n.spec_z_err, 5)}${n.spec_class ? ` · ${esc(n.spec_class)}${n.spec_subClass ? `/${esc(n.spec_subClass)}` : ""}` : ""}${n.spec_warning ? ` · zWarning=${esc(n.spec_warning)}` : ""}`
+        : (n.spec_z_error ? `<span class="hint err">${esc(n.spec_z_error)}</span>` : "—")],
+      ["光度红移 Photoz", n.photo_z !== null && n.photo_z !== undefined
+        ? `z_phot = ${candGalaxyNum(n.photo_z, 5)} ± ${candGalaxyNum(n.photo_z_err, 5)}${n.photo_nnCount !== null && n.photo_nnCount !== undefined ? ` · nnCount=${candGalaxyNum(n.photo_nnCount, 0)}` : ""}${n.photo_nnSpecz !== null && n.photo_nnSpecz !== undefined ? ` · nnSpecz=${candGalaxyNum(n.photo_nnSpecz, 4)}` : ""}`
+        : (n.photo_z_error ? `<span class="hint err">${esc(n.photo_z_error)}</span>` : "—")],
+      ["红移估算光度距离", n.distance_mpc !== null && n.distance_mpc !== undefined ? `${candGalaxyNum(n.distance_mpc, 1)} Mpc` : "—"],
+      ["specObjID", `<span class="mono">${esc(n.specObjID || "—")}</span>`],
+    );
+  } else if (id === "ned") {
+    rows.push(
+      ["NED 类型", esc(n.type || "—")],
+      ["红移 z", n.z !== null && n.z !== undefined ? `${candGalaxyNum(n.z, 6)}${n.z_unc !== null && n.z_unc !== undefined ? ` ± ${candGalaxyNum(n.z_unc, 6)}` : ""}${n.z_flag ? ` · ${esc(n.z_flag)}` : ""}` : "—"],
+      ["红移参考文献", `<span class="mono">${esc(n.z_bibcode || "—")}</span>`],
+      ["红移估算光度距离", n.distance_mpc !== null && n.distance_mpc !== undefined ? `${candGalaxyNum(n.distance_mpc, 1)} Mpc（约 ${candGalaxyNum(n.distance_mpc * 3261563.8, 0)} 光年，平直 ΛCDM H0=70）` : "—"],
+      ["NED 记录数（红移/距离/分类）", `${candGalaxyNum(n.z_df_count, 0)} / ${candGalaxyNum(n.distance_count, 0)} / ${candGalaxyNum(n.class_count, 0)}`],
+      ["位置不确定度（长/短/PA）", `${candGalaxyNum(n.unc_major_arcsec, 2)}″ / ${candGalaxyNum(n.unc_minor_arcsec, 2)}″ / ${candGalaxyNum(n.unc_pa_deg, 1)}°`],
+      ["位置参考文献", `<span class="mono">${esc(n.pos_bibcode || "—")}</span>`],
+      ["NED objid", `<span class="mono">${esc(n.objid || "—")}</span>`],
+    );
+  } else if (id === "panstarrs") {
+    rows.push(
+      ["PS1 objName / objID", `${esc(n.name || "—")} / <span class="mono">${esc(n.objID || "—")}</span>`],
+      ["形态", esc(n.type || "extended source")],
+      ["qualityFlag / objInfoFlag", `<span class="mono">${esc(n.qualityFlag || "—")}</span> / <span class="mono">${esc(n.objInfoFlag || "—")}</span>`],
+      ["单历元 / stack 探测次数", `${candGalaxyNum(n.nDetections, 0)} / ${candGalaxyNum(n.nStackDetections, 0)}`],
+      ["各波段探测计数 g/r/i/z/y", ["g", "r", "i", "z", "y"].map((b) => `${b}=${candGalaxyNum(n["n" + b], 0)}`).join(" · ")],
+      ["Kron 星等 g/r/i/z/y", candGalaxyMagLine(n, ["mag_g", "mag_r", "mag_i", "mag_z", "mag_y"])],
+      ["PSF 星等 g/r/i/z/y", candGalaxyMagLine(n, ["psf_g", "psf_r", "psf_i", "psf_z", "psf_y"])],
+      ["位置误差 RA / Dec", `${candGalaxyNum(n.ra_err, 4)}″ / ${candGalaxyNum(n.dec_err, 4)}″`],
+    );
+  } else if (id === "2mass") {
+    rows.push(
+      ["2MASS designation", `<span class="mono">${esc(n.name || "—")}</span>`],
+      ["形态", esc(n.type || "extended source")],
+      ["Ks 等照度半径 r_k20fe / r_3sig", `${candGalaxyNum(n.r_k20fe, 2)}″ / ${candGalaxyNum(n.r_3sig, 2)}″`],
+      ["星等 J/H/Ks（k20fe）", `J=${candGalaxyNum(n.j_m_k20fe, 3)} · H=${candGalaxyNum(n.h_m_k20fe, 3)} · Ks=${candGalaxyNum(n.k_m_k20fe, 3)}`],
+      ["星等误差 J/H/Ks", `σJ=${candGalaxyNum(n.j_msig_k20fe, 3)} · σH=${candGalaxyNum(n.h_msig_k20fe, 3)} · σKs=${candGalaxyNum(n.k_msig_k20fe, 3)}`],
+      ["轴比 k_ba / 位置角 k_phi", `${candGalaxyNum(n.k_ba, 3)} / ${candGalaxyNum(n.k_phi, 2)}°`],
+      ["sup_gal", esc(n.sup_gal || "—")],
+    );
+  } else {
+    rows.push(["说明", esc(cat.source || cat.name || "—")]);
+  }
+  return rows;
+}
+
+function candGalaxyCatalogBlockHtml(cat) {
+  const id = String(cat.id || "").toLowerCase();
+  let badge = '<span class="badge badge-muted">无命中</span>';
+  if (!cat.ok) badge = '<span class="badge badge-high">查询失败</span>';
+  else if (cat.coverage === false) badge = '<span class="badge badge-muted">不覆盖</span>';
+  else if (cat.nearest) badge = `<span class="badge badge-ok">最近 ${candGalaxyNum(cat.nearest.separation_arcsec, 2)}″</span>`;
+  let body = "";
+  if (!cat.ok) {
+    body = `<p class="hint err" style="margin-top:8px">${esc(cat.error || "查询失败")}</p>`;
+  } else if (!cat.nearest) {
+    if (id === "sdss" && cat.coverage_checked && cat.coverage === false) {
+      body = `<p class="hint" style="margin-top:8px">查询成功，但该位置不在 SDSS 成像覆盖范围内：附近 ${candGalaxyNum((Number(cat.coverage_radius_arcsec) || 120) / 60, 1)}′ 内没有任何 SDSS PhotoObj 记录（SDSS 星表计数为 0）。</p>`;
+    } else if (id === "sdss" && cat.coverage_checked && cat.coverage === true) {
+      body = '<p class="hint" style="margin-top:8px">该位置在 SDSS 覆盖范围内，但搜索半径内没有 SDSS Galaxy 表中的星系。</p>';
+    } else if (cat.note) {
+      body = `<p class="hint" style="margin-top:8px">${esc(cat.note)}</p>`;
+    } else {
+      body = '<p class="hint" style="margin-top:8px">搜索半径内没有找到该星表中的星系。</p>';
+    }
+  } else {
+    body = `<div style="margin-top:8px">${candKvRows(candGalaxyCatalogRows(cat))}</div>`;
+    const ms = Array.isArray(cat.matches) ? cat.matches : [];
+    if (ms.length > 1) {
+      const rows = ms.slice(0, 10).map((g, i) => `<tr class="${i === 0 ? "is-current" : ""}">
+        <td class="mono">${esc(g.name || g.objID || "—")}${i === 0 ? ' <span class="badge badge-ok">最近</span>' : ""}</td>
+        <td class="mono">${candGalaxyNum(g.separation_arcsec, 2)}″</td>
+        <td class="mono">${candGalaxyNum(g.ra, 6)}</td>
+        <td class="mono">${candGalaxyNum(g.dec, 6)}</td>
+        <td>${esc(g.type || g.variability_type || "—")}</td>
+      </tr>`).join("");
+      body += `<p class="hint" style="margin-top:8px">半径内共 ${Number(cat.n_galaxies) || ms.length} 个候选（最多列出前 10 个）。</p>
+        <div class="cand-table-wrap"><table class="cand-table">
+          <thead><tr><th>名称</th><th>角距</th><th>RA (°)</th><th>Dec (°)</th><th>类型</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`;
+    }
+  }
+  return `<div class="cand-galaxy-catalog" style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)">
+    <div class="cand-section-head" style="margin-bottom:4px">
+      <div><h4 class="cand-subhead" style="margin:0">${esc(cat.short_name || cat.name || cat.id)} ${badge}</h4>
+      <p class="hint" style="margin:4px 0 0">${esc(cat.source || "")}${cat.elapsed_sec !== null && cat.elapsed_sec !== undefined ? ` · 耗时 ${candGalaxyNum(cat.elapsed_sec, 1)} s` : ""}${cat.ok ? ` · 半径 ${candGalaxyNum(cat.radius_arcsec, 0)}″ · 命中 ${Number(cat.n_galaxies) || 0} 个` : ""}</p></div>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function candGalaxySummaryHtml(catalogs) {
+  const cats = Array.isArray(catalogs) ? catalogs : [];
+  if (!cats.length) return "";
+  const rows = cats.map((c) => {
+    const nm = esc(c.short_name || c.name || c.id || "—");
+    if (!c.ok) return `<tr><td>${nm}</td><td colspan="4"><span class="badge badge-high">查询失败</span> <span class="hint err">${esc(c.error || "")}</span></td></tr>`;
+    const n = c.nearest;
+    if (!n) {
+      const why = c.coverage === false ? "不覆盖此天区" : (c.note || "半径内无星系");
+      return `<tr><td>${nm}</td><td colspan="4"><span class="hint">${esc(why)}</span></td></tr>`;
+    }
+    let zdist = "—";
+    if (n.z !== null && n.z !== undefined) zdist = `z=${fmtNum(n.z, 4)}${n.distance_mpc !== null && n.distance_mpc !== undefined ? ` · ${fmtNum(n.distance_mpc, 1)} Mpc` : ""}`;
+    else if (n.spec_z !== null && n.spec_z !== undefined) zdist = `z_spec=${fmtNum(n.spec_z, 4)}${n.distance_mpc !== null && n.distance_mpc !== undefined ? ` · ${fmtNum(n.distance_mpc, 1)} Mpc` : ""}`;
+    else if (n.photo_z !== null && n.photo_z !== undefined) zdist = `z_phot=${fmtNum(n.photo_z, 4)}${n.distance_mpc !== null && n.distance_mpc !== undefined ? ` · ${fmtNum(n.distance_mpc, 1)} Mpc` : ""}`;
+    let mag = "—";
+    if (c.id === "sdss") mag = n.r !== null && n.r !== undefined ? `r=${fmtNum(n.r, 2)}` : "—";
+    else if (c.id === "panstarrs") mag = n.mag_r !== null && n.mag_r !== undefined ? `r=${fmtNum(n.mag_r, 2)}` : "—";
+    else if (c.id === "2mass") mag = n.k_m_k20fe !== null && n.k_m_k20fe !== undefined ? `Ks=${fmtNum(n.k_m_k20fe, 2)}` : "—";
+    return `<tr><td>${nm}</td><td class="mono">${esc(n.name || n.objID || "—")}</td><td class="mono">${fmtNum(n.separation_arcsec, 2)}″</td><td class="mono">${zdist}</td><td class="mono">${mag}</td></tr>`;
+  }).join("");
+  return `<div class="cand-table-wrap"><table class="cand-table">
+    <thead><tr><th>星表</th><th>最近星系</th><th>角距</th><th>红移 / 距离</th><th>星等</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
 async function renderFinkCandidate(root) {
   stopCandidatePolling();
   const cur = state.candidate || parseCandidatePath();
@@ -1924,6 +2091,8 @@ async function renderFinkCandidate(root) {
   const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : null;
   const tm = tc && tc.manual && typeof tc.manual === "object" ? tc.manual : null;
   const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : null;
+  const gcIsVsx = !!(gc && (gc.is_vsx || /vsx/i.test(gc.catalog || "")));
+  const varLabel = gc && !gcIsVsx && /gaiadr4/i.test(gc.catalog || "") ? "Gaia DR4" : "VSX";
   const gm = gc && gc.manual && typeof gc.manual === "object" ? gc.manual : null;
   const gStatus = gc && gc.manual_status ? String(gc.manual_status) : "";
   const sc = a.sdss_check && typeof a.sdss_check === "object" ? a.sdss_check : null;
@@ -1934,6 +2103,26 @@ async function renderFinkCandidate(root) {
   const sCoverageChecked = !!(sc && sc.coverage_checked);
   const sPhotoobjCount = sc && sc.photoobj_count_2arcmin !== null && sc.photoobj_count_2arcmin !== undefined && Number.isFinite(Number(sc.photoobj_count_2arcmin)) ? Number(sc.photoobj_count_2arcmin) : null;
   const sCoverageRadius = sc && sc.coverage_radius_arcsec !== null && sc.coverage_radius_arcsec !== undefined && Number.isFinite(Number(sc.coverage_radius_arcsec)) ? Number(sc.coverage_radius_arcsec) : 120;
+  const catalogsRaw = Array.isArray(sc && sc.catalogs) ? sc.catalogs.filter((c) => c && typeof c === "object") : [];
+  const legacyGalaxyCat = (sdssNearest || sCoverage !== null) ? {
+    id: "sdss",
+    short_name: "SDSS DR18",
+    name: (sc && sc.catalog) || "SDSS DR18 Galaxy (SkyServer, cumulative SDSS DR9+ imaging)",
+    source: (sm && sm.source) || "SDSS SkyServer DR18 SQL Search",
+    ok: true,
+    error: "",
+    note: "",
+    coverage: sCoverage,
+    coverage_checked: sCoverageChecked,
+    photoobj_count_2arcmin: sPhotoobjCount,
+    coverage_radius_arcsec: sCoverageRadius,
+    radius_arcsec: (sc && sc.radius_arcsec) || 30,
+    elapsed_sec: sm && sm.elapsed_sec !== undefined ? sm.elapsed_sec : null,
+    n_galaxies: sc && sc.n_galaxies !== undefined ? sc.n_galaxies : (Array.isArray(sc && sc.matches) ? sc.matches.length : 0),
+    nearest: sdssNearest,
+    matches: Array.isArray(sc && sc.matches) ? sc.matches : [],
+  } : null;
+  const galaxyCats = catalogsRaw.length ? catalogsRaw : (legacyGalaxyCat ? [legacyGalaxyCat] : []);
   const url = a.fink_url && /^https?:\/\//.test(a.fink_url)
     ? a.fink_url
     : (objectId ? `https://fink-portal.org/${encodeURIComponent(objectId)}` : "");
@@ -1943,21 +2132,34 @@ async function renderFinkCandidate(root) {
       ? (tc.known ? '<span class="badge badge-high">TNS 已知（自动核查）</span>' : '<span class="badge badge-ok">TNS 非已知（自动核查）</span>')
       : '<span class="badge badge-muted">TNS 未核查</span>';
   let gaiaBadge;
-  if (gStatus === "done") gaiaBadge = gc.variable ? '<span class="badge badge-high">Gaia DR4 已知变星（手动）</span>' : '<span class="badge badge-ok">Gaia DR4 非已知变星（手动）</span>';
-  else if (gStatus === "pending") gaiaBadge = '<span class="badge badge-urgent">Gaia DR4 手动查询中…</span>';
-  else if (gStatus === "failed") gaiaBadge = '<span class="badge badge-high">Gaia DR4 手动查询失败</span>';
-  else if (gc && gc.checked) gaiaBadge = gc.variable ? '<span class="badge badge-high">Gaia DR4 已知变星（自动）</span>' : '<span class="badge badge-ok">Gaia DR4 非已知变星（自动）</span>';
-  else gaiaBadge = '<span class="badge badge-muted">Gaia DR4 未核查</span>';
+  if (gStatus === "done") gaiaBadge = gc.variable ? `<span class="badge badge-high">${esc(varLabel)} 已知变星（手动）</span>` : `<span class="badge badge-ok">${esc(varLabel)} 非已知变星（手动）</span>`;
+  else if (gStatus === "pending") gaiaBadge = `<span class="badge badge-urgent">${esc(varLabel)} 手动查询中…</span>`;
+  else if (gStatus === "failed") gaiaBadge = `<span class="badge badge-high">${esc(varLabel)} 手动查询失败</span>`;
+  else if (gc && gc.checked) gaiaBadge = gc.variable ? `<span class="badge badge-high">${esc(varLabel)} 已知变星（自动）</span>` : `<span class="badge badge-ok">${esc(varLabel)} 非已知变星（自动）</span>`;
+  else gaiaBadge = `<span class="badge badge-muted">${esc(varLabel)} 未核查</span>`;
   let sdssBadge;
   if (sStatus === "done") {
-    if (sCoverage === false) sdssBadge = '<span class="badge badge-high">SDSS 无覆盖</span>';
+    if (galaxyCats.length > 1) {
+      const hits = galaxyCats.filter((c) => c.ok && c.nearest && c.nearest.separation_arcsec !== null && c.nearest.separation_arcsec !== undefined)
+        .sort((a, b) => Number(a.nearest.separation_arcsec) - Number(b.nearest.separation_arcsec));
+      const okCount = galaxyCats.filter((c) => c.ok).length;
+      if (hits.length) {
+        const h = hits[0];
+        sdssBadge = `<span class="badge badge-ok">最近星系 ${esc(h.short_name || h.id)} ${fmtNum(h.nearest.separation_arcsec, 2)}″</span>`;
+      } else if (okCount === 0) sdssBadge = '<span class="badge badge-high">星系星表查询失败</span>';
+      else sdssBadge = '<span class="badge badge-muted">多星表半径内无星系</span>';
+    } else if (galaxyCats.length === 1) {
+      const c = galaxyCats[0];
+      if (!c.ok) sdssBadge = '<span class="badge badge-high">SDSS 查询失败</span>';
+      else if (c.coverage === false) sdssBadge = '<span class="badge badge-high">SDSS 无覆盖</span>';
+      else if (c.nearest) sdssBadge = `<span class="badge badge-ok">SDSS 最近星系 ${fmtNum(c.nearest.separation_arcsec, 2)}″</span>`;
+      else sdssBadge = c.coverage === true ? '<span class="badge badge-muted">SDSS 覆盖内无星系</span>' : '<span class="badge badge-muted">SDSS 半径内无星系</span>';
+    } else if (sCoverage === false) sdssBadge = '<span class="badge badge-high">SDSS 无覆盖</span>';
     else if (sdssNearest) sdssBadge = `<span class="badge badge-ok">SDSS 最近星系 ${fmtNum(sdssNearest.separation_arcsec, 2)}″</span>`;
-    else sdssBadge = sCoverage === true
-      ? '<span class="badge badge-muted">SDSS 覆盖内无星系</span>'
-      : '<span class="badge badge-muted">SDSS 半径内无星系</span>';
-  } else if (sStatus === "pending") sdssBadge = '<span class="badge badge-urgent">SDSS 查询中…</span>';
-  else if (sStatus === "failed") sdssBadge = '<span class="badge badge-high">SDSS 查询失败</span>';
-  else sdssBadge = '<span class="badge badge-muted">SDSS 未查询</span>';
+    else sdssBadge = sCoverage === true ? '<span class="badge badge-muted">SDSS 覆盖内无星系</span>' : '<span class="badge badge-muted">SDSS 半径内无星系</span>';
+  } else if (sStatus === "pending") sdssBadge = '<span class="badge badge-urgent">星系星表查询中…</span>';
+  else if (sStatus === "failed") sdssBadge = '<span class="badge badge-high">星系星表查询失败</span>';
+  else sdssBadge = '<span class="badge badge-muted">星系星表未查询</span>';
 
   const coordDeg = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
     ? `RA ${fmtNum(a.ra, 6)}° · Dec ${fmtNum(a.dec, 6)}°`
@@ -1987,7 +2189,18 @@ async function renderFinkCandidate(root) {
     ["内部名检索", `${esc(tm.internal_name_queried || objectId || "—")}${tm.internal_name_error ? ` <span class="hint err">（${esc(tm.internal_name_error)}）</span>` : ' <span class="hint">（已检索）</span>'}`],
   ] : [];
 
-  const gaiaAutoRows = gc ? [
+  const gaiaAutoRows = gc ? (gcIsVsx ? [
+    ["自动核查", gc.checked ? '<span class="badge badge-ok">已核验</span>' : '<span class="badge badge-muted">未核验</span>'],
+    ["判定", gc.variable ? '<span class="badge badge-high">命中 VSX 已知变星</span>' : '<span class="badge badge-ok">未见 VSX 已知变星</span>'],
+    ["星表", `<span class="mono">${esc(gc.catalog || "AAVSO VSX")}</span>`],
+    ["锥形半径", gc.radius_arcsec !== null && gc.radius_arcsec !== undefined ? `${fmtNum(gc.radius_arcsec, 2)}″` : "—"],
+    ["半径内 VSX 变星数", String(Number(gc.n_sources) || 0)],
+    ["最近 VSX 名称", esc(gc.nearest_source_id || "—")],
+    ["最近变星类型", esc(gc.nearest_best_class || "—")],
+    ["最近最大亮度星等", fmtNum(gc.nearest_gmag, 3)],
+    ["最近周期（天）", fmtNum(gc.nearest_period, 5)],
+    ["最近角距", gc.nearest_separation_arcsec !== null && gc.nearest_separation_arcsec !== undefined ? `${fmtNum(gc.nearest_separation_arcsec, 3)}″` : "—"],
+  ] : [
     ["自动核查", gc.checked ? '<span class="badge badge-ok">已核验</span>' : '<span class="badge badge-muted">未核验</span>'],
     ["判定", gc.variable ? '<span class="badge badge-high">发现已知变星（VARIABLE）</span>' : '<span class="badge badge-ok">未见已知变星</span>'],
     ["星表", `<span class="mono">${esc(gc.catalog || "gaiadr4.gaia_source")}</span>`],
@@ -1999,7 +2212,7 @@ async function renderFinkCandidate(root) {
     ["最近源 G 星等", fmtNum(gc.nearest_gmag, 3)],
     ["最近源角距", gc.nearest_separation_arcsec !== null && gc.nearest_separation_arcsec !== undefined ? `${fmtNum(gc.nearest_separation_arcsec, 3)}″` : "—"],
     ["POSSIBLE 源数", String(Number(gc.possible_count) || 0)],
-  ] : [];
+  ]) : [];
   const gaiaManualRows = [];
   if (gStatus) {
     gaiaManualRows.push(["手动查询状态", gStatus === "pending" ? '<span class="badge badge-urgent">查询中（pending）</span>' : gStatus === "done" ? '<span class="badge badge-ok">已完成（done）</span>' : '<span class="badge badge-high">失败（failed）</span>']);
@@ -2008,10 +2221,10 @@ async function renderFinkCandidate(root) {
     if (gc.manual_radius_arcsec !== null && gc.manual_radius_arcsec !== undefined) gaiaManualRows.push(["手动半径", `${fmtNum(gc.manual_radius_arcsec, 2)}″`]);
     if (gStatus === "failed" && gc.manual_error) gaiaManualRows.push(["失败原因", `<span class="hint err">${esc(gc.manual_error)}</span>`]);
     if (gm) {
-      gaiaManualRows.push(["查询来源", esc(gm.source || gm.catalog || "Gaia DR4 Archive cone search")]);
+      gaiaManualRows.push(["查询来源", esc(gm.source || gm.catalog || (gcIsVsx ? "HEASARC aavsovsx VO cone search" : "Gaia DR4 Archive cone search"))]);
       gaiaManualRows.push(["完成时间", esc(fmtTime(gm.checked_at) || gm.checked_at || "—")]);
       if (gm.elapsed_sec !== null && gm.elapsed_sec !== undefined) gaiaManualRows.push(["云端耗时", `${fmtNum(gm.elapsed_sec, 1)} s`]);
-      gaiaManualRows.push(["半径内源数 / VARIABLE 数", `${Number(gm.n_sources) || 0} / ${Number(gm.variable_count) || 0}`]);
+      gaiaManualRows.push([gcIsVsx ? "半径内 VSX 变星数 / 命中数" : "半径内源数 / VARIABLE 数", `${Number(gm.n_sources) || 0} / ${Number(gm.variable_count) || 0}`]);
     }
   }
 
@@ -2120,7 +2333,7 @@ async function renderFinkCandidate(root) {
       ["完成时间", esc(fmtTime(scan.finished_at) || "—")],
       ["模型", scan.summary && scan.summary.model ? `${esc(scan.summary.model)}${scan.summary.model_epoch ? `（epoch ${esc(scan.summary.model_epoch)}）` : ""}` : "—"],
       ["本轮统计", scan.summary && scan.summary.returned !== undefined
-        ? `收到警报 ${Number(scan.summary.alerts_seen) || 0} 条 · 模型候选 ${Number(scan.summary.model_candidates) || 0} 条 · TNS 已知剔除 ${Number(scan.summary.tns_excluded) || 0} 条 · Gaia DR4 已知变星剔除 ${Number(scan.summary.gaia_excluded) || 0} 条 · 非已知回传 ${Number(scan.summary.returned) || 0} 条`
+        ? `收到警报 ${Number(scan.summary.alerts_seen) || 0} 条 · 模型候选 ${Number(scan.summary.model_candidates) || 0} 条 · TNS 已知剔除 ${Number(scan.summary.tns_excluded) || 0} 条 · ${/vsx/i.test(scan.summary.gaia_catalog || "") || !scan.summary.gaia_catalog ? "VSX" : "Gaia DR4"} 已知变星剔除 ${Number(scan.summary.gaia_excluded) || 0} 条 · 非已知回传 ${Number(scan.summary.returned) || 0} 条`
         : "—"],
     ])}
   </section>` : "";
@@ -2173,7 +2386,7 @@ async function renderFinkCandidate(root) {
           ["警报流 topic", `<span class="mono">${esc(a.topic || "—")}</span>`],
           ["candid", `<span class="mono">${esc(a.candid || "—")}</span>`],
         ])}
-        <p class="hint">模型四分类概率由 Fink 候选警报经 CNN 计算：bogus / SN / variable / TDE。只有 TNS 与 Gaia DR4 均未知的 SN / 变星 / TDE 才回传到本页。</p>
+        <p class="hint">模型四分类概率由 Fink 候选警报经 CNN 计算：bogus / SN / variable / TDE。只有 TNS 与 VSX（旧记录为 Gaia DR4）均未知的 SN / 变星 / TDE 才回传到本页。</p>
       </section>
 
       <section class="card">
@@ -2209,50 +2422,38 @@ async function renderFinkCandidate(root) {
 
       <section class="card">
         <div class="cand-section-head">
-          <div><h3>Gaia DR4 已知变星核查</h3><p class="hint">自动核查与手动查询均使用 <span class="mono">gaiadr4.gaia_source</span> 锥形搜索；<span class="mono">phot_variable_flag=VARIABLE</span> 判定为已知变星，POSSIBLE 仅记录不自动剔除。</p></div>
+          <div><h3>${esc(varLabel)} 已知变星核查</h3><p class="hint">${gcIsVsx
+            ? '变星核查使用 <strong>AAVSO VSX</strong>（经 HEASARC <span class="mono">aavsovsx</span> VO 锥形搜索，AAVSO VSX 镜像）；返回半径内所有 VSX 变星（名称、变星类型、周期、最大亮度星等、光谱型、参考文献），手动查询由公开仓库 GitHub Action 执行。'
+            : '本条记录来自旧版 Gaia DR4 核查（<span class="mono">gaiadr4.gaia_source</span>）；新查询已改用 AAVSO VSX。'}</p></div>
           ${gaiaBadge}
         </div>
         <h4 class="cand-subhead">自动核查结果</h4>
-        ${gc ? candKvRows(gaiaAutoRows) : '<p class="hint">尚无 Gaia DR4 自动核查记录。</p>'}
+        ${gc ? candKvRows(gaiaAutoRows) : `<p class="hint">尚无 ${esc(varLabel)} 自动核查记录。</p>`}
         ${gaiaManualRows.length ? `<h4 class="cand-subhead">手动查询</h4>${candKvRows(gaiaManualRows)}` : ""}
-        ${gStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 ESA Gaia DR4 提交锥形搜索，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
-        ${Array.isArray(gc && gc.matches) && gc.matches.length ? candGaiaMatchesHtml(gc.matches) : (gStatus === "done" ? candGaiaMatchesHtml([]) : (gc && gc.checked ? '<p class="hint">自动核查只保存了最近源摘要；点击下方「手动查询 Gaia DR4」可列出半径内的全部 Gaia 源。</p>' : ""))}
+        ${gStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 AAVSO VSX（HEASARC aavsovsx）提交锥形搜索，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
+        ${Array.isArray(gc && gc.matches) && gc.matches.length ? (gcIsVsx ? candVsxMatchesHtml(gc.matches) : candGaiaMatchesHtml(gc.matches)) : (gStatus === "done" ? (gcIsVsx ? candVsxMatchesHtml([]) : candGaiaMatchesHtml([])) : (gc && gc.checked ? `<p class="hint">自动核查只保存了最近源摘要；点击下方「手动查询 ${esc(varLabel)}」可列出半径内的全部结果。</p>` : ""))}
         <div class="cand-action-row">
-          <label class="cand-inline-label">锥形半径 <input id="cand-gaia-radius" class="cand-radius-input" type="number" min="0.5" max="60" step="0.5" value="${gc && gc.manual_radius_arcsec ? Number(gc.manual_radius_arcsec) : (gc && gc.radius_arcsec ? Number(gc.radius_arcsec) : 5)}"> 角秒</label>
-          <button id="cand-gaia-btn" class="btn" type="button" ${gStatus === "pending" ? "disabled" : ""}>${gStatus === "pending" ? "Gaia 查询中…" : "手动查询 Gaia DR4"}</button>
-          <span class="hint">点击后由公开仓库 GitHub Action 从 GitHub runner 查询 Gaia DR4 并回传结果。</span>
+          <label class="cand-inline-label">锥形半径 <input id="cand-gaia-radius" class="cand-radius-input" type="number" min="2" max="120" step="1" value="${gc && gc.manual_radius_arcsec ? Number(gc.manual_radius_arcsec) : (gc && gc.radius_arcsec ? Number(gc.radius_arcsec) : 30)}"> 角秒</label>
+          <button id="cand-gaia-btn" class="btn" type="button" ${gStatus === "pending" ? "disabled" : ""}>${gStatus === "pending" ? `${esc(varLabel)} 查询中…` : `手动查询 ${esc(varLabel)}`}</button>
+          <span class="hint">点击后由公开仓库 GitHub Action 从 GitHub runner 查询 AAVSO VSX 并回传结果。</span>
         </div>
       </section>
 
       <section class="card">
         <div class="cand-section-head">
-          <div><h3>SDSS 最近星系查询（DR9 天区 / SkyServer DR18）</h3><p class="hint">官方 DR9 SQL 端点已返回 404，因此改用 SDSS SkyServer 当前累积的 <span class="mono">DR18 Galaxy</span> 视图（包含 SDSS DR9 成像天区与目标）做锥形搜索，返回最近星系的坐标、角距、星等、形态参数、Photo-z 与 SpecObj 光谱红移；手动查询由公开仓库 GitHub Action 执行并回传结果。</p></div>
+          <div><h3>宿主星系多星表查询（SDSS / NED / Pan-STARRS1 / 2MASS XSC）</h3><p class="hint">一次查询并行检索四个独立星系星表：<strong>SDSS DR18 Galaxy</strong>（SkyServer 累积成像天区，星等、形态、Photo-z、SpecObj 光谱红移）、<strong>NED</strong>（NEDTAP 星系目录，红移与距离/分类记录）、<strong>Pan-STARRS1 DR2</strong>（MAST/GSSS VO 锥形搜索，QualityFlag 扩展源）、<strong>2MASS XSC</strong>（IRSA 全天近红外扩展源星表，J/H/Ks 星等与等照度半径）。各星表独立返回最近星系、角距与参数，查询由公开仓库 GitHub Action 执行并回传。</p></div>
           ${sdssBadge}
         </div>
-        ${sdssNearest
-          ? `<h4 class="cand-subhead">最近星系参数</h4>${candKvRows(sdssRows)}`
-          : (sStatus === "done"
-            ? (sCoverage === false
-              ? `<p class="hint">查询成功，但该位置不在 SDSS 成像覆盖范围内：附近 ${fmtNum(sCoverageRadius / 60, 1)}′ 内没有任何 SDSS PhotoObj 记录（SDSS 星表计数为 0），因此无法用 SDSS 星表查找宿主星系。</p>`
-              : (sCoverage === true
-                ? '<p class="hint">该位置在 SDSS 覆盖范围内，但搜索半径内没有 SDSS Galaxy 表中的星系。</p>'
-                : '<p class="hint">该搜索半径内没有找到 SDSS Galaxy 表中的星系。</p>'))
-            : '<p class="hint">尚未查询 SDSS 最近星系。</p>')}
-        ${sm ? candKvRows([
-          ["查询来源", esc(sm.source || sm.catalog || "SDSS SkyServer DR18 SQL Search")],
-          ["完成时间", esc(fmtTime(sm.checked_at) || sm.checked_at || "—")],
-          ...(sm.elapsed_sec !== null && sm.elapsed_sec !== undefined ? [["云端耗时", `${fmtNum(sm.elapsed_sec, 1)} s`]] : []),
-          ["半径内星系数量", String(Number(sm.n_galaxies) || 0)],
-          ...(sCoverageChecked ? [["SDSS 覆盖检查", sCoverage === false
-            ? `<span class="badge badge-high">无覆盖</span>（${fmtNum(sCoverageRadius / 60, 1)}′ 内 PhotoObj=${sPhotoobjCount === null ? "—" : fmtNum(sPhotoobjCount, 0)}）`
-            : `<span class="badge badge-ok">有覆盖</span>${sPhotoobjCount !== null ? `（${fmtNum(sCoverageRadius / 60, 1)}′ 内 PhotoObj=${fmtNum(sPhotoobjCount, 0)}）` : ""}`]] : []),
-        ]) : ""}
-        ${sdssMatchesHtml}
-        ${sStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 SDSS SkyServer 提交 Galaxy/Photoz/SpecObj 查询，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
+        ${galaxyCats.length
+          ? `${candGalaxySummaryHtml(galaxyCats)}
+             ${galaxyCats.map((c) => candGalaxyCatalogBlockHtml(c)).join("")}`
+          : `<p class="hint">${sStatus === "done" ? "查询完成，但没有可显示的星表结果。" : "尚未查询宿主星系。"}</p>`}
+        ${sm && sm.n_catalogs_ok !== undefined ? `<p class="hint" style="margin-top:8px">本次共查询 ${Number(sm.n_catalogs) || galaxyCats.length} 个星表，成功 ${Number(sm.n_catalogs_ok) || 0} 个；查询半径 ${sc && sc.radius_arcsec !== undefined ? fmtNum(sc.radius_arcsec, 0) : "—"}″ · 完成时间 ${esc(fmtTime(sm.checked_at) || sm.checked_at || "—")}${sm.elapsed_sec !== null && sm.elapsed_sec !== undefined ? ` · 云端耗时 ${fmtNum(sm.elapsed_sec, 1)} s` : ""}。</p>` : ""}
+        ${sStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 SDSS / NED / Pan-STARRS1 / 2MASS XSC 提交宿主星系锥形搜索，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
         <div class="cand-action-row">
-          <label class="cand-inline-label">搜索半径 <input id="cand-sdss-radius" class="cand-radius-input" type="number" min="5" max="120" step="1" value="${sc && sc.manual_radius_arcsec ? Number(sc.manual_radius_arcsec) : (sc && sc.radius_arcsec ? Number(sc.radius_arcsec) : 30)}"> 角秒</label>
-          <button id="cand-sdss-btn" class="btn" type="button" ${sStatus === "pending" ? "disabled" : ""}>${sStatus === "pending" ? "SDSS 查询中…" : "查询 SDSS 最近星系"}</button>
-          <span class="hint">返回最近一个 Galaxy 的完整参数与角距，并附带半径内星系列表。</span>
+          <label class="cand-inline-label">搜索半径 <input id="cand-sdss-radius" class="cand-radius-input" type="number" min="5" max="120" step="5" value="${sc && sc.manual_radius_arcsec ? Number(sc.manual_radius_arcsec) : (sc && sc.radius_arcsec ? Number(sc.radius_arcsec) : 30)}"> 角秒</label>
+          <button id="cand-sdss-btn" class="btn" type="button" ${sStatus === "pending" ? "disabled" : ""}>${sStatus === "pending" ? "多星表查询中…" : "查询多星表最近星系"}</button>
+          <span class="hint">返回每个星表最近的星系及详细参数（最多显示半径内前 10 个候选）。</span>
         </div>
       </section>
 
@@ -2318,15 +2519,15 @@ async function renderFinkCandidate(root) {
   if (gaiaBtn) {
     gaiaBtn.addEventListener("click", async () => {
       const radiusEl = $("#cand-gaia-radius", root);
-      const radius = Number(radiusEl && radiusEl.value) || 5;
+      const radius = Number(radiusEl && radiusEl.value) || 30;
       gaiaBtn.disabled = true;
-      gaiaBtn.textContent = "正在提交 Gaia 查询…";
-      const res = await api(`/api/fink/alerts/${alertId}/gaia-check`, {
+      gaiaBtn.textContent = "正在提交 VSX 查询…";
+      const res = await api(`/api/fink/alerts/${alertId}/vsx-check`, {
         method: "POST",
         body: { radius_arcsec: radius },
       });
-      if (!res.ok) toast(res.data.message || "启动 Gaia DR4 查询失败", "err");
-      else toast(res.data.message || "已提交 Gaia DR4 查询", "ok");
+      if (!res.ok) toast(res.data.message || "启动 VSX 变星查询失败", "err");
+      else toast(res.data.message || "已提交 VSX 变星查询", "ok");
       await renderFinkCandidate(root);
     });
   }
@@ -2336,13 +2537,13 @@ async function renderFinkCandidate(root) {
       const radiusEl = $("#cand-sdss-radius", root);
       const radius = Number(radiusEl && radiusEl.value) || 30;
       sdssBtn.disabled = true;
-      sdssBtn.textContent = "正在提交 SDSS 查询…";
+      sdssBtn.textContent = "正在提交多星表查询…";
       const res = await api(`/api/fink/alerts/${alertId}/sdss-check`, {
         method: "POST",
         body: { radius_arcsec: radius },
       });
-      if (!res.ok) toast(res.data.message || "启动 SDSS 最近星系查询失败", "err");
-      else toast(res.data.message || "已提交 SDSS 最近星系查询", "ok");
+      if (!res.ok) toast(res.data.message || "启动多星表宿主星系查询失败", "err");
+      else toast(res.data.message || "已提交多星表宿主星系查询", "ok");
       await renderFinkCandidate(root);
     });
   }

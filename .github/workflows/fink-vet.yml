@@ -174,7 +174,7 @@ jobs:
             --worker-url "$VERIFY_WORKER_URL" \
             --secret "$VERIFY_SHARED_SECRET" \
             --tns-csv-zip /tmp/tns_public_objects.csv.zip \
-            --gaia-radius-arcsec 5 \
+            --gaia-radius-arcsec 10 \
             --gaia-max-attempts 12 \
             --result-path /tmp/fink_result.json
 
