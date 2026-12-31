@@ -3273,6 +3273,313 @@ async function triggerFinkWorkflow(env, scanId, cfg) {
   }
 }
 
+/* ---------- Fink 候选详情页、手动 TNS / Gaia DR4 核查 ---------- */
+
+function finkNumOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function finkScalarMap(obj, maxKeys = 120) {
+  const out = {};
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+  let n = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (n >= maxKeys) break;
+    if (typeof k !== "string" || !/^[A-Za-z0-9_]{1,50}$/.test(k)) continue;
+    if (v === null) { out[k] = null; n++; continue; }
+    if (typeof v === "boolean") { out[k] = v; n++; continue; }
+    if (typeof v === "number") { if (Number.isFinite(v)) { out[k] = v; n++; } continue; }
+    if (typeof v === "string") { out[k] = v.slice(0, 300); n++; }
+  }
+  return out;
+}
+
+function finkPrvList(list) {
+  if (!Array.isArray(list)) return [];
+  const allowed = ["jd", "fid", "magpsf", "sigmapsf", "diffmaglim", "rb", "isdiffpos", "candid"];
+  const out = [];
+  for (const item of list.slice(-50)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = {};
+    for (const k of allowed) {
+      const v = item[k];
+      if (v === null || v === undefined) continue;
+      if (typeof v === "number" && Number.isFinite(v)) row[k] = v;
+      else if (typeof v === "boolean") row[k] = v;
+      else if (typeof v === "string") row[k] = v.slice(0, 80);
+    }
+    if (Object.keys(row).length) out.push(row);
+  }
+  return out;
+}
+
+function finkPayload(row) {
+  let meta = {};
+  try {
+    const p = JSON.parse((row && row.payload) || "{}");
+    if (p && typeof p === "object" && !Array.isArray(p)) meta = p;
+  } catch {
+    meta = {};
+  }
+  return meta;
+}
+
+function finkSlugOf(objectId) {
+  return String(objectId || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+}
+
+function finkCandidatePath(objectId, alertId) {
+  const slug = finkSlugOf(objectId);
+  if (!slug) return "";
+  return `/psn-${slug}${alertId ? `?alert=${Number(alertId)}` : ""}`;
+}
+
+function finkSeparationArcsec(ra1, dec1, ra2, dec2) {
+  const r1 = Number(ra1), d1 = Number(dec1), r2 = Number(ra2), d2 = Number(dec2);
+  if (![r1, d1, r2, d2].every(Number.isFinite)) return null;
+  const rad = Math.PI / 180;
+  const dra = (r2 - r1) * rad;
+  const ddec = (d2 - d1) * rad;
+  const a = Math.sin(ddec / 2) ** 2 + Math.cos(d1 * rad) * Math.cos(d2 * rad) * Math.sin(dra / 2) ** 2;
+  return Math.degrees(2 * Math.asin(Math.min(1, Math.sqrt(Math.max(0, a))))) * 3600;
+}
+
+function tnsMarker(env) {
+  const id = cleanStr(env.TNS_BOT_ID, 30);
+  const name = cleanStr(env.TNS_BOT_NAME, 60);
+  return `tns_marker{"tns_id":${id},"type":"bot","name":"${name}"}`;
+}
+
+function tnsConfigured(env) {
+  return !!(cleanStr(env.TNS_API_KEY, 200) && cleanStr(env.TNS_BOT_ID, 30) && cleanStr(env.TNS_BOT_NAME, 60));
+}
+
+async function tnsApiPost(env, action, data) {
+  if (!tnsConfigured(env)) throw new Error("TNS API 凭据尚未配置");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 16000);
+  try {
+    const res = await fetch(`https://www.wis-tns.org/api/get/${action}`, {
+      method: "POST",
+      headers: {
+        "user-agent": tnsMarker(env),
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: new URLSearchParams({
+        api_key: env.TNS_API_KEY,
+        data: JSON.stringify(data),
+      }).toString(),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`TNS API HTTP ${res.status}`);
+    let payload;
+    try {
+      payload = await res.json();
+    } catch {
+      throw new Error("TNS API 返回非 JSON 数据");
+    }
+    if (!payload || Number(payload.id_code) !== 200) {
+      throw new Error(`TNS API 错误：${cleanStr(payload && payload.id_message, 160) || "未知错误"}`);
+    }
+    return payload.data;
+  } catch (e) {
+    if (e && e.name === "AbortError") throw new Error("TNS API 请求超时");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function shapeTnsObject(o, sep, matchedBy, radius) {
+  const obj = o && typeof o === "object" ? o : {};
+  const sepVal = finkNumOrNull(sep);
+  return {
+    objname: cleanStr(obj.objname, 80),
+    prefix: cleanStr(obj.name_prefix || obj.prefix, 30),
+    objid: obj.objid ?? null,
+    object_type: cleanStr(obj.object_type && (obj.object_type.name || obj.object_type), 100),
+    ra: cleanStr(obj.ra, 40),
+    dec: cleanStr(obj.dec, 40),
+    radeg: finkNumOrNull(obj.radeg),
+    decdeg: finkNumOrNull(obj.decdeg),
+    separation_arcsec: sepVal === null ? null : Math.round(sepVal * 1000) / 1000,
+    in_radius: sepVal !== null && sepVal <= radius + 0.05,
+    matched_by: matchedBy,
+    redshift: obj.redshift ?? null,
+    hostname: cleanStr(obj.hostname, 160),
+    host_redshift: obj.host_redshift ?? null,
+    discoverydate: cleanStr(obj.discoverydate, 80),
+    discoverymag: finkNumOrNull(obj.discoverymag),
+    discmagfilter: cleanStr(obj.discmagfilter && (obj.discmagfilter.name || obj.discmagfilter), 30),
+    internal_names: cleanStr(obj.internal_names, 500),
+    reporting_group: cleanStr(obj.reporting_group && obj.reporting_group.group_name, 160),
+  };
+}
+
+async function manualTnsLookup(env, alertRow, meta, radiusArcsec) {
+  const ra = finkNumOrNull(meta.ra);
+  const dec = finkNumOrNull(meta.dec);
+  if (ra === null || dec === null) throw new Error("该候选缺少 RA/Dec，无法查询 TNS");
+  const radius = Math.max(1, Math.min(Number(radiusArcsec) || 30, 120));
+  const merged = new Map();
+  const addItems = (items, kind) => {
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || !item.objname) continue;
+      const key = String(item.objname);
+      const cur = merged.get(key) || { ...item, matched_by: [] };
+      if (!cur.matched_by.includes(kind)) cur.matched_by.push(kind);
+      merged.set(key, cur);
+    }
+  };
+  const coordMatches = await tnsApiPost(env, "search", {
+    ra: String(ra), dec: String(dec), radius: String(radius), units: "arcsec",
+  });
+  addItems(coordMatches, "coordinate");
+  let internalError = "";
+  if (cleanStr(meta.objectId, 80)) {
+    try {
+      const internalMatches = await tnsApiPost(env, "search", { internal_name: String(meta.objectId) });
+      addItems(internalMatches, "internal_name");
+    } catch (e) {
+      internalError = cleanStr(e && e.message ? e.message : e, 180);
+    }
+  }
+  const details = [];
+  const entries = [...merged.values()].slice(0, 8);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    try {
+      const data = await tnsApiPost(env, "object", {
+        objname: String(entry.objname), photometry: "0", spectra: "0",
+      });
+      const obj = Array.isArray(data) ? data[0] : data;
+      if (!obj) continue;
+      const sep = finkSeparationArcsec(ra, dec, obj.radeg, obj.decdeg);
+      details.push(shapeTnsObject(obj, sep, entry.matched_by, radius));
+    } catch (e) {
+      details.push({
+        objname: cleanStr(entry.objname, 80),
+        prefix: cleanStr(entry.prefix, 30),
+        objid: entry.objid ?? null,
+        object_type: "",
+        separation_arcsec: null,
+        in_radius: false,
+        matched_by: entry.matched_by,
+        error: cleanStr(e && e.message ? e.message : e, 180),
+      });
+    }
+    if (i + 1 < entries.length) await new Promise((r) => setTimeout(r, 250));
+  }
+  details.sort((a, b) => {
+    const sa = a.separation_arcsec === null || a.separation_arcsec === undefined ? Infinity : a.separation_arcsec;
+    const sb = b.separation_arcsec === null || b.separation_arcsec === undefined ? Infinity : b.separation_arcsec;
+    return sa - sb;
+  });
+  const known = details.some((d) => d.in_radius || (Array.isArray(d.matched_by) && d.matched_by.includes("internal_name")));
+  const nearest = details[0] || null;
+  return {
+    known,
+    nearest,
+    radius_arcsec: radius,
+    matched_count: details.length,
+    matches: details,
+    internal_name_error: internalError,
+    checked_at: new Date().toISOString(),
+    source: "TNS API (get/search + get/object)",
+  };
+}
+
+async function dispatchGaiaWorkflow(env, alertId, meta, radiusArcsec) {
+  if (!env.GITHUB_TOKEN) return { ok: false, error: "尚未配置 GitHub 凭据（GITHUB_TOKEN）" };
+  const repo = cleanStr(env.FINK_REPO, 160) || cleanStr(env.GITHUB_REPO, 160) || "Chenhao-Tang/cascn-member";
+  const workflow = cleanStr(env.GAIA_WORKFLOW, 80) || "gaia-check.yml";
+  const ref = cleanStr(env.FINK_REF, 80) || cleanStr(env.GITHUB_REF, 80) || "main";
+  const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cascn-member",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ref,
+        inputs: {
+          alert_id: String(alertId),
+          object_id: cleanStr(meta.objectId, 80),
+          ra: String(meta.ra),
+          dec: String(meta.dec),
+          radius_arcsec: String(radiusArcsec),
+        },
+      }),
+    });
+    if (res.status === 204) return { ok: true };
+    const text = (await res.text().catch(() => "")).slice(0, 240);
+    return { ok: false, error: `GitHub 触发失败（HTTP ${res.status}）${text ? `：${text}` : ""}` };
+  } catch (e) {
+    return { ok: false, error: `GitHub 触发异常：${e && e.message ? e.message : e}` };
+  }
+}
+
+async function finkAlertById(env, id) {
+  return env.DB.prepare(
+    `SELECT id, scan_id, object_id, candid, pred, score, payload, created_at,
+            (image_png IS NOT NULL AND image_png != '') AS has_image
+       FROM fink_alerts WHERE id = ?`
+  ).bind(Number(id)).first();
+}
+
+async function candidateDetailShape(env, row, metaOverride = null) {
+  const meta = metaOverride || finkPayload(row);
+  const shaped = shapeFinkAlertRow({
+    ...row,
+    payload: JSON.stringify(meta),
+    has_image: row.has_image,
+  });
+  const slug = finkSlugOf(shaped.objectId);
+  shaped.slug = slug;
+  shaped.page_url = finkCandidatePath(shaped.objectId, 0);
+  shaped.detail_url = finkCandidatePath(shaped.objectId, row.id);
+  shaped.scan_id = row.scan_id;
+  shaped.created_at = row.created_at;
+  shaped.has_image = !!row.has_image;
+  let scan = null;
+  try {
+    const s = await env.DB.prepare(
+      "SELECT id, topic, status, summary, created_at, started_at, finished_at, error FROM fink_scans WHERE id = ?"
+    ).bind(row.scan_id).first();
+    if (s) {
+      let summary = {};
+      try { summary = JSON.parse(s.summary || "{}"); } catch { summary = {}; }
+      scan = {
+        id: s.id, topic: s.topic, status: s.status, created_at: s.created_at,
+        started_at: s.started_at, finished_at: s.finished_at, error: s.error || "",
+        summary,
+      };
+    }
+  } catch {}
+  let related = [];
+  if (slug) {
+    try {
+      const r = await env.DB.prepare(
+        `SELECT id, scan_id, candid, pred, score, created_at
+           FROM fink_alerts WHERE LOWER(object_id) = ? ORDER BY created_at DESC, id DESC LIMIT 20`
+      ).bind(slug).all();
+      related = (r.results || []).map((x) => ({
+        alert_id: x.id, scan_id: x.scan_id, candid: x.candid, pred: x.pred,
+        score: x.score, created_at: x.created_at, page_url: finkCandidatePath(shaped.objectId, x.id),
+      }));
+    } catch {}
+  }
+  return { candidate: shaped, scan, related };
+}
+
 async function handleFinkInternal(request, env, url) {
   const path = url.pathname;
   if (!env.VERIFY_SHARED_SECRET) {
@@ -3436,6 +3743,9 @@ async function handleFinkInternal(request, env, url) {
           nearest_separation_arcsec: numOrNull(gc.nearest_separation_arcsec),
           possible_count: Number(gc.possible_count) || 0,
         },
+        fink_candidate: finkScalarMap(a.fink_candidate, 140),
+        prv_candidates: finkPrvList(a.prv_candidates),
+        alert_meta: finkScalarMap(a.alert_meta, 12),
       };
       let img = "";
       const rawImg = typeof a.image_png_base64 === "string" ? a.image_png_base64.trim() : "";
@@ -3499,6 +3809,104 @@ async function handleFinkInternal(request, env, url) {
     return json({ ok: true });
   }
 
+  const gm = path.match(/^\/api\/fink\/internal\/manual-gaia-result\/(\d+)$/);
+  if (gm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(gm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body;
+    try {
+      body = (await request.json()) || {};
+    } catch {
+      return bad("Gaia 结果 JSON 格式错误");
+    }
+    if (body.alert_id !== undefined && body.alert_id !== null && body.alert_id !== "" && Number(body.alert_id) !== id) {
+      return bad("alert_id 不匹配");
+    }
+    const gc = body.gaia_check && typeof body.gaia_check === "object" ? body.gaia_check : body;
+    const rawMatches = Array.isArray(gc.matches) ? gc.matches.slice(0, 100) : [];
+    const matches = rawMatches.map((m) => ({
+      source_id: cleanStr(m && m.source_id, 80),
+      ra: finkNumOrNull(m && m.ra),
+      dec: finkNumOrNull(m && m.dec),
+      separation_arcsec: finkNumOrNull(m && m.separation_arcsec),
+      phot_variable_flag: cleanStr(m && m.phot_variable_flag, 40).toUpperCase(),
+      phot_variable_score: finkNumOrNull(m && m.phot_variable_score),
+      phot_variable_best_class: cleanStr(m && m.phot_variable_best_class, 80),
+      phot_g_mean_mag: finkNumOrNull(m && m.phot_g_mean_mag),
+    })).filter((m) => m.source_id || m.phot_variable_flag).sort((a, b) => {
+      const sa = a.separation_arcsec === null ? Infinity : a.separation_arcsec;
+      const sb = b.separation_arcsec === null ? Infinity : b.separation_arcsec;
+      return sa - sb;
+    });
+    const variableMatches = matches.filter((m) => m.phot_variable_flag === "VARIABLE");
+    const nearest = matches[0] || null;
+    const now = new Date().toISOString();
+    const checkedAt = cleanStr(gc.checked_at || body.checked_at, 60) || now;
+    const radius = finkNumOrNull(gc.radius_arcsec ?? body.radius_arcsec) ?? 5;
+    const prev = finkPayload(alert);
+    const prevGc = prev.gaia_check && typeof prev.gaia_check === "object" ? prev.gaia_check : {};
+    const outGaia = {
+      ...prevGc,
+      checked: true,
+      variable: variableMatches.length > 0,
+      catalog: cleanStr(gc.catalog || "gaiadr4.gaia_source", 80),
+      radius_arcsec: radius,
+      n_sources: matches.length,
+      nearest_source_id: nearest ? nearest.source_id : "",
+      nearest_flag: nearest ? nearest.phot_variable_flag : "",
+      nearest_best_class: nearest ? nearest.phot_variable_best_class : "",
+      nearest_gmag: nearest ? nearest.phot_g_mean_mag : null,
+      nearest_separation_arcsec: nearest ? nearest.separation_arcsec : null,
+      possible_count: matches.filter((m) => m.phot_variable_flag === "POSSIBLE").length,
+      matches,
+      manual_status: "done",
+      manual_checked_at: checkedAt,
+      manual_error: "",
+      manual: {
+        source: "Gaia DR4 Archive cone search",
+        catalog: cleanStr(gc.catalog || "gaiadr4.gaia_source", 80),
+        checked_at: checkedAt,
+        radius_arcsec: radius,
+        elapsed_sec: finkNumOrNull(body.elapsed_sec ?? gc.elapsed_sec),
+        n_sources: matches.length,
+        variable_count: variableMatches.length,
+      },
+    };
+    prev.gaia_check = outGaia;
+    prev.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(prev), id)
+      .run();
+    const detail = await candidateDetailShape(env, alert, prev);
+    return json({ ok: true, saved: true, alert_id: id, gaia_check: outGaia, candidate: detail.candidate });
+  }
+
+  const gfm = path.match(/^\/api\/fink\/internal\/manual-gaia-fail\/(\d+)$/);
+  if (gfm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(gfm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const now = new Date().toISOString();
+    const prev = finkPayload(alert);
+    const prevGc = prev.gaia_check && typeof prev.gaia_check === "object" ? prev.gaia_check : {};
+    prev.gaia_check = {
+      ...prevGc,
+      manual_status: "failed",
+      manual_error: cleanStr(body.error || "Gaia DR4 查询失败", 400),
+      manual_failed_at: now,
+    };
+    prev.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(prev), id)
+      .run();
+    return json({ ok: true, alert_id: id });
+  }
+
   return bad("接口不存在", 404, "not_found");
 }
 
@@ -3529,6 +3937,132 @@ async function handleFink(request, env, user, path) {
         "cache-control": "private, max-age=3600",
       },
     });
+  }
+
+  const cm = path.match(/^\/api\/fink\/candidates\/([A-Za-z0-9_-]+)$/);
+  if (cm) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    let slug = decodeURIComponent(cm[1]).toLowerCase();
+    if (slug.startsWith("psn-")) slug = slug.slice(4);
+    if (!/^[a-z0-9][a-z0-9_-]{1,79}$/.test(slug)) return bad("候选页面地址无效", 400, "bad_slug");
+    const url = new URL(request.url);
+    const wantAlert = Number(url.searchParams.get("alert_id") || url.searchParams.get("alert") || 0);
+    let primary = null;
+    if (wantAlert > 0) {
+      primary = await env.DB.prepare(
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, created_at,
+                (image_png IS NOT NULL AND image_png != '') AS has_image
+           FROM fink_alerts WHERE id = ? AND LOWER(object_id) = ?`
+      ).bind(wantAlert, slug).first();
+    } else {
+      primary = await env.DB.prepare(
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, created_at,
+                (image_png IS NOT NULL AND image_png != '') AS has_image
+           FROM fink_alerts WHERE LOWER(object_id) = ?
+          ORDER BY created_at DESC, id DESC LIMIT 1`
+      ).bind(slug).first();
+    }
+    if (!primary) return bad("Fink 候选不存在或尚未回传", 404, "not_found");
+    const detail = await candidateDetailShape(env, primary);
+    return json({ ok: true, slug, ...detail });
+  }
+
+  const tm = path.match(/^\/api\/fink\/alerts\/(\d+)\/tns-check$/);
+  if (tm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(tm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const meta = finkPayload(alert);
+    try {
+      const res = await manualTnsLookup(env, alert, meta, body.radius_arcsec);
+      const now = new Date().toISOString();
+      const prevTc = meta.tns_check && typeof meta.tns_check === "object" ? meta.tns_check : {};
+      const nearest = res.nearest || null;
+      const tnsCheck = {
+        ...prevTc,
+        known: !!res.known,
+        nearest_name: nearest ? nearest.objname : "",
+        nearest_type: nearest ? (nearest.object_type || nearest.prefix || "") : "",
+        separation_arcsec: nearest ? nearest.separation_arcsec : null,
+        radius_arcsec: res.radius_arcsec,
+        manual: {
+          checked_at: res.checked_at,
+          source: res.source,
+          radius_arcsec: res.radius_arcsec,
+          known: !!res.known,
+          matched_count: res.matched_count,
+          matches: res.matches,
+          internal_name_error: res.internal_name_error || "",
+          internal_name_queried: cleanStr(meta.objectId, 80),
+        },
+      };
+      meta.tns_check = tnsCheck;
+      meta.updated_at = now;
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id)
+        .run();
+      const detail = await candidateDetailShape(env, alert, meta);
+      return json({ ok: true, saved: true, alert_id: id, tns_check: tnsCheck, candidate: detail.candidate });
+    } catch (e) {
+      return json({
+        ok: false,
+        error: "tns_api_error",
+        message: cleanStr(e && e.message ? e.message : e, 300) || "TNS API 查询失败",
+      }, 502);
+    }
+  }
+
+  const gam = path.match(/^\/api\/fink\/alerts\/(\d+)\/gaia-check$/);
+  if (gam) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(gam[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const meta = finkPayload(alert);
+    const ra = finkNumOrNull(meta.ra);
+    const dec = finkNumOrNull(meta.dec);
+    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 Gaia DR4", 400, "bad_coords");
+    const radius = Math.max(0.5, Math.min(Number(body.radius_arcsec) || 5, 60));
+    const now = new Date().toISOString();
+    const prevGc = meta.gaia_check && typeof meta.gaia_check === "object" ? meta.gaia_check : {};
+    meta.gaia_check = {
+      ...prevGc,
+      manual_status: "pending",
+      manual_requested_at: now,
+      manual_requested_by: user.username,
+      manual_radius_arcsec: radius,
+      manual_error: "",
+    };
+    meta.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(meta), id)
+      .run();
+    const trig = await dispatchGaiaWorkflow(env, id, meta, radius);
+    if (!trig.ok) {
+      meta.gaia_check.manual_status = "failed";
+      meta.gaia_check.manual_error = cleanStr(`启动云端 Gaia DR4 查询失败：${trig.error}`, 400);
+      meta.gaia_check.manual_failed_at = new Date().toISOString();
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id)
+        .run();
+      const detail = await candidateDetailShape(env, alert, meta);
+      return json({
+        ok: false, error: "gaia_trigger_failed",
+        message: meta.gaia_check.manual_error,
+        candidate: detail.candidate,
+      }, 502);
+    }
+    const detail = await candidateDetailShape(env, alert, meta);
+    return json({
+      ok: true, pending: true, alert_id: id,
+      message: "已提交 Gaia DR4 手动查询任务，等待 GitHub Action 返回结果…",
+      candidate: detail.candidate,
+    }, 202);
   }
 
   if (path === "/api/fink/scans") {

@@ -74,6 +74,7 @@ const state = {
   view: "dashboard",
   editingDeviceId: null,
   autoAssignResult: null,
+  candidate: null,
 };
 
 function isReviewer() {
@@ -169,6 +170,7 @@ function showAuth() {
   stopChatPolling();
   stopVerifyPolling();
   stopFinkPolling();
+  stopCandidatePolling();
   state.autoAssignResult = null;
   $("#app-view").hidden = true;
   $("#auth-view").hidden = false;
@@ -256,7 +258,9 @@ function bindAuth() {
     await api("/api/auth/logout", { method: "POST" });
     state.user = null;
     state.view = "dashboard";
+    state.candidate = null;
     state.autoAssignResult = null;
+    if (location.pathname !== "/") history.replaceState({}, "", "/");
     showAuth();
   });
 }
@@ -297,10 +301,10 @@ function renderUserChip() {
 function buildNav() {
   const nav = $("#main-nav");
   nav.innerHTML = NAV_ITEMS.filter((n) => !n.visible || n.visible())
-    .map(
-      (n) =>
-        `<button type="button" data-view="${n.id}" class="${n.id === state.view ? "active" : ""}">${esc(n.label)}</button>`
-    )
+    .map((n) => {
+      const active = n.id === state.view || (state.view === "finkCandidate" && n.id === "fink");
+      return `<button type="button" data-view="${n.id}" class="${active ? "active" : ""}">${esc(n.label)}</button>`;
+    })
     .join("");
   $$("button", nav).forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 }
@@ -309,8 +313,21 @@ async function enterApp() {
   $("#auth-view").hidden = true;
   $("#app-view").hidden = false;
   $("#logout-btn").hidden = false;
+  const route = parseCandidatePath();
+  if (route && state.user && state.user.role === "system") {
+    state.candidate = route;
+    state.view = "finkCandidate";
+  } else {
+    state.candidate = null;
+    if (route && location.pathname !== "/") history.replaceState({}, "", "/");
+    if (state.view === "finkCandidate") state.view = "dashboard";
+  }
   renderUserChip();
   buildNav();
+  if (state.view === "finkCandidate" && state.candidate) {
+    await renderCandidateView();
+    return;
+  }
   const fallback = NAV_ITEMS.find((n) => n.id === state.view && (!n.visible || n.visible()));
   await switchView(fallback ? state.view : "dashboard");
 }
@@ -321,6 +338,7 @@ const VIEW_RENDERERS = {
   targets: renderTargets,
   verify: renderVerify,
   fink: renderFinkVet,
+  finkCandidate: renderFinkCandidate,
   messages: renderMessages,
   notices: renderNotices,
   news: renderNewsAdmin,
@@ -330,15 +348,23 @@ const VIEW_RENDERERS = {
 };
 
 async function switchView(view) {
+  if (view !== "finkCandidate" && parseCandidatePath() && location.pathname !== "/") {
+    history.pushState({}, "", "/");
+  }
   stopChatPolling();
   stopVerifyPolling();
   stopFinkPolling();
+  stopCandidatePolling();
   state.view = view;
-  $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  if (view !== "finkCandidate") state.candidate = null;
+  $$("#main-nav button").forEach((b) => {
+    const on = b.dataset.view === view || (view === "finkCandidate" && b.dataset.view === "fink");
+    b.classList.toggle("active", on);
+  });
   const root = $("#view-root");
   root.innerHTML = '<div class="loading">加载中…</div>';
   try {
-    await VIEW_RENDERERS[view](root);
+    await (VIEW_RENDERERS[view] || VIEW_RENDERERS.dashboard)(root);
   } catch (err) {
     console.error(err);
     root.innerHTML = '<div class="empty">加载失败，请刷新重试。</div>';
@@ -1465,6 +1491,9 @@ function finkAlertCard(a) {
   const gaiaMeta = gc && gc.checked
     ? `Gaia DR4 未见已知变星（${fmtNum(gc.radius_arcsec, 0)}″ 内 ${Number(gc.n_sources) || 0} 源${gc.nearest_flag ? `，最近 ${esc(gc.nearest_flag)}${gc.nearest_gmag !== null && gc.nearest_gmag !== undefined ? ` G=${fmtNum(gc.nearest_gmag, 2)}` : ""} 距 ${fmtNum(gc.nearest_separation_arcsec, 2)}″` : ""}）`
     : "";
+  const href = a.objectId
+    ? `/psn-${finkSlugJs(a.objectId)}${a.alert_id ? `?alert=${a.alert_id}` : ""}`
+    : "";
   const metaBits = [
     coords,
     a.magpsf !== null && a.magpsf !== undefined ? `mag ${fmtNum(a.magpsf, 2)} ± ${fmtNum(a.sigmapsf, 3)}` : "",
@@ -1476,7 +1505,7 @@ function finkAlertCard(a) {
   return `<article class="item-card fink-alert-card">
     <div class="item-head">
       <div>
-        <h4>${esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? '<span class="badge badge-ok">TNS 非已知</span>' : ""} ${gc && gc.checked ? '<span class="badge badge-ok">Gaia DR4 非已知</span>' : ""}</h4>
+        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? '<span class="badge badge-ok">TNS 非已知</span>' : ""} ${gc && gc.checked ? '<span class="badge badge-ok">Gaia DR4 非已知</span>' : ""}</h4>
         <p class="meta" style="margin-top:4px">${metaBits}</p>
       </div>
       <div class="badges"><span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 3)}</span></div>
@@ -1488,7 +1517,10 @@ function finkAlertCard(a) {
       <div class="fink-prob"><span>variable</span><strong>${fmtNum(p.variable, 3)}</strong></div>
       <div class="fink-prob"><span>TDE</span><strong>${fmtNum(p.TDE, 3)}</strong></div>
     </div>
-    ${url ? `<p class="meta" style="margin-top:8px"><a href="${esc(url)}" target="_blank" rel="noopener">在 Fink Portal 查看 ${esc(a.objectId || "")}</a></p>` : ""}
+    <div class="fink-card-links">
+      ${href ? `<a class="btn btn-primary fink-detail-btn" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">查看完整候选详情页 →</a>` : ""}
+      ${url ? `<a class="fink-portal-link" href="${esc(url)}" target="_blank" rel="noopener">在 Fink Portal 查看 ${esc(a.objectId || "")} ↗</a>` : ""}
+    </div>
   </article>`;
 }
 
@@ -1599,6 +1631,576 @@ async function renderFinkVet(root) {
   }
   if (active) scheduleFinkPolling();
 }
+
+/* ---------- Fink 候选详情页（/psn-<objectId>） ---------- */
+
+let candidatePollTimer = null;
+
+function finkSlugJs(objectId) {
+  return String(objectId || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+}
+
+function parseCandidatePath(pathname = location.pathname) {
+  const m = String(pathname || "").match(/^\/psn-([A-Za-z0-9][A-Za-z0-9_-]*)\/?$/);
+  if (!m) return null;
+  let slug = m[1].toLowerCase();
+  try { slug = decodeURIComponent(slug).toLowerCase(); } catch {}
+  const params = new URLSearchParams(location.search || "");
+  const aid = Number(params.get("alert") || params.get("alert_id") || 0);
+  return { slug, alertId: Number.isFinite(aid) && aid > 0 ? Math.floor(aid) : 0 };
+}
+
+function stopCandidatePolling() {
+  if (candidatePollTimer) {
+    clearTimeout(candidatePollTimer);
+    candidatePollTimer = null;
+  }
+}
+
+function navigateCandidate(objectId, alertId) {
+  const slug = finkSlugJs(objectId);
+  if (!slug) return;
+  const aid = Number(alertId) > 0 ? Math.floor(Number(alertId)) : 0;
+  const url = `/psn-${slug}${aid ? `?alert=${aid}` : ""}`;
+  if ((location.pathname + location.search) !== url) history.pushState({ candidate: true }, "", url);
+  state.candidate = { slug, alertId: aid };
+  state.view = "finkCandidate";
+  renderCandidateView();
+}
+
+async function renderCandidateView() {
+  stopChatPolling();
+  stopVerifyPolling();
+  stopFinkPolling();
+  stopCandidatePolling();
+  $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === "fink"));
+  const root = $("#view-root");
+  root.innerHTML = '<div class="loading">加载候选详情中…</div>';
+  try {
+    await renderFinkCandidate(root);
+  } catch (err) {
+    console.error(err);
+    root.innerHTML = '<div class="empty">加载失败，请刷新重试。</div>';
+  }
+}
+
+function scheduleCandidatePolling(slug, alertId) {
+  stopCandidatePolling();
+  const started = Date.now();
+  const maxMs = 5 * 60 * 1000;
+  const path = `/api/fink/candidates/${encodeURIComponent(slug)}${alertId ? `?alert=${alertId}` : ""}`;
+  const tick = async () => {
+    const cur = state.candidate;
+    if (state.view !== "finkCandidate" || !cur || cur.slug !== slug) return;
+    const r = await api(path);
+    if (state.view !== "finkCandidate" || !state.candidate || state.candidate.slug !== slug) return;
+    const gc = r.ok && r.data && r.data.candidate && r.data.candidate.gaia_check;
+    const status = gc && gc.manual_status;
+    if (r.ok && status === "pending" && Date.now() - started < maxMs) {
+      candidatePollTimer = setTimeout(tick, 4000);
+      return;
+    }
+    if (status === "done") toast("Gaia DR4 手动查询完成", "ok");
+    else if (status === "failed") toast((gc && gc.manual_error) || "Gaia DR4 手动查询失败", "err");
+    else if (status === "pending") toast("Gaia DR4 查询较慢，请稍后刷新页面查看结果", "err");
+    const root = $("#view-root");
+    if (root && state.view === "finkCandidate") await renderFinkCandidate(root);
+  };
+  candidatePollTimer = setTimeout(tick, 4000);
+}
+
+function candVal(v) {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "boolean") return v ? "是" : "否";
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return "—";
+    if (Number.isInteger(v)) return String(v);
+    return String(Math.round(v * 10000) / 10000);
+  }
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+function candCoordText(ra, dec) {
+  const rn = Number(ra), dn = Number(dec);
+  if (!Number.isFinite(rn) || !Number.isFinite(dn)) return "";
+  const raH = ((((rn % 360) + 360) % 360) / 15);
+  const h = Math.floor(raH);
+  const m = Math.floor((raH - h) * 60);
+  const s = (((raH - h) * 60) - m) * 60;
+  const ad = Math.abs(dn);
+  const dd = Math.floor(ad);
+  const dm = Math.floor((ad - dd) * 60);
+  const ds = (((ad - dd) * 60) - dm) * 60;
+  return `赤经 ${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m ${s.toFixed(2)}s · 赤纬 ${dn < 0 ? "-" : "+"}${String(dd).padStart(2, "0")}° ${String(dm).padStart(2, "0")}′ ${ds.toFixed(1)}″（ICRS）`;
+}
+
+function candJdUtc(jd) {
+  const n = Number(jd);
+  if (!Number.isFinite(n)) return "";
+  const d = new Date((n - 2440587.5) * 86400000);
+  if (isNaN(d.getTime())) return "";
+  return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+}
+
+function candKvRows(rows) {
+  const list = (rows || []).filter(Boolean);
+  if (!list.length) return '<p class="hint">暂无数据。</p>';
+  return `<div class="cand-kv-grid">${list.map(([label, value]) => `<div class="cand-kv"><span class="cand-kv-label">${esc(label)}</span><div class="cand-kv-value">${value}</div></div>`).join("")}</div>`;
+}
+
+function candProbGrid(p) {
+  p = p && typeof p === "object" ? p : {};
+  return `<div class="fink-prob-grid">
+    <div class="fink-prob"><span>bogus</span><strong>${fmtNum(p.bogus, 3)}</strong></div>
+    <div class="fink-prob"><span>SN</span><strong>${fmtNum(p.SN, 3)}</strong></div>
+    <div class="fink-prob"><span>variable</span><strong>${fmtNum(p.variable, 3)}</strong></div>
+    <div class="fink-prob"><span>TDE</span><strong>${fmtNum(p.TDE, 3)}</strong></div>
+  </div>`;
+}
+
+const FINK_CAND_FIELD_LABELS = {
+  rb: "RB 分数", drb: "DRB 分数", rbversion: "RB 版本", drbversion: "DRB 版本",
+  fid: "滤光片 ID（1=g / 2=r / 3=i）", field: "ZTF 场号", rcid: "RCID", pid: "PID",
+  programid: "巡天项目 ID", programpi: "项目 PI", ndethist: "历史探测次数",
+  ncovhist: "历史覆盖次数", distpsnr1: "距 PS1 最近源 1 (″)", distpsnr2: "距 PS1 最近源 2 (″)",
+  distpsnr3: "距 PS1 最近源 3 (″)", sgscore1: "PS1 星系评分 1", sgscore2: "PS1 星系评分 2",
+  sgscore3: "PS1 星系评分 3", sgmag1: "PS1 g 星等 1", sgmag2: "PS1 g 星等 2",
+  sgmag3: "PS1 g 星等 3", srmag1: "PS1 r 星等 1", srmag2: "PS1 r 星等 2",
+  srmag3: "PS1 r 星等 3", simag1: "PS1 i 星等 1", simag2: "PS1 i 星等 2",
+  simag3: "PS1 i 星等 3", szmag1: "PS1 z 星等 1", szmag2: "PS1 z 星等 2",
+  szmag3: "PS1 z 星等 3", chipsf: "chipsf", chinr: "chinr", sharpnr: "sharpnr",
+  sky: "天光背景", classtar: "星/星系分类评分", fwhm: "FWHM（像素）", elong: "伸长率",
+  aimage: "半长轴（像素）", bimage: "半短轴（像素）", aimagerat: "半长轴比",
+  bimagerat: "半短轴比", nneg: "负像像素数", nbad: "坏像素数", nmatches: "交叉匹配数",
+  nmtchps: "PS1 匹配数", seeratio: "seeratio", diffmaglim: "差分极限星等",
+  magap: "孔径星等", sigmagap: "孔径星等误差", magapbig: "大孔径星等",
+  sigmagapbig: "大孔径星等误差", magdiff: "差分星等", magfromlim: "距极限星等",
+  isdiffpos: "差分极性", ranr: "最近参考源 RA (deg)", decnr: "最近参考源 Dec (deg)",
+  magnr: "参考源星等", sigmagnr: "参考源星等误差", neargaia: "最近 Gaia 源角距 (″)",
+  neargaiabright: "最近亮 Gaia 源角距 (″)", maggaia: "最近 Gaia 源 G 星等",
+  maggaiabright: "最近亮 Gaia 源 G 星等", ssdistnr: "距太阳系天体 (″)",
+  ssmagnr: "太阳系天体星等", ssnamenr: "太阳系天体名称", jdstarthist: "历史起始 JD",
+  jdendhist: "历史结束 JD", jdstartref: "参考起始 JD", jdendref: "参考结束 JD",
+  nframesref: "参考帧数", exptime: "曝光时间 (s)", tooflag: "TOO 标记",
+  objectidps1: "PS1 对象 ID 1", objectidps2: "PS1 对象 ID 2", objectidps3: "PS1 对象 ID 3",
+  xpos: "CCD x 位置", ypos: "CCD y 位置", zpmed: "零点中位数",
+  zpclrcov: "零点颜色覆盖", clrcoeff: "颜色系数", clrcounc: "颜色系数不确定度",
+  magzpsci: "零点星等", magzpscirms: "零点 RMS", magzpsciunc: "零点不确定度",
+  mindtoedge: "距边缘最小距离（像素）", dsdiff: "dsdiff", dsnrms: "dsnrms",
+  scorr: "scorr", sumrat: "sumrat",
+};
+
+function candTnsMatchesHtml(matches) {
+  const list = Array.isArray(matches) ? matches : [];
+  if (!list.length) return '<p class="hint">半径与内部名检索范围内没有匹配到 TNS 对象。</p>';
+  const rows = list.map((m) => {
+    const objType = [m.prefix, m.object_type].filter(Boolean).join(" · ");
+    const matchedBy = Array.isArray(m.matched_by)
+      ? m.matched_by.map((x) => (x === "coordinate" ? "坐标" : x === "internal_name" ? "内部名" : x)).join("、")
+      : "";
+    const mag = m.discoverymag !== null && m.discoverymag !== undefined
+      ? `${fmtNum(m.discoverymag, 2)}${m.discmagfilter ? " " + m.discmagfilter : ""}`
+      : "—";
+    const rs = m.redshift !== null && m.redshift !== undefined && m.redshift !== "" ? String(m.redshift) : "—";
+    return `<tr>
+      <td><strong>${esc(m.objname || "—")}</strong> ${m.in_radius ? '<span class="badge badge-high">半径内</span>' : ""}${m.error ? `<div class="hint err">${esc(m.error)}</div>` : ""}</td>
+      <td>${esc(objType || "—")}</td>
+      <td class="mono">${fmtNum(m.separation_arcsec, 2)}″</td>
+      <td>${esc(rs)}</td>
+      <td>${esc(m.discoverydate || "—")}</td>
+      <td>${esc(mag)}</td>
+      <td class="mono cand-internal-names">${esc(m.internal_names || "—")}</td>
+      <td>${esc(matchedBy || "—")}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="cand-table-wrap"><table class="cand-table">
+    <thead><tr><th>TNS 名称</th><th>前缀 / 类型</th><th>角距</th><th>红移</th><th>发现日期</th><th>发现星等</th><th>内部名</th><th>匹配方式</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+function candGaiaMatchesHtml(matches) {
+  const list = Array.isArray(matches) ? matches : [];
+  if (!list.length) return '<p class="hint">该半径内没有 Gaia DR4 源。</p>';
+  const rows = list.map((m) => {
+    const flag = String(m.phot_variable_flag || "").toUpperCase();
+    const flagCls = flag === "VARIABLE" ? "badge-high" : flag === "POSSIBLE" ? "badge-urgent" : "badge-muted";
+    return `<tr>
+      <td class="mono">${esc(m.source_id || "—")}</td>
+      <td class="mono">${fmtNum(m.separation_arcsec, 3)}″</td>
+      <td class="mono">${fmtNum(m.ra, 6)}</td>
+      <td class="mono">${fmtNum(m.dec, 6)}</td>
+      <td>${flag ? `<span class="badge ${flagCls}">${esc(flag)}</span>` : "—"}</td>
+      <td>${esc(m.phot_variable_best_class || "—")}</td>
+      <td class="mono">${fmtNum(m.phot_variable_score, 4)}</td>
+      <td class="mono">${fmtNum(m.phot_g_mean_mag, 3)}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="cand-table-wrap"><table class="cand-table">
+    <thead><tr><th>source_id</th><th>角距</th><th>RA (deg)</th><th>Dec (deg)</th><th>变星标记</th><th>最佳变星分类</th><th>变星分数</th><th>G 星等</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+async function renderFinkCandidate(root) {
+  stopCandidatePolling();
+  const cur = state.candidate || parseCandidatePath();
+  if (!cur) {
+    root.innerHTML = '<section class="card"><button class="btn btn-ghost cand-back" type="button">← 返回 Fink 查验</button><p class="hint err" style="margin-top:10px">候选页面地址无效。</p></section>';
+    $$(".cand-back", root).forEach((b) => b.addEventListener("click", () => switchView("fink")));
+    return;
+  }
+  const q = cur.alertId ? `?alert=${cur.alertId}` : "";
+  const r = await api(`/api/fink/candidates/${encodeURIComponent(cur.slug)}${q}`);
+  if (!r.ok) {
+    root.innerHTML = `<section class="card"><button class="btn btn-ghost cand-back" type="button">← 返回 Fink 查验</button><p class="hint err" style="margin-top:10px">${esc(r.data.message || "读取候选详情失败")}</p></section>`;
+    $$(".cand-back", root).forEach((b) => b.addEventListener("click", () => switchView("fink")));
+    return;
+  }
+  const a = r.data.candidate || {};
+  const scan = r.data.scan || null;
+  const related = Array.isArray(r.data.related) ? r.data.related : [];
+  const objectId = a.objectId || cur.slug;
+  const slug = finkSlugJs(objectId || cur.slug);
+  const alertId = Number(a.alert_id || cur.alertId || 0);
+  const pl = FINK_PRED_LABELS[a.pred] || [a.pred || "未知", "badge-muted"];
+  const p = a.probabilities && typeof a.probabilities === "object" ? a.probabilities : {};
+  const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : null;
+  const tm = tc && tc.manual && typeof tc.manual === "object" ? tc.manual : null;
+  const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : null;
+  const gm = gc && gc.manual && typeof gc.manual === "object" ? gc.manual : null;
+  const gStatus = gc && gc.manual_status ? String(gc.manual_status) : "";
+  const url = a.fink_url && /^https?:\/\//.test(a.fink_url)
+    ? a.fink_url
+    : (objectId ? `https://fink-portal.org/${encodeURIComponent(objectId)}` : "");
+  const tnsBadge = tm
+    ? (tc.known ? '<span class="badge badge-high">TNS 已知（手动核查）</span>' : '<span class="badge badge-ok">TNS 非已知（手动核查）</span>')
+    : tc
+      ? (tc.known ? '<span class="badge badge-high">TNS 已知（自动核查）</span>' : '<span class="badge badge-ok">TNS 非已知（自动核查）</span>')
+      : '<span class="badge badge-muted">TNS 未核查</span>';
+  let gaiaBadge;
+  if (gStatus === "done") gaiaBadge = gc.variable ? '<span class="badge badge-high">Gaia DR4 已知变星（手动）</span>' : '<span class="badge badge-ok">Gaia DR4 非已知变星（手动）</span>';
+  else if (gStatus === "pending") gaiaBadge = '<span class="badge badge-urgent">Gaia DR4 手动查询中…</span>';
+  else if (gStatus === "failed") gaiaBadge = '<span class="badge badge-high">Gaia DR4 手动查询失败</span>';
+  else if (gc && gc.checked) gaiaBadge = gc.variable ? '<span class="badge badge-high">Gaia DR4 已知变星（自动）</span>' : '<span class="badge badge-ok">Gaia DR4 非已知变星（自动）</span>';
+  else gaiaBadge = '<span class="badge badge-muted">Gaia DR4 未核查</span>';
+
+  const coordDeg = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
+    ? `RA ${fmtNum(a.ra, 6)}° · Dec ${fmtNum(a.dec, 6)}°`
+    : "";
+  const coordHms = candCoordText(a.ra, a.dec);
+  const jdUtc = candJdUtc(a.jd);
+  const summaryStrip = [
+    coordDeg,
+    coordHms,
+    a.jd !== null && a.jd !== undefined ? `JD ${fmtNum(a.jd, 5)}${jdUtc ? ` · ${jdUtc}` : ""}` : "",
+    a.magpsf !== null && a.magpsf !== undefined ? `magpsf ${fmtNum(a.magpsf, 2)} ± ${fmtNum(a.sigmapsf, 3)}` : "",
+  ].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
+
+  const tnsAutoRows = tc ? [
+    ["自动核查结论", tc.known ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 未见已知</span>'],
+    ["最近 TNS 对象", esc(tc.nearest_name || "—")],
+    ["最近对象类型", esc(tc.nearest_type || "—")],
+    ["最近角距", tc.separation_arcsec !== null && tc.separation_arcsec !== undefined ? `${fmtNum(tc.separation_arcsec, 2)}″` : "—"],
+    ["自动匹配半径", tc.radius_arcsec !== null && tc.radius_arcsec !== undefined ? `${fmtNum(tc.radius_arcsec, 0)}″` : "—"],
+    ["TNS 公开 CSV 日期", esc(tc.csv_date || "—")],
+  ] : [];
+  const tnsManualRows = tm ? [
+    ["手动查询时间", esc(fmtTime(tm.checked_at) || tm.checked_at || "—")],
+    ["查询来源", esc(tm.source || "TNS API")],
+    ["手动匹配半径", tm.radius_arcsec !== null && tm.radius_arcsec !== undefined ? `${fmtNum(tm.radius_arcsec, 1)}″` : "—"],
+    ["命中对象数", String(Number(tm.matched_count !== undefined ? tm.matched_count : (Array.isArray(tm.matches) ? tm.matches.length : 0)) || 0)],
+    ["内部名检索", `${esc(tm.internal_name_queried || objectId || "—")}${tm.internal_name_error ? ` <span class="hint err">（${esc(tm.internal_name_error)}）</span>` : ' <span class="hint">（已检索）</span>'}`],
+  ] : [];
+
+  const gaiaAutoRows = gc ? [
+    ["自动核查", gc.checked ? '<span class="badge badge-ok">已核验</span>' : '<span class="badge badge-muted">未核验</span>'],
+    ["判定", gc.variable ? '<span class="badge badge-high">发现已知变星（VARIABLE）</span>' : '<span class="badge badge-ok">未见已知变星</span>'],
+    ["星表", `<span class="mono">${esc(gc.catalog || "gaiadr4.gaia_source")}</span>`],
+    ["锥形半径", gc.radius_arcsec !== null && gc.radius_arcsec !== undefined ? `${fmtNum(gc.radius_arcsec, 2)}″` : "—"],
+    ["半径内 Gaia 源数", String(Number(gc.n_sources) || 0)],
+    ["最近 Gaia source_id", esc(gc.nearest_source_id || "—")],
+    ["最近源变星标记", esc(gc.nearest_flag || "—")],
+    ["最近源最佳变星分类", esc(gc.nearest_best_class || "—")],
+    ["最近源 G 星等", fmtNum(gc.nearest_gmag, 3)],
+    ["最近源角距", gc.nearest_separation_arcsec !== null && gc.nearest_separation_arcsec !== undefined ? `${fmtNum(gc.nearest_separation_arcsec, 3)}″` : "—"],
+    ["POSSIBLE 源数", String(Number(gc.possible_count) || 0)],
+  ] : [];
+  const gaiaManualRows = [];
+  if (gStatus) {
+    gaiaManualRows.push(["手动查询状态", gStatus === "pending" ? '<span class="badge badge-urgent">查询中（pending）</span>' : gStatus === "done" ? '<span class="badge badge-ok">已完成（done）</span>' : '<span class="badge badge-high">失败（failed）</span>']);
+    if (gc.manual_requested_at) gaiaManualRows.push(["提交时间", esc(fmtTime(gc.manual_requested_at) || gc.manual_requested_at)]);
+    if (gc.manual_requested_by) gaiaManualRows.push(["提交人", esc(gc.manual_requested_by)]);
+    if (gc.manual_radius_arcsec !== null && gc.manual_radius_arcsec !== undefined) gaiaManualRows.push(["手动半径", `${fmtNum(gc.manual_radius_arcsec, 2)}″`]);
+    if (gStatus === "failed" && gc.manual_error) gaiaManualRows.push(["失败原因", `<span class="hint err">${esc(gc.manual_error)}</span>`]);
+    if (gm) {
+      gaiaManualRows.push(["查询来源", esc(gm.source || gm.catalog || "Gaia DR4 Archive cone search")]);
+      gaiaManualRows.push(["完成时间", esc(fmtTime(gm.checked_at) || gm.checked_at || "—")]);
+      if (gm.elapsed_sec !== null && gm.elapsed_sec !== undefined) gaiaManualRows.push(["云端耗时", `${fmtNum(gm.elapsed_sec, 1)} s`]);
+      gaiaManualRows.push(["半径内源数 / VARIABLE 数", `${Number(gm.n_sources) || 0} / ${Number(gm.variable_count) || 0}`]);
+    }
+  }
+
+  const fc = a.fink_candidate && typeof a.fink_candidate === "object" && !Array.isArray(a.fink_candidate) ? a.fink_candidate : {};
+  const fcEntries = Object.entries(fc);
+  const fcHtml = fcEntries.length
+    ? `<div class="cand-param-grid">${fcEntries.map(([k, v]) => {
+        const label = FINK_CAND_FIELD_LABELS[k] || k;
+        return `<div class="cand-param"><span class="cand-param-key">${esc(label)}<em class="mono">${esc(k)}</em></span><strong>${esc(candVal(v))}</strong></div>`;
+      }).join("")}</div>`
+    : '<p class="hint">本条候选由旧版流水线回传，未保存 Fink 详细候选字段；之后的新查验会自动保存完整候选参数与历史光变。</p>';
+  const am = a.alert_meta && typeof a.alert_meta === "object" && !Array.isArray(a.alert_meta) ? a.alert_meta : null;
+  const amHtml = am && Object.keys(am).length
+    ? candKvRows(Object.entries(am).map(([k, v]) => [k, esc(candVal(v))]))
+    : "";
+
+  const prv = Array.isArray(a.prv_candidates) ? a.prv_candidates : [];
+  let prvHtml = '<p class="hint">没有保存历史光变 / 探测记录（旧版回传或该警报没有 prv_candidates）。</p>';
+  if (prv.length) {
+    const rows = prv.map((x) => `<tr>
+      <td class="mono">${fmtNum(x.jd, 5)}</td>
+      <td class="mono">${esc(candJdUtc(x.jd) || "—")}</td>
+      <td>${esc(candVal(x.fid))}</td>
+      <td class="mono">${fmtNum(x.magpsf, 2)} ± ${fmtNum(x.sigmapsf, 3)}</td>
+      <td class="mono">${fmtNum(x.diffmaglim, 2)}</td>
+      <td class="mono">${fmtNum(x.rb, 3)}</td>
+      <td>${esc(candVal(x.isdiffpos))}</td>
+    </tr>`).join("");
+    prvHtml = `<p class="hint">共 ${prv.length} 条历史记录（按时间顺序，最新在最后）。</p>
+      <div class="cand-table-wrap"><table class="cand-table cand-prv-table">
+        <thead><tr><th>JD</th><th>UTC 时间</th><th>fid</th><th>magpsf ± sigmapsf</th><th>diffmaglim</th><th>rb</th><th>isdiffpos</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+
+  const relatedRows = related.map((x) => {
+    const xpl = FINK_PRED_LABELS[x.pred] || [x.pred || "未知", "badge-muted"];
+    const isCur = Number(x.alert_id) === alertId;
+    const xHref = `/psn-${slug}?alert=${Number(x.alert_id) || 0}`;
+    return `<tr class="${isCur ? "is-current" : ""}">
+      <td><strong>#${esc(x.alert_id)}</strong>${isCur ? ' <span class="badge badge-muted">当前</span>' : ""}</td>
+      <td>#${esc(x.scan_id !== null && x.scan_id !== undefined ? x.scan_id : "—")}</td>
+      <td><span class="badge ${xpl[1]}">${esc(xpl[0])}</span></td>
+      <td class="mono">${fmtNum(x.score, 4)}</td>
+      <td>${esc(fmtTime(x.created_at) || "—")}</td>
+      <td>${isCur ? "—" : `<a href="${esc(xHref)}" data-candidate-link data-object-id="${esc(objectId)}" data-alert-id="${esc(x.alert_id)}">切换到此条 →</a>`}</td>
+    </tr>`;
+  }).join("");
+
+  const scanCard = scan ? `<section class="card">
+    <h3>所属 Fink 查验 #${esc(scan.id)}</h3>
+    ${candKvRows([
+      ["警报流 topic", `<span class="mono">${esc(scan.topic || "—")}</span>`],
+      ["查验状态", esc(FINK_STATUS_LABELS[scan.status] ? FINK_STATUS_LABELS[scan.status][0] : (scan.status || "—"))],
+      ["发起时间", esc(fmtTime(scan.created_at) || "—")],
+      ["完成时间", esc(fmtTime(scan.finished_at) || "—")],
+      ["模型", scan.summary && scan.summary.model ? `${esc(scan.summary.model)}${scan.summary.model_epoch ? `（epoch ${esc(scan.summary.model_epoch)}）` : ""}` : "—"],
+      ["本轮统计", scan.summary && scan.summary.returned !== undefined
+        ? `收到警报 ${Number(scan.summary.alerts_seen) || 0} 条 · 模型候选 ${Number(scan.summary.model_candidates) || 0} 条 · TNS 已知剔除 ${Number(scan.summary.tns_excluded) || 0} 条 · Gaia DR4 已知变星剔除 ${Number(scan.summary.gaia_excluded) || 0} 条 · 非已知回传 ${Number(scan.summary.returned) || 0} 条`
+        : "—"],
+    ])}
+  </section>` : "";
+
+  root.innerHTML = `
+    <div class="cand-page">
+      <section class="card highlight cand-header">
+        <div class="cand-topbar">
+          <button class="btn btn-ghost cand-back" type="button">← 返回 Fink 查验</button>
+          <div class="cand-top-actions">
+            <button id="cand-copy-link" class="btn btn-ghost" type="button">复制页面链接</button>
+            ${url ? `<a class="btn btn-ghost" href="${esc(url)}" target="_blank" rel="noopener">Fink Portal ↗</a>` : ""}
+          </div>
+        </div>
+        <div class="cand-title-row">
+          <div class="cand-title-main">
+            <div class="cand-eyebrow">FINK 候选详情 · CASCN 超新星查验</div>
+            <h2 class="cand-title">${esc(objectId)}</h2>
+            <div class="cand-badge-line">
+              <span class="badge ${pl[1]}">${esc(pl[0])}</span>
+              <span class="badge badge-muted">模型置信度 ${fmtNum(a.score, 4)}</span>
+              ${tnsBadge}
+              ${gaiaBadge}
+            </div>
+            <p class="meta cand-page-url mono">${esc(location.origin + `/psn-${slug}${alertId ? `?alert=${alertId}` : ""}`)}</p>
+          </div>
+          <div class="cand-id-chip"><span>回传记录</span><strong>#${esc(alertId || "—")}</strong></div>
+        </div>
+        ${summaryStrip ? `<div class="cand-summary-strip">${summaryStrip}</div>` : ""}
+        <p class="meta cand-header-meta">回传时间：${esc(fmtTime(a.created_at) || "—")}${scan ? ` · 所属查验 #${esc(scan.id)}` : ""}${a.candid ? ` · candid ${esc(a.candid)}` : ""}</p>
+      </section>
+
+      <section class="card">
+        <h3>候选三视图</h3>
+        ${a.image_url
+          ? `<div class="fink-triplet-wrap cand-triplet-wrap"><img class="fink-triplet" src="${esc(a.image_url)}" alt="${esc(objectId)} 三视图：Science / Template / Difference" /></div>
+             <p class="hint">从左到右：Science（ZTF 科学帧） / Template（参考模板） / Difference（差分图）。图片由 Fink 候选警报的 cutout 渲染。</p>`
+          : '<p class="hint">本条记录没有保存三视图（渲染失败或旧记录）。</p>'}
+      </section>
+
+      <section class="card">
+        <h3>模型判断</h3>
+        ${candProbGrid(p)}
+        ${candKvRows([
+          ["模型预测类型", `<span class="badge ${pl[1]}">${esc(pl[0])}</span>`],
+          ["模型置信度（最高概率）", fmtNum(a.score, 4)],
+          ["预测类别索引", esc(candVal(a.pred_index))],
+          ["Fink 原始分类（v:classification）", esc(a.fink_classification || "—")],
+          ["警报流 topic", `<span class="mono">${esc(a.topic || "—")}</span>`],
+          ["candid", `<span class="mono">${esc(a.candid || "—")}</span>`],
+        ])}
+        <p class="hint">模型四分类概率由 Fink 候选警报经 CNN 计算：bogus / SN / variable / TDE。只有 TNS 与 Gaia DR4 均未知的 SN / 变星 / TDE 才回传到本页。</p>
+      </section>
+
+      <section class="card">
+        <h3>核心观测参数</h3>
+        ${candKvRows([
+          ["objectId", `<span class="mono">${esc(objectId)}</span>`],
+          ["candid", `<span class="mono">${esc(a.candid || "—")}</span>`],
+          ["赤经 RA（度）", `<span class="mono">${a.ra !== null && a.ra !== undefined ? fmtNum(a.ra, 6) + "°" : "—"}</span>`],
+          ["赤纬 Dec（度）", `<span class="mono">${a.dec !== null && a.dec !== undefined ? fmtNum(a.dec, 6) + "°" : "—"}</span>`],
+          ["时分秒坐标", esc(coordHms || "—")],
+          ["儒略日 JD", `<span class="mono">${a.jd !== null && a.jd !== undefined ? fmtNum(a.jd, 5) : "—"}</span>`],
+          ["UTC 观测时间", `<span class="mono">${esc(jdUtc || "—")}</span>`],
+          ["magpsf / sigmapsf", a.magpsf !== null && a.magpsf !== undefined ? `<span class="mono">${fmtNum(a.magpsf, 3)} ± ${fmtNum(a.sigmapsf, 4)}</span>` : "—"],
+          ["distnr（距最近参考源，″）", a.distnr !== null && a.distnr !== undefined ? `<span class="mono">${fmtNum(a.distnr, 3)}″</span>` : "—"],
+          ["Fink 分类", esc(a.fink_classification || "—")],
+          ["Fink Portal", url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>` : "—"],
+        ])}
+      </section>
+
+      <section class="card">
+        <div class="cand-section-head">
+          <div><h3>TNS 已知天体核查</h3><p class="hint">自动核查使用每日公开 CSV；手动按钮直接调用 TNS API（坐标搜索 + 内部名搜索，并拉取对象详情）。</p></div>
+          ${tnsBadge}
+        </div>
+        <h4 class="cand-subhead">自动核查结果</h4>
+        ${tc ? candKvRows(tnsAutoRows) : '<p class="hint">尚无 TNS 自动核查记录。</p>'}
+        ${tm ? `<h4 class="cand-subhead">手动核查结果</h4>${candKvRows(tnsManualRows)}${candTnsMatchesHtml(tm.matches)}` : ""}
+        <div class="cand-action-row">
+          <label class="cand-inline-label">匹配半径 <input id="cand-tns-radius" class="cand-radius-input" type="number" min="1" max="120" step="1" value="${tm && tm.radius_arcsec ? Number(tm.radius_arcsec) : 30}"> 角秒</label>
+          <button id="cand-tns-btn" class="btn btn-primary" type="button">手动查询 TNS（API）</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="cand-section-head">
+          <div><h3>Gaia DR4 已知变星核查</h3><p class="hint">自动核查与手动查询均使用 <span class="mono">gaiadr4.gaia_source</span> 锥形搜索；<span class="mono">phot_variable_flag=VARIABLE</span> 判定为已知变星，POSSIBLE 仅记录不自动剔除。</p></div>
+          ${gaiaBadge}
+        </div>
+        <h4 class="cand-subhead">自动核查结果</h4>
+        ${gc ? candKvRows(gaiaAutoRows) : '<p class="hint">尚无 Gaia DR4 自动核查记录。</p>'}
+        ${gaiaManualRows.length ? `<h4 class="cand-subhead">手动查询</h4>${candKvRows(gaiaManualRows)}` : ""}
+        ${gStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 ESA Gaia DR4 提交锥形搜索，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
+        ${Array.isArray(gc && gc.matches) && gc.matches.length ? candGaiaMatchesHtml(gc.matches) : (gStatus === "done" ? candGaiaMatchesHtml([]) : (gc && gc.checked ? '<p class="hint">自动核查只保存了最近源摘要；点击下方「手动查询 Gaia DR4」可列出半径内的全部 Gaia 源。</p>' : ""))}
+        <div class="cand-action-row">
+          <label class="cand-inline-label">锥形半径 <input id="cand-gaia-radius" class="cand-radius-input" type="number" min="0.5" max="60" step="0.5" value="${gc && gc.manual_radius_arcsec ? Number(gc.manual_radius_arcsec) : (gc && gc.radius_arcsec ? Number(gc.radius_arcsec) : 5)}"> 角秒</label>
+          <button id="cand-gaia-btn" class="btn" type="button" ${gStatus === "pending" ? "disabled" : ""}>${gStatus === "pending" ? "Gaia 查询中…" : "手动查询 Gaia DR4"}</button>
+          <span class="hint">点击后由公开仓库 GitHub Action 从 GitHub runner 查询 Gaia DR4 并回传结果。</span>
+        </div>
+      </section>
+
+      ${scanCard}
+
+      <section class="card">
+        <h3>Fink 候选详细参数</h3>
+        ${amHtml ? `<h4 class="cand-subhead">警报元信息</h4>${amHtml}` : ""}
+        <h4 class="cand-subhead">候选参数（fink_candidate）</h4>
+        ${fcHtml}
+      </section>
+
+      <section class="card">
+        <h3>历史光变 / 探测记录</h3>
+        ${prvHtml}
+      </section>
+
+      <section class="card">
+        <h3>同对象其他回传记录</h3>
+        ${related.length ? `<div class="cand-table-wrap"><table class="cand-table">
+          <thead><tr><th>回传记录</th><th>查验</th><th>预测类型</th><th>置信度</th><th>回传时间</th><th>操作</th></tr></thead>
+          <tbody>${relatedRows}</tbody>
+        </table></div>` : '<p class="hint">暂无其他回传记录。</p>'}
+      </section>
+
+      <section class="card">
+        <details class="cand-json-details">
+          <summary>完整回传 JSON（供核查 / 复制）</summary>
+          <pre class="cand-json">${esc(JSON.stringify(a, null, 2))}</pre>
+        </details>
+      </section>
+    </div>`;
+
+  $$(".cand-back", root).forEach((b) => b.addEventListener("click", () => switchView("fink")));
+  const copyBtn = $("#cand-copy-link", root);
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(location.href);
+        toast("页面链接已复制", "ok");
+      } catch {
+        toast("复制失败，请手动复制地址栏链接", "err");
+      }
+    });
+  }
+  const tnsBtn = $("#cand-tns-btn", root);
+  if (tnsBtn) {
+    tnsBtn.addEventListener("click", async () => {
+      const radiusEl = $("#cand-tns-radius", root);
+      const radius = Number(radiusEl && radiusEl.value) || 30;
+      tnsBtn.disabled = true;
+      tnsBtn.textContent = "正在查询 TNS…";
+      const res = await api(`/api/fink/alerts/${alertId}/tns-check`, {
+        method: "POST",
+        body: { radius_arcsec: radius },
+      });
+      if (!res.ok) toast(res.data.message || "TNS 查询失败", "err");
+      else toast(res.data.tns_check && res.data.tns_check.known ? "TNS 查询完成：发现已知天体" : "TNS 查询完成：未见已知天体", res.data.tns_check && res.data.tns_check.known ? "err" : "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  const gaiaBtn = $("#cand-gaia-btn", root);
+  if (gaiaBtn) {
+    gaiaBtn.addEventListener("click", async () => {
+      const radiusEl = $("#cand-gaia-radius", root);
+      const radius = Number(radiusEl && radiusEl.value) || 5;
+      gaiaBtn.disabled = true;
+      gaiaBtn.textContent = "正在提交 Gaia 查询…";
+      const res = await api(`/api/fink/alerts/${alertId}/gaia-check`, {
+        method: "POST",
+        body: { radius_arcsec: radius },
+      });
+      if (!res.ok) toast(res.data.message || "启动 Gaia DR4 查询失败", "err");
+      else toast(res.data.message || "已提交 Gaia DR4 查询", "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  if (gStatus === "pending") scheduleCandidatePolling(slug, alertId);
+}
+
+/* 候选详情页 URL 路由：点击 [data-candidate-link] 走前端路由，支持浏览器前进/后退 */
+document.addEventListener("click", (ev) => {
+  const el = ev.target && ev.target.closest ? ev.target.closest("[data-candidate-link]") : null;
+  if (!el || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button === 1) return;
+  ev.preventDefault();
+  navigateCandidate(el.dataset.objectId || "", el.dataset.alertId || 0);
+});
+
+window.addEventListener("popstate", async () => {
+  if (!state.user) return;
+  const route = parseCandidatePath();
+  if (route) {
+    if (state.user.role !== "system") {
+      toast("仅超级管理员可以查看 Fink 候选详情", "err");
+      history.replaceState({}, "", "/");
+      return;
+    }
+    state.candidate = route;
+    state.view = "finkCandidate";
+    await renderCandidateView();
+  } else if (state.view === "finkCandidate") {
+    await switchView("fink");
+  }
+});
 
 /* ---------- 消息（微信式对话） ---------- */
 

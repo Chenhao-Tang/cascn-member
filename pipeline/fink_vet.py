@@ -30,6 +30,23 @@ from astropy.io import fits
 
 ALLOWED_CLASSES = ("SN", "variable", "TDE")
 CUTOUT_FIELDS = ("cutoutScience", "cutoutTemplate", "cutoutDifference")
+FINK_CANDIDATE_FIELDS = (
+    "rb", "drb", "rbversion", "drbversion", "fid", "field", "rcid", "pid",
+    "programid", "programpi", "ndethist", "ncovhist", "distpsnr1", "distpsnr2",
+    "distpsnr3", "sgscore1", "sgscore2", "sgscore3", "sgmag1", "sgmag2", "sgmag3",
+    "srmag1", "srmag2", "srmag3", "simag1", "simag2", "simag3", "szmag1", "szmag2",
+    "szmag3", "chipsf", "chinr", "sharpnr", "sky", "classtar", "fwhm", "elong",
+    "aimage", "bimage", "aimagerat", "bimagerat", "nneg", "nbad", "nmatches",
+    "nmtchps", "seeratio", "diffmaglim", "magap", "sigmagap", "magapbig",
+    "sigmagapbig", "magdiff", "magfromlim", "isdiffpos", "ranr", "decnr", "magnr",
+    "sigmagnr", "neargaia", "neargaiabright", "maggaia", "maggaiabright",
+    "ssdistnr", "ssmagnr", "ssnamenr", "jdstarthist", "jdendhist", "jdstartref",
+    "jdendref", "nframesref", "exptime", "tooflag", "objectidps1", "objectidps2",
+    "objectidps3", "xpos", "ypos", "zpmed", "zpclrcov", "clrcoeff", "clrcounc",
+    "magzpsci", "magzpscirms", "magzpsciunc", "mindtoedge", "dsdiff", "dsnrms",
+    "scorr", "sumrat",
+)
+PRV_CANDIDATE_FIELDS = ("jd", "fid", "magpsf", "sigmapsf", "diffmaglim", "rb", "isdiffpos", "candid")
 TNS_CSV_URL = "https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip"
 TNS_GUEST_UA = 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}'
 # Gaia DR4 is not in the CDS VizieR staging yet (VizieR currently stops at the
@@ -124,6 +141,22 @@ def load_model_module(model_dir):
     return predict, NAMES, load_model
 
 
+def _json_scalar(value):
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, np.generic):
+        try:
+            return value.item()
+        except Exception:
+            return str(value)
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+    return str(value)
+
+
 def result_from_prediction(alert, topic, probs, names):
     pred_idx = int(np.argmax(probs))
     pred = names[pred_idx]
@@ -132,6 +165,22 @@ def result_from_prediction(alert, topic, probs, names):
     candid = alert.get("candid") or cand.get("candid")
     ra = to_float(alert_value(alert, "ra"))
     dec = to_float(alert_value(alert, "dec"))
+    fink_candidate = {}
+    for key in FINK_CANDIDATE_FIELDS:
+        if key in cand and cand.get(key) is not None:
+            fink_candidate[key] = _json_scalar(cand.get(key))
+    prv = []
+    raw_prv = alert.get("prv_candidates")
+    if isinstance(raw_prv, list):
+        for item in raw_prv[-30:]:
+            if not isinstance(item, dict):
+                continue
+            row = {}
+            for key in PRV_CANDIDATE_FIELDS:
+                if key in item and item.get(key) is not None:
+                    row[key] = _json_scalar(item.get(key))
+            if row:
+                prv.append(row)
     rec = {
         "objectId": object_id,
         "candid": str(candid) if candid is not None else "",
@@ -150,6 +199,14 @@ def result_from_prediction(alert, topic, probs, names):
         },
         "score": round(float(probs[pred_idx]), 4),
         "fink_url": f"https://fink-portal.org/{object_id}" if object_id else "",
+        "fink_candidate": fink_candidate,
+        "prv_candidates": prv,
+        "alert_meta": {
+            "schemavsn": _json_scalar(alert.get("schemavsn")),
+            "publisher": _json_scalar(alert.get("publisher")),
+            "timestamp": _json_scalar(alert.get("timestamp")),
+            "n_prv_candidates": len(raw_prv) if isinstance(raw_prv, list) else 0,
+        },
     }
     return rec
 
