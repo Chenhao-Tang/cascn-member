@@ -24,10 +24,10 @@ SDSS_UA = "cascn-fink-sdss-manual/1.0"
 # SkyServer DR9 SQL Search web service.  The SciScript-Python client uses the
 # same SearchTools/SqlSearch endpoint (format=csv) under the release path.
 SDSS_SQL_ENDPOINTS = [
-    "https://skyserver.sdss.org/DR9/SkyServerWS/SearchTools/SqlSearch",
+    "https://skyserver.sdss.org/dr18/SkyServerWS/SearchTools/SqlSearch",
+    "https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch",
+    "https://skyserver.sdss.org/dr16/SkyServerWS/SearchTools/SqlSearch",
     "https://skyserver.sdss.org/dr9/SkyServerWS/SearchTools/SqlSearch",
-    "http://skyserver.sdss.org/dr9/SkyServerWS/SearchTools/SqlSearch",
-    "https://skyserver.sdss3.org/dr9/SkyServerWS/SearchTools/SqlSearch",
 ]
 
 GALAXY_COLUMNS = [
