@@ -112,23 +112,45 @@ def decode_cutout(alert, key):
     if data.ndim != 2:
         raise ValueError(f"unexpected {key} shape {data.shape}")
     if data.shape != (63, 63):
-        # ZTF cutouts are normally 63x63.  Some edge-of-CCD alerts arrive
-        # slightly smaller (e.g. 49x63); center-pad/crop to 63x63 so the model
-        # input shape stays fixed and one usable alert is not thrown away.
-        out = np.full((63, 63), float(np.nanmedian(data)) if np.isfinite(data).any() else 0.0, dtype=np.float32)
-        h = min(63, data.shape[0])
-        w = min(63, data.shape[1])
-        y0 = (63 - h) // 2
-        x0 = (63 - w) // 2
-        sy = (data.shape[0] - h) // 2
-        sx = (data.shape[1] - w) // 2
-        out[y0 : y0 + h, x0 : x0 + w] = data[sy : sy + h, sx : sx + w]
-        data = out
+        # The model was trained on exact 63x63 ZTF cutouts.  Do not pad/crop:
+        # a different shape is not the same model input and would produce
+        # meaningless scores.
+        raise ValueError(f"unexpected {key} shape {data.shape}; expected (63, 63)")
     return data
 
 
 def decode_images(alert):
     return np.stack([decode_cutout(alert, k) for k in CUTOUT_FIELDS]).astype(np.float32)
+
+
+def model_aux_from_images(images, distnr):
+    """Raw aux [distnr, snr_diff, tmpl_ratio] matching training index v5.
+
+    The training v5 index computed these from the raw 63x63 cutouts as:
+      - snr_diff  = max(diff[21:42, 21:42]) / (1.4826 * MAD(diff full 63x63))
+      - tmpl_ratio = max(tmpl[21:42, 21:42]) / max(science[21:42, 21:42])
+    This intentionally differs from preprocess.aux_from_cutouts(), which uses
+    full-frame maxima and border-row MAD and therefore does not reproduce the
+    training index values.
+    """
+    arr = np.asarray(images, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[None]
+    arr = np.where(np.isfinite(arr), arr, 0.0).astype(np.float32, copy=False)
+    n = arr.shape[0]
+    d = np.broadcast_to(np.asarray(distnr, dtype=np.float32), (n,)).copy()
+    out = np.zeros((n, 3), dtype=np.float32)
+    for i in range(n):
+        dif = arr[i, 2]
+        med = float(np.median(dif))
+        mad = 1.4826 * float(np.median(np.abs(dif - med)))
+        peak = float(np.max(dif[21:42, 21:42]))
+        snr = peak / mad if mad > 1e-8 else 0.0
+        smax = float(np.max(arr[i, 0, 21:42, 21:42]))
+        tmax = float(np.max(arr[i, 1, 21:42, 21:42]))
+        ratio = tmax / smax if smax > 0 else 9.9
+        out[i] = [max(float(d[i]), 0.0), snr, ratio]
+    return out
 
 
 def load_model_module(model_dir):
@@ -722,8 +744,9 @@ def main():
                 distnr = to_float(alert_value(alert, "distnr"), 999.0)
                 if distnr is None or distnr < -900:
                     distnr = 999.0
+                aux_raw = model_aux_from_images(images, [distnr])
                 P = predict.score_images(
-                    images[None, :, :, :], aux_raw=None, distnr=[distnr], net=net
+                    images[None, :, :, :], aux_raw=aux_raw, net=net
                 )
                 probs = np.asarray(P[0], dtype=np.float64)
                 rec = result_from_prediction(alert, tp, probs, names)
