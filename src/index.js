@@ -3197,6 +3197,9 @@ async function finkScanShape(env, row, alertRows = null) {
   } catch {
     summary = {};
   }
+  if (summary && typeof summary.model === "string" && /^model_v\d+\.pt$/i.test(summary.model.trim())) {
+    summary.model = "ASTER";
+  }
   if (alertRows === null) {
     try {
       const r = await env.DB.prepare(
