@@ -291,6 +291,29 @@ def main():
         nearest = matches[0] if matches else None
         if nearest:
             attach_redshifts(nearest)
+        coverage_checked = False
+        sdss_coverage = True if matches else None
+        photoobj_count = None
+        coverage_radius_arcsec = 120.0
+        coverage_error = ""
+        if not matches:
+            # Distinguish "inside the SDSS footprint but no galaxy within the
+            # requested radius" from "this position is outside SDSS coverage".
+            try:
+                cov_radius_arcmin = coverage_radius_arcsec / 60.0
+                cov_sql = (
+                    "SELECT COUNT(*) AS n FROM PhotoObj p "
+                    "JOIN dbo.fGetNearbyObjEq("
+                    f"{float(args.ra):.8f}, {float(args.dec):.8f}, {cov_radius_arcmin:.8f}) n "
+                    "ON n.objID = p.objID"
+                )
+                cov_rows = query_sdss(cov_sql, max_attempts=args.max_attempts)
+                if cov_rows and cov_rows[0].get("n") not in (None, ""):
+                    photoobj_count = max(0, int(float(cov_rows[0]["n"])))
+                    sdss_coverage = photoobj_count > 0
+                    coverage_checked = True
+            except Exception as exc:
+                coverage_error = str(exc)[:240]
         payload = {
             "alert_id": args.alert_id,
             "object_id": args.object_id,
@@ -303,6 +326,11 @@ def main():
             "n_galaxies": len(matches),
             "nearest": nearest,
             "matches": matches[:50],
+            "sdss_coverage": sdss_coverage,
+            "coverage_checked": coverage_checked,
+            "photoobj_count_2arcmin": photoobj_count,
+            "coverage_radius_arcsec": coverage_radius_arcsec,
+            "coverage_error": coverage_error,
         }
         resp = post_json(
             args.worker_url,

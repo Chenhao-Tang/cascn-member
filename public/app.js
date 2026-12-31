@@ -1930,6 +1930,10 @@ async function renderFinkCandidate(root) {
   const sm = sc && sc.manual && typeof sc.manual === "object" ? sc.manual : null;
   const sStatus = sc && sc.manual_status ? String(sc.manual_status) : "";
   const sdssNearest = sc && sc.nearest && typeof sc.nearest === "object" ? sc.nearest : null;
+  const sCoverage = sc && typeof sc.sdss_coverage === "boolean" ? sc.sdss_coverage : null;
+  const sCoverageChecked = !!(sc && sc.coverage_checked);
+  const sPhotoobjCount = sc && sc.photoobj_count_2arcmin !== null && sc.photoobj_count_2arcmin !== undefined && Number.isFinite(Number(sc.photoobj_count_2arcmin)) ? Number(sc.photoobj_count_2arcmin) : null;
+  const sCoverageRadius = sc && sc.coverage_radius_arcsec !== null && sc.coverage_radius_arcsec !== undefined && Number.isFinite(Number(sc.coverage_radius_arcsec)) ? Number(sc.coverage_radius_arcsec) : 120;
   const url = a.fink_url && /^https?:\/\//.test(a.fink_url)
     ? a.fink_url
     : (objectId ? `https://fink-portal.org/${encodeURIComponent(objectId)}` : "");
@@ -1946,8 +1950,10 @@ async function renderFinkCandidate(root) {
   else gaiaBadge = '<span class="badge badge-muted">Gaia DR4 未核查</span>';
   let sdssBadge;
   if (sStatus === "done") {
-    sdssBadge = sdssNearest
-      ? `<span class="badge badge-ok">SDSS 最近星系 ${fmtNum(sdssNearest.separation_arcsec, 2)}″</span>`
+    if (sCoverage === false) sdssBadge = '<span class="badge badge-high">SDSS 无覆盖</span>';
+    else if (sdssNearest) sdssBadge = `<span class="badge badge-ok">SDSS 最近星系 ${fmtNum(sdssNearest.separation_arcsec, 2)}″</span>`;
+    else sdssBadge = sCoverage === true
+      ? '<span class="badge badge-muted">SDSS 覆盖内无星系</span>'
       : '<span class="badge badge-muted">SDSS 半径内无星系</span>';
   } else if (sStatus === "pending") sdssBadge = '<span class="badge badge-urgent">SDSS 查询中…</span>';
   else if (sStatus === "failed") sdssBadge = '<span class="badge badge-high">SDSS 查询失败</span>';
@@ -2226,13 +2232,20 @@ async function renderFinkCandidate(root) {
         ${sdssNearest
           ? `<h4 class="cand-subhead">最近星系参数</h4>${candKvRows(sdssRows)}`
           : (sStatus === "done"
-            ? '<p class="hint">该搜索半径内没有找到 SDSS Galaxy 表中的星系。</p>'
+            ? (sCoverage === false
+              ? `<p class="hint">查询成功，但该位置不在 SDSS 成像覆盖范围内：附近 ${fmtNum(sCoverageRadius / 60, 1)}′ 内没有任何 SDSS PhotoObj 记录（SDSS 星表计数为 0），因此无法用 SDSS 星表查找宿主星系。</p>`
+              : (sCoverage === true
+                ? '<p class="hint">该位置在 SDSS 覆盖范围内，但搜索半径内没有 SDSS Galaxy 表中的星系。</p>'
+                : '<p class="hint">该搜索半径内没有找到 SDSS Galaxy 表中的星系。</p>'))
             : '<p class="hint">尚未查询 SDSS 最近星系。</p>')}
         ${sm ? candKvRows([
           ["查询来源", esc(sm.source || sm.catalog || "SDSS SkyServer DR18 SQL Search")],
           ["完成时间", esc(fmtTime(sm.checked_at) || sm.checked_at || "—")],
           ...(sm.elapsed_sec !== null && sm.elapsed_sec !== undefined ? [["云端耗时", `${fmtNum(sm.elapsed_sec, 1)} s`]] : []),
           ["半径内星系数量", String(Number(sm.n_galaxies) || 0)],
+          ...(sCoverageChecked ? [["SDSS 覆盖检查", sCoverage === false
+            ? `<span class="badge badge-high">无覆盖</span>（${fmtNum(sCoverageRadius / 60, 1)}′ 内 PhotoObj=${sPhotoobjCount === null ? "—" : fmtNum(sPhotoobjCount, 0)}）`
+            : `<span class="badge badge-ok">有覆盖</span>${sPhotoobjCount !== null ? `（${fmtNum(sCoverageRadius / 60, 1)}′ 内 PhotoObj=${fmtNum(sPhotoobjCount, 0)}）` : ""}`]] : []),
         ]) : ""}
         ${sdssMatchesHtml}
         ${sStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 SDSS SkyServer 提交 Galaxy/Photoz/SpecObj 查询，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}

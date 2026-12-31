@@ -4048,6 +4048,13 @@ async function handleFinkInternal(request, env, url) {
     const checkedAt = cleanStr(sc.checked_at || body.checked_at, 60) || now;
     const radius = finkNumOrNull(sc.radius_arcsec ?? body.radius_arcsec) ?? 30;
     const nGalaxies = finkNumOrNull(sc.n_galaxies);
+    const sdssCoverageRaw = sc.sdss_coverage ?? body.sdss_coverage;
+    const sdssCoverage = typeof sdssCoverageRaw === "boolean" ? sdssCoverageRaw : null;
+    const coverageChecked = sc.coverage_checked === true || body.coverage_checked === true;
+    const photoobjCountRaw = finkNumOrNull(sc.photoobj_count_2arcmin ?? body.photoobj_count_2arcmin);
+    const photoobjCount = photoobjCountRaw === null ? null : Math.max(0, Math.floor(photoobjCountRaw));
+    const coverageRadius = finkNumOrNull(sc.coverage_radius_arcsec ?? body.coverage_radius_arcsec);
+    const coverageError = cleanStr(sc.coverage_error || body.coverage_error, 240);
     const prev = finkPayload(alert);
     const prevSc = prev.sdss_check && typeof prev.sdss_check === "object" ? prev.sdss_check : {};
     const outSc = {
@@ -4059,6 +4066,11 @@ async function handleFinkInternal(request, env, url) {
       n_galaxies: nGalaxies === null ? matches.length : Math.max(0, Math.floor(nGalaxies)),
       nearest,
       matches,
+      sdss_coverage: sdssCoverage,
+      coverage_checked: coverageChecked,
+      photoobj_count_2arcmin: photoobjCount,
+      coverage_radius_arcsec: coverageRadius,
+      coverage_error: coverageError,
       manual_status: "done",
       manual_checked_at: checkedAt,
       manual_error: "",
@@ -4069,6 +4081,11 @@ async function handleFinkInternal(request, env, url) {
         radius_arcsec: radius,
         elapsed_sec: finkNumOrNull(body.elapsed_sec ?? sc.elapsed_sec),
         n_galaxies: nGalaxies === null ? matches.length : Math.max(0, Math.floor(nGalaxies)),
+        sdss_coverage: sdssCoverage,
+        coverage_checked: coverageChecked,
+        photoobj_count_2arcmin: photoobjCount,
+        coverage_radius_arcsec: coverageRadius,
+        coverage_error: coverageError,
       },
     };
     prev.sdss_check = outSc;
