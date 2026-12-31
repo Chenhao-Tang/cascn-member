@@ -3285,6 +3285,41 @@ function finkNumOrNull(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function finkSdssGalaxyShape(g) {
+  if (!g || typeof g !== "object" || Array.isArray(g)) return null;
+  const num = (v) => finkNumOrNull(v);
+  const txt = (v, max = 80) => cleanStr(v, max);
+  const out = {
+    objID: txt(g.objID, 40),
+    ra: num(g.ra),
+    dec: num(g.dec),
+    separation_arcsec: num(g.separation_arcsec),
+    separation_arcmin: num(g.separation_arcmin),
+    type: num(g.type),
+    clean: num(g.clean),
+    flags: txt(g.flags, 40),
+  };
+  const numericKeys = [
+    "u", "g", "r", "i", "z",
+    "err_u", "err_g", "err_r", "err_i", "err_z",
+    "dered_u", "dered_g", "dered_r", "dered_i", "dered_z",
+    "petroR50_r", "petroR90_r", "petroRad_r",
+    "expRad_r", "deVRad_r", "fracDeV_r",
+    "expAB_r", "expPhi_r", "deVAB_r", "deVPhi_r",
+    "mE1_r", "mE2_r", "mRrCc_r",
+    "photo_z", "photo_z_err", "photo_nnCount", "photo_nnSpecz",
+    "spec_z", "spec_z_err",
+  ];
+  for (const k of numericKeys) out[k] = num(g[k]);
+  out.specObjID = txt(g.specObjID, 40);
+  out.spec_class = txt(g.spec_class, 40);
+  out.spec_subClass = txt(g.spec_subClass, 80);
+  out.spec_warning = txt(g.spec_warning, 40);
+  out.photo_z_error = txt(g.photo_z_error, 200);
+  out.spec_z_error = txt(g.spec_z_error, 200);
+  return out;
+}
+
 function finkScalarMap(obj, maxKeys = 120) {
   const out = {};
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
@@ -3500,6 +3535,41 @@ async function dispatchGaiaWorkflow(env, alertId, meta, radiusArcsec) {
   if (!env.GITHUB_TOKEN) return { ok: false, error: "尚未配置 GitHub 凭据（GITHUB_TOKEN）" };
   const repo = cleanStr(env.FINK_REPO, 160) || cleanStr(env.GITHUB_REPO, 160) || "Chenhao-Tang/cascn-member";
   const workflow = cleanStr(env.GAIA_WORKFLOW, 80) || "gaia-check.yml";
+  const ref = cleanStr(env.FINK_REF, 80) || cleanStr(env.GITHUB_REF, 80) || "main";
+  const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cascn-member",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ref,
+        inputs: {
+          alert_id: String(alertId),
+          object_id: cleanStr(meta.objectId, 80),
+          ra: String(meta.ra),
+          dec: String(meta.dec),
+          radius_arcsec: String(radiusArcsec),
+        },
+      }),
+    });
+    if (res.status === 204) return { ok: true };
+    const text = (await res.text().catch(() => "")).slice(0, 240);
+    return { ok: false, error: `GitHub 触发失败（HTTP ${res.status}）${text ? `：${text}` : ""}` };
+  } catch (e) {
+    return { ok: false, error: `GitHub 触发异常：${e && e.message ? e.message : e}` };
+  }
+}
+
+async function dispatchSdssWorkflow(env, alertId, meta, radiusArcsec) {
+  if (!env.GITHUB_TOKEN) return { ok: false, error: "尚未配置 GitHub 凭据（GITHUB_TOKEN）" };
+  const repo = cleanStr(env.FINK_REPO, 160) || cleanStr(env.GITHUB_REPO, 160) || "Chenhao-Tang/cascn-member";
+  const workflow = cleanStr(env.SDSS_WORKFLOW, 80) || "sdss-check.yml";
   const ref = cleanStr(env.FINK_REF, 80) || cleanStr(env.GITHUB_REF, 80) || "main";
   const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
   try {
@@ -3947,6 +4017,93 @@ async function handleFinkInternal(request, env, url) {
     return json({ ok: true, alert_id: id });
   }
 
+  const srm = path.match(/^\/api\/fink\/internal\/manual-sdss-result\/(\d+)$/);
+  if (srm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(srm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body;
+    try {
+      body = (await request.json()) || {};
+    } catch {
+      return bad("SDSS 结果 JSON 格式错误");
+    }
+    if (body.alert_id !== undefined && body.alert_id !== null && body.alert_id !== "" && Number(body.alert_id) !== id) {
+      return bad("alert_id 不匹配");
+    }
+    const sc = body.sdss_check && typeof body.sdss_check === "object" ? body.sdss_check : body;
+    const rawMatches = Array.isArray(sc.matches) ? sc.matches.slice(0, 50) : [];
+    const matches = rawMatches.map(finkSdssGalaxyShape).filter(Boolean).sort((a, b) => {
+      const sa = a.separation_arcsec === null ? Infinity : a.separation_arcsec;
+      const sb = b.separation_arcsec === null ? Infinity : b.separation_arcsec;
+      return sa - sb;
+    });
+    let nearest = finkSdssGalaxyShape(sc.nearest);
+    if (!nearest && matches.length) nearest = matches[0];
+    if (nearest && !matches.some((m) => m.objID && nearest.objID && m.objID === nearest.objID)) {
+      matches.unshift(nearest);
+    }
+    const now = new Date().toISOString();
+    const checkedAt = cleanStr(sc.checked_at || body.checked_at, 60) || now;
+    const radius = finkNumOrNull(sc.radius_arcsec ?? body.radius_arcsec) ?? 30;
+    const nGalaxies = finkNumOrNull(sc.n_galaxies);
+    const prev = finkPayload(alert);
+    const prevSc = prev.sdss_check && typeof prev.sdss_check === "object" ? prev.sdss_check : {};
+    const outSc = {
+      ...prevSc,
+      checked: true,
+      catalog: cleanStr(sc.catalog || "SDSS DR9 Galaxy (SkyServer)", 120),
+      source: cleanStr(sc.source || "SDSS SkyServer DR9 SQL Search", 160),
+      radius_arcsec: radius,
+      n_galaxies: nGalaxies === null ? matches.length : Math.max(0, Math.floor(nGalaxies)),
+      nearest,
+      matches,
+      manual_status: "done",
+      manual_checked_at: checkedAt,
+      manual_error: "",
+      manual: {
+        source: cleanStr(sc.source || "SDSS SkyServer DR9 SQL Search", 160),
+        catalog: cleanStr(sc.catalog || "SDSS DR9 Galaxy (SkyServer)", 120),
+        checked_at: checkedAt,
+        radius_arcsec: radius,
+        elapsed_sec: finkNumOrNull(body.elapsed_sec ?? sc.elapsed_sec),
+        n_galaxies: nGalaxies === null ? matches.length : Math.max(0, Math.floor(nGalaxies)),
+      },
+    };
+    prev.sdss_check = outSc;
+    prev.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(prev), id)
+      .run();
+    const detail = await candidateDetailShape(env, alert, prev);
+    return json({ ok: true, saved: true, alert_id: id, sdss_check: outSc, candidate: detail.candidate });
+  }
+
+  const sfm = path.match(/^\/api\/fink\/internal\/manual-sdss-fail\/(\d+)$/);
+  if (sfm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(sfm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const now = new Date().toISOString();
+    const prev = finkPayload(alert);
+    const prevSc = prev.sdss_check && typeof prev.sdss_check === "object" ? prev.sdss_check : {};
+    prev.sdss_check = {
+      ...prevSc,
+      manual_status: "failed",
+      manual_error: cleanStr(body.error || "SDSS DR9 最近星系查询失败", 400),
+      manual_failed_at: now,
+    };
+    prev.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(prev), id)
+      .run();
+    return json({ ok: true, alert_id: id });
+  }
+
   return bad("接口不存在", 404, "not_found");
 }
 
@@ -4101,6 +4258,56 @@ async function handleFink(request, env, user, path) {
     return json({
       ok: true, pending: true, alert_id: id,
       message: "已提交 Gaia DR4 手动查询任务，等待 GitHub Action 返回结果…",
+      candidate: detail.candidate,
+    }, 202);
+  }
+
+  const scm = path.match(/^\/api\/fink\/alerts\/(\d+)\/sdss-check$/);
+  if (scm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(scm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const meta = finkPayload(alert);
+    const ra = finkNumOrNull(meta.ra);
+    const dec = finkNumOrNull(meta.dec);
+    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 SDSS DR9 星系", 400, "bad_coords");
+    const radius = Math.max(5, Math.min(Number(body.radius_arcsec) || 30, 120));
+    const now = new Date().toISOString();
+    const prevSc = meta.sdss_check && typeof meta.sdss_check === "object" ? meta.sdss_check : {};
+    meta.sdss_check = {
+      ...prevSc,
+      manual_status: "pending",
+      manual_requested_at: now,
+      manual_requested_by: user.username,
+      manual_radius_arcsec: radius,
+      manual_error: "",
+    };
+    meta.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(meta), id)
+      .run();
+    const trig = await dispatchSdssWorkflow(env, id, meta, radius);
+    if (!trig.ok) {
+      meta.sdss_check.manual_status = "failed";
+      meta.sdss_check.manual_error = cleanStr(`启动云端 SDSS DR9 查询失败：${trig.error}`, 400);
+      meta.sdss_check.manual_failed_at = new Date().toISOString();
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id)
+        .run();
+      const detail = await candidateDetailShape(env, alert, meta);
+      return json({
+        ok: false, error: "sdss_trigger_failed",
+        message: meta.sdss_check.manual_error,
+        candidate: detail.candidate,
+      }, 502);
+    }
+    const detail = await candidateDetailShape(env, alert, meta);
+    return json({
+      ok: true, pending: true, alert_id: id,
+      message: "已提交 SDSS DR9 最近星系查询任务，等待 GitHub Action 返回结果…",
       candidate: detail.candidate,
     }, 202);
   }

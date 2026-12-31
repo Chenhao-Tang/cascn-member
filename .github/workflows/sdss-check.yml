@@ -1,0 +1,63 @@
+name: SDSS DR9 manual nearest-galaxy check
+
+on:
+  workflow_dispatch:
+    inputs:
+      alert_id:
+        description: "CASCN fink_alerts row id"
+        required: true
+        type: string
+      object_id:
+        description: "Candidate object id (for logging)"
+        required: false
+        type: string
+        default: ""
+      ra:
+        description: "Candidate RA (deg)"
+        required: true
+        type: string
+      dec:
+        description: "Candidate Dec (deg)"
+        required: true
+        type: string
+      radius_arcsec:
+        description: "Cone-search radius in arcsec"
+        required: false
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdss-check-${{ inputs.alert_id }}
+  cancel-in-progress: false
+
+jobs:
+  sdss-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout public CASCN repository
+        uses: actions/checkout@v4
+
+      - name: Query SDSS DR9 nearest galaxy and report back to Worker
+        env:
+          ALERT_ID: ${{ inputs.alert_id }}
+          OBJECT_ID: ${{ inputs.object_id }}
+          RA: ${{ inputs.ra }}
+          DEC: ${{ inputs.dec }}
+          RADIUS_ARCSEC: ${{ inputs.radius_arcsec }}
+          VERIFY_WORKER_URL: ${{ vars.VERIFY_WORKER_URL || 'https://cascn-member.chenhao-tang.workers.dev' }}
+          VERIFY_SHARED_SECRET: ${{ secrets.VERIFY_SHARED_SECRET }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 pipeline/sdss_manual_check.py \
+            --alert-id "$ALERT_ID" \
+            --object-id "$OBJECT_ID" \
+            --ra "$RA" \
+            --dec "$DEC" \
+            --radius-arcsec "$RADIUS_ARCSEC" \
+            --worker-url "$VERIFY_WORKER_URL" \
+            --secret "$VERIFY_SHARED_SECRET" \
+            --max-attempts 3
