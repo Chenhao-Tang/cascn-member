@@ -3815,7 +3815,10 @@ async function handleFinkInternal(request, env, url) {
       returned: 0,
       truncated: !!summaryRaw.truncated,
       elapsed_sec: Number(summaryRaw.elapsed_sec) || 0,
-      model: cleanStr(summaryRaw.model, 80),
+      model: (() => {
+        const m = cleanStr(summaryRaw.model, 80);
+        return !m || /^model_v\d+\.pt$/i.test(m) ? "ASTER" : m;
+      })(),
       model_epoch: Number(summaryRaw.model_epoch) || null,
       model_val_acc: Number(summaryRaw.model_val_acc) || null,
     };
