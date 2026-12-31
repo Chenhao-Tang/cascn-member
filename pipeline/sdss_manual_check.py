@@ -24,6 +24,7 @@ SDSS_UA = "cascn-fink-sdss-manual/1.0"
 # SkyServer DR9 SQL Search web service.  The SciScript-Python client uses the
 # same SearchTools/SqlSearch endpoint (format=csv) under the release path.
 SDSS_SQL_ENDPOINTS = [
+    "https://skyserver.sdss.org/DR9/SkyServerWS/SearchTools/SqlSearch",
     "https://skyserver.sdss.org/dr9/SkyServerWS/SearchTools/SqlSearch",
     "http://skyserver.sdss.org/dr9/SkyServerWS/SearchTools/SqlSearch",
     "https://skyserver.sdss3.org/dr9/SkyServerWS/SearchTools/SqlSearch",
@@ -94,7 +95,7 @@ def query_sdss(sql, max_attempts=3, timeout=35):
     """
     # SkyServer SQL Search accepts GET with cmd/format; keep the query URL-safe.
     params = {"cmd": sql, "format": "csv"}
-    last_error = None
+    errors = []
     for attempt in range(max(1, int(max_attempts))):
         for endpoint in SDSS_SQL_ENDPOINTS:
             url = endpoint + "?" + urllib.parse.urlencode(params)
@@ -107,7 +108,7 @@ def query_sdss(sql, max_attempts=3, timeout=35):
                     body = resp.read().decode("utf-8", "replace")
                     status = getattr(resp, "status", 200)
                 if status != 200:
-                    last_error = f"{endpoint} -> HTTP {status}"
+                    errors.append(f"{endpoint} -> HTTP {status}")
                     continue
                 stripped = body.lstrip("\ufeff \t\r\n")
                 if not stripped:
@@ -116,7 +117,7 @@ def query_sdss(sql, max_attempts=3, timeout=35):
                     data = json.loads(stripped)
                     if isinstance(data, list):
                         return [dict(x) for x in data if isinstance(x, dict)]
-                    last_error = f"{endpoint} -> unexpected JSON object"
+                    errors.append(f"{endpoint} -> unexpected JSON object")
                     continue
                 # SkyServer CSV can contain leading '#' comment/error lines.
                 lines = [ln for ln in body.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
@@ -124,7 +125,7 @@ def query_sdss(sql, max_attempts=3, timeout=35):
                     return []
                 low = lines[0].lower()
                 if "error" in low and "," not in lines[0]:
-                    last_error = f"{endpoint} -> {lines[0][:180]}"
+                    errors.append(f"{endpoint} -> {lines[0][:180]}")
                     continue
                 reader = csv.DictReader(io.StringIO("\n".join(lines)))
                 rows = []
@@ -145,12 +146,12 @@ def query_sdss(sql, max_attempts=3, timeout=35):
                     detail = exc.read().decode("utf-8", "replace")[:180]
                 except Exception:
                     pass
-                last_error = f"{endpoint} -> HTTP {exc.code}: {detail}"
+                errors.append(f"{endpoint} -> HTTP {exc.code}: {detail[:80]}")
             except Exception as exc:
-                last_error = f"{endpoint} -> {type(exc).__name__}: {exc}"
+                errors.append(f"{endpoint} -> {type(exc).__name__}: {exc}")
         if attempt + 1 < max(1, int(max_attempts)):
             time.sleep(2.0 + 2.0 * attempt)
-    raise SdssLookupError(f"SDSS DR9 SQL query failed: {last_error or 'unknown error'}")
+    raise SdssLookupError("SDSS DR9 SQL query failed: " + " | ".join(errors[-8:]))
 
 
 def galaxy_dict(row, cand_ra, cand_dec):
