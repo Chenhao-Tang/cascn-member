@@ -1724,7 +1724,7 @@ async function renderCandidateView() {
   }
 }
 
-function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPendingInit = false) {
+function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPendingInit = false, simbadPendingInit = false) {
   stopCandidatePolling();
   const started = Date.now();
   const maxMs = 5 * 60 * 1000;
@@ -1732,6 +1732,7 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
   // Only toast for checks that were pending when polling started.
   let gaiaNotified = !gaiaPendingInit;
   let sdssNotified = !sdssPendingInit;
+  let simbadNotified = !simbadPendingInit;
   const tick = async () => {
     const cur = state.candidate;
     if (state.view !== "finkCandidate" || !cur || cur.slug !== slug) return;
@@ -1740,11 +1741,14 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
     const cand = r.ok && r.data && r.data.candidate ? r.data.candidate : {};
     const gc = cand.gaia_check && typeof cand.gaia_check === "object" ? cand.gaia_check : {};
     const sc = cand.sdss_check && typeof cand.sdss_check === "object" ? cand.sdss_check : {};
+    const sb = cand.simbad_check && typeof cand.simbad_check === "object" ? cand.simbad_check : {};
     const gStatus = gc.manual_status || "";
     const sStatus = sc.manual_status || "";
+    const bStatus = sb.manual_status || "";
     const gPending = gStatus === "pending";
     const sPending = sStatus === "pending";
-    if (r.ok && (gPending || sPending) && Date.now() - started < maxMs) {
+    const bPending = bStatus === "pending";
+    if (r.ok && (gPending || sPending || bPending) && Date.now() - started < maxMs) {
       candidatePollTimer = setTimeout(tick, 4000);
       return;
     }
@@ -1758,6 +1762,11 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
       if (sStatus === "done") { toast("多星表宿主星系查询完成", "ok"); sdssNotified = true; }
       else if (sStatus === "failed") { toast(sc.manual_error || "多星表宿主星系查询失败", "err"); sdssNotified = true; }
       else if (sPending && timedOut) { toast("星系星表查询较慢，请稍后刷新页面查看结果", "err"); sdssNotified = true; }
+    }
+    if (!simbadNotified) {
+      if (bStatus === "done") { toast("SIMBAD 查询完成", "ok"); simbadNotified = true; }
+      else if (bStatus === "failed") { toast(sb.manual_error || "SIMBAD 查询失败", "err"); simbadNotified = true; }
+      else if (bPending && timedOut) { toast("SIMBAD 查询较慢，请稍后刷新页面查看结果", "err"); simbadNotified = true; }
     }
     const root = $("#view-root");
     if (root && state.view === "finkCandidate") await renderFinkCandidate(root);
@@ -2064,6 +2073,42 @@ function candGalaxySummaryHtml(catalogs) {
   </table></div>`;
 }
 
+function candSimbadFluxText(fluxes) {
+  if (!Array.isArray(fluxes) || !fluxes.length) return "—";
+  return fluxes.slice(0, 12).map((f) => {
+    const mag = f && f.flux !== null && f.flux !== undefined && Number.isFinite(Number(f.flux)) ? fmtNum(f.flux, 3) : "—";
+    const err = f && f.flux_err !== null && f.flux_err !== undefined && Number.isFinite(Number(f.flux_err)) ? `±${fmtNum(f.flux_err, 3)}` : "";
+    const sys = f && f.system ? `(${f.system})` : "";
+    return `${esc((f && f.filter) || "?")}=${mag}${err}${sys}`;
+  }).join(" · ");
+}
+
+function candSimbadMatchesHtml(matches, nearest) {
+  const list = Array.isArray(matches) ? matches.filter((m) => m && typeof m === "object") : [];
+  if (!list.length) return '<p class="hint">搜索半径内没有 SIMBAD 对象。</p>';
+  const rows = list.slice(0, 20).map((m) => {
+    const isNearest = nearest && nearest.main_id && m.main_id === nearest.main_id;
+    const ids = Array.isArray(m.identifiers) ? m.identifiers.slice(0, 3).join(" · ") : "";
+    const z = m.rvz_redshift !== null && m.rvz_redshift !== undefined && Number.isFinite(Number(m.rvz_redshift))
+      ? `z=${fmtNum(m.rvz_redshift, 5)}` : "";
+    const rv = m.rvz_radvel !== null && m.rvz_radvel !== undefined && Number.isFinite(Number(m.rvz_radvel))
+      ? `v=${fmtNum(m.rvz_radvel, 1)} km/s` : "";
+    const zrv = [z, rv].filter(Boolean).join(" · ") || "—";
+    return `<tr class="${isNearest ? "is-current" : ""}">
+      <td class="mono">${esc(m.main_id || "—")}${isNearest ? ' <span class="badge badge-ok">最近</span>' : ""}</td>
+      <td>${esc(m.otype_txt || m.otype || "—")}${m.otype && m.otype_txt && m.otype_txt !== m.otype ? ` <span class="hint">(${esc(m.otype)})</span>` : ""}</td>
+      <td class="mono">${m.separation_arcsec !== null && m.separation_arcsec !== undefined ? `${fmtNum(m.separation_arcsec, 2)}″` : "—"}</td>
+      <td class="mono">${esc(zrv)}</td>
+      <td class="mono">${esc(ids || "—")}</td>
+    </tr>`;
+  }).join("");
+  return `<p class="hint">半径内共 ${list.length} 个 SIMBAD 对象（按角距排序，最多列出前 20 个）。</p>
+    <div class="cand-table-wrap"><table class="cand-table">
+      <thead><tr><th>SIMBAD 主名</th><th>类型</th><th>角距</th><th>红移 / 视向速度</th><th>别名（前 3 个）</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+}
+
 async function renderFinkCandidate(root) {
   stopCandidatePolling();
   const cur = state.candidate || parseCandidatePath();
@@ -2103,6 +2148,11 @@ async function renderFinkCandidate(root) {
   const sCoverageChecked = !!(sc && sc.coverage_checked);
   const sPhotoobjCount = sc && sc.photoobj_count_2arcmin !== null && sc.photoobj_count_2arcmin !== undefined && Number.isFinite(Number(sc.photoobj_count_2arcmin)) ? Number(sc.photoobj_count_2arcmin) : null;
   const sCoverageRadius = sc && sc.coverage_radius_arcsec !== null && sc.coverage_radius_arcsec !== undefined && Number.isFinite(Number(sc.coverage_radius_arcsec)) ? Number(sc.coverage_radius_arcsec) : 120;
+  const sb = a.simbad_check && typeof a.simbad_check === "object" ? a.simbad_check : null;
+  const bm = sb && sb.manual && typeof sb.manual === "object" ? sb.manual : null;
+  const bStatus = sb && sb.manual_status ? String(sb.manual_status) : "";
+  const simbadMatches = Array.isArray(sb && sb.matches) ? sb.matches.filter((m) => m && typeof m === "object") : [];
+  const simbadNearest = sb && sb.nearest && typeof sb.nearest === "object" ? sb.nearest : null;
   const catalogsRaw = Array.isArray(sc && sc.catalogs) ? sc.catalogs.filter((c) => c && typeof c === "object") : [];
   const legacyGalaxyCat = (sdssNearest || sCoverage !== null) ? {
     id: "sdss",
@@ -2160,6 +2210,19 @@ async function renderFinkCandidate(root) {
   } else if (sStatus === "pending") sdssBadge = '<span class="badge badge-urgent">星系星表查询中…</span>';
   else if (sStatus === "failed") sdssBadge = '<span class="badge badge-high">星系星表查询失败</span>';
   else sdssBadge = '<span class="badge badge-muted">星系星表未查询</span>';
+  let simbadBadge;
+  if (bStatus === "done") {
+    if (simbadNearest) {
+      simbadBadge = `<span class="badge badge-ok">SIMBAD 命中 ${esc(simbadNearest.main_id || "对象")} ${fmtNum(simbadNearest.separation_arcsec, 2)}″</span>`;
+    } else {
+      simbadBadge = '<span class="badge badge-muted">SIMBAD 半径内无对象</span>';
+    }
+  } else if (bStatus === "pending") simbadBadge = '<span class="badge badge-urgent">SIMBAD 查询中…</span>';
+  else if (bStatus === "failed") simbadBadge = '<span class="badge badge-high">SIMBAD 查询失败</span>';
+  else if (sb && sb.checked) simbadBadge = simbadNearest
+    ? `<span class="badge badge-ok">SIMBAD 最近 ${esc(simbadNearest.main_id || "对象")} ${fmtNum(simbadNearest.separation_arcsec, 2)}″</span>`
+    : '<span class="badge badge-muted">SIMBAD 半径内无对象</span>';
+  else simbadBadge = '<span class="badge badge-muted">SIMBAD 未查询</span>';
 
   const coordDeg = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
     ? `RA ${fmtNum(a.ra, 6)}° · Dec ${fmtNum(a.dec, 6)}°`
@@ -2277,6 +2340,57 @@ async function renderFinkCandidate(root) {
       </table></div>`;
   }
 
+  const simbadRows = [];
+  if (simbadNearest) {
+    const n = simbadNearest;
+    const nm = (v, d = 3) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? fmtNum(v, d) : "—");
+    const z = n.rvz_redshift !== null && n.rvz_redshift !== undefined && Number.isFinite(Number(n.rvz_redshift))
+      ? `z = ${nm(n.rvz_redshift, 6)}` : "z = —";
+    const rv = n.rvz_radvel !== null && n.rvz_radvel !== undefined && Number.isFinite(Number(n.rvz_radvel))
+      ? `v = ${nm(n.rvz_radvel, 2)} km/s` : "v = —";
+    const zrvErr = n.rvz_err !== null && n.rvz_err !== undefined && Number.isFinite(Number(n.rvz_err))
+      ? ` · err=${nm(n.rvz_err, 6)}` : "";
+    const zrvNature = n.rvz_nature ? ` · nature=${esc(n.rvz_nature)}` : "";
+    const zrvType = n.rvz_type ? ` · type=${esc(n.rvz_type)}` : "";
+    const ids = Array.isArray(n.identifiers) && n.identifiers.length ? n.identifiers.join(" · ") : "—";
+    const dims = (n.galdim_majaxis !== null && n.galdim_majaxis !== undefined) || (n.galdim_minaxis !== null && n.galdim_minaxis !== undefined)
+      ? `长轴 ${nm(n.galdim_majaxis, 4)}′ · 短轴 ${nm(n.galdim_minaxis, 4)}′${n.galdim_angle !== null && n.galdim_angle !== undefined ? ` · 位置角 ${nm(n.galdim_angle, 2)}°` : ""}`
+      : "—";
+    const plx = n.plx_value !== null && n.plx_value !== undefined && Number.isFinite(Number(n.plx_value))
+      ? `${nm(n.plx_value, 5)} mas${n.plx_err !== null && n.plx_err !== undefined ? ` ± ${nm(n.plx_err, 5)}` : ""}` : "—";
+    simbadRows.push(
+      ["SIMBAD 主名", `<span class="mono">${esc(n.main_id || "—")}</span>`],
+      ["到候选体角距", `<strong>${nm(n.separation_arcsec, 3)}″</strong>（${nm(n.separation_arcmin, 5)}′）`],
+      ["天体类型", `${esc(n.otype_txt || "—")}${n.otype && n.otype !== n.otype_txt ? `（otype=${esc(n.otype)}）` : ""}`],
+      ["SIMBAD 坐标（ICRS）", `RA ${nm(n.ra, 7)}° · Dec ${nm(n.dec, 7)}°`],
+      ["红移 / 视向速度", `${esc(z)} · ${esc(rv)}${esc(zrvErr)}${esc(zrvType)}${esc(zrvNature)}`],
+      ["光谱型 / 形态类型", `sp_type=${esc(n.sp_type || "—")} · morph_type=${esc(n.morph_type || "—")}`],
+      ["视差", esc(plx)],
+      ["星系尺寸", esc(dims)],
+      ["标识符", `<span class="mono">${esc(ids)}</span>`],
+      ["星等（flux）", `<span class="mono">${candSimbadFluxText(n.fluxes)}</span>`],
+      ["文献引用数 nbref", esc(candVal(n.nbref))],
+    );
+  }
+  const simbadMetaRows = [];
+  if (sb) {
+    if (bStatus) {
+      simbadMetaRows.push(["手动查询状态", bStatus === "pending" ? '<span class="badge badge-urgent">查询中（pending）</span>' : bStatus === "done" ? '<span class="badge badge-ok">已完成（done）</span>' : '<span class="badge badge-high">失败（failed）</span>']);
+      if (sb.manual_requested_at) simbadMetaRows.push(["提交时间", esc(fmtTime(sb.manual_requested_at) || sb.manual_requested_at)]);
+      if (sb.manual_requested_by) simbadMetaRows.push(["提交人", esc(sb.manual_requested_by)]);
+      if (sb.manual_radius_arcsec !== null && sb.manual_radius_arcsec !== undefined) simbadMetaRows.push(["手动半径", `${fmtNum(sb.manual_radius_arcsec, 1)}″`]);
+      if (bStatus === "failed" && sb.manual_error) simbadMetaRows.push(["失败原因", `<span class="hint err">${esc(sb.manual_error)}</span>`]);
+    }
+    if (sb.checked) {
+      if (sb.source) simbadMetaRows.push(["查询来源", esc(sb.source)]);
+      if (sb.radius_arcsec !== null && sb.radius_arcsec !== undefined) simbadMetaRows.push(["查询半径", `${fmtNum(sb.radius_arcsec, 1)}″`]);
+      simbadMetaRows.push(["半径内 SIMBAD 对象数", String(Number(sb.n_objects !== undefined ? sb.n_objects : simbadMatches.length) || 0)]);
+      if (sb.manual_checked_at) simbadMetaRows.push(["完成时间", esc(fmtTime(sb.manual_checked_at) || sb.manual_checked_at)]);
+      if (bm && bm.elapsed_sec !== null && bm.elapsed_sec !== undefined) simbadMetaRows.push(["云端耗时", `${fmtNum(bm.elapsed_sec, 1)} s`]);
+      if (Array.isArray(sb.warnings) && sb.warnings.length) simbadMetaRows.push(["部分信息警告", `<span class="hint err">${esc(sb.warnings.join("；"))}</span>`]);
+    }
+  }
+
   const fc = a.fink_candidate && typeof a.fink_candidate === "object" && !Array.isArray(a.fink_candidate) ? a.fink_candidate : {};
   const fcEntries = Object.entries(fc);
   const fcHtml = fcEntries.length
@@ -2357,6 +2471,7 @@ async function renderFinkCandidate(root) {
               <span class="badge badge-muted">ASTER 置信度 ${fmtNum(a.score, 4)}</span>
               ${tnsBadge}
               ${gaiaBadge}
+              ${simbadBadge}
               ${alertStatus === "false_positive" ? '<span class="badge badge-high">已标记为假目标</span>' : ""}
             </div>
             <p class="meta cand-page-url mono">${esc(location.origin + `/psn-${slug}${alertId ? `?alert=${alertId}` : ""}`)}</p>
@@ -2436,6 +2551,24 @@ async function renderFinkCandidate(root) {
           <label class="cand-inline-label">锥形半径 <input id="cand-gaia-radius" class="cand-radius-input" type="number" min="2" max="120" step="1" value="${gc && gc.manual_radius_arcsec ? Number(gc.manual_radius_arcsec) : (gc && gc.radius_arcsec ? Number(gc.radius_arcsec) : 30)}"> 角秒</label>
           <button id="cand-gaia-btn" class="btn" type="button" ${gStatus === "pending" ? "disabled" : ""}>${gStatus === "pending" ? `${esc(varLabel)} 查询中…` : `手动查询 ${esc(varLabel)}`}</button>
           <span class="hint">点击后由公开仓库 GitHub Action 从 GitHub runner 查询 AAVSO VSX 并回传结果。</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="cand-section-head">
+          <div><h3>SIMBAD 天体识别与交叉证认</h3><p class="hint">通过 <strong>CDS SIMBAD TAP</strong>（CfA Harvard / IDIA 镜像）对候选位置做锥形搜索，返回半径内目标的 SIMBAD 主名、天体类型、角距、红移 / 视向速度、光谱型、形态类型、别名标识符、星等与文献引用数；手动查询由公开仓库 GitHub Action 在 GitHub runner 执行并回传。</p></div>
+          ${simbadBadge}
+        </div>
+        ${simbadRows.length
+          ? `<h4 class="cand-subhead">最近 SIMBAD 对象</h4>${candKvRows(simbadRows)}`
+          : (sb && sb.checked ? '<p class="hint">搜索半径内未找到 SIMBAD 对象。</p>' : '<p class="hint">尚未查询 SIMBAD。</p>')}
+        ${simbadMetaRows.length ? `<h4 class="cand-subhead">查询记录</h4>${candKvRows(simbadMetaRows)}` : ""}
+        ${sb && sb.checked ? candSimbadMatchesHtml(simbadMatches, simbadNearest) : ""}
+        ${bStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 已通过 GitHub Action 向 SIMBAD TAP 提交锥形搜索，结果返回后页面会自动刷新（每 4 秒轮询，最多约 5 分钟）。</div>` : ""}
+        <div class="cand-action-row">
+          <label class="cand-inline-label">搜索半径 <input id="cand-simbad-radius" class="cand-radius-input" type="number" min="5" max="300" step="5" value="${sb && sb.manual_radius_arcsec ? Number(sb.manual_radius_arcsec) : (sb && sb.radius_arcsec ? Number(sb.radius_arcsec) : 60)}"> 角秒</label>
+          <button id="cand-simbad-btn" class="btn" type="button" ${bStatus === "pending" ? "disabled" : ""}>${bStatus === "pending" ? "SIMBAD 查询中…" : "手动查询 SIMBAD"}</button>
+          <span class="hint">默认 60″，可设 5–300″；附近无近距离对象时可放大到 300″ 查看邻近星系。</span>
         </div>
       </section>
 
@@ -2547,8 +2680,24 @@ async function renderFinkCandidate(root) {
       await renderFinkCandidate(root);
     });
   }
-  if (gStatus === "pending" || sStatus === "pending") {
-    scheduleCandidatePolling(slug, alertId, gStatus === "pending", sStatus === "pending");
+  const simbadBtn = $("#cand-simbad-btn", root);
+  if (simbadBtn) {
+    simbadBtn.addEventListener("click", async () => {
+      const radiusEl = $("#cand-simbad-radius", root);
+      const radius = Number(radiusEl && radiusEl.value) || 60;
+      simbadBtn.disabled = true;
+      simbadBtn.textContent = "正在提交 SIMBAD 查询…";
+      const res = await api(`/api/fink/alerts/${alertId}/simbad-check`, {
+        method: "POST",
+        body: { radius_arcsec: radius },
+      });
+      if (!res.ok) toast(res.data.message || "启动 SIMBAD 查询失败", "err");
+      else toast(res.data.message || "已提交 SIMBAD 查询", "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  if (gStatus === "pending" || sStatus === "pending" || bStatus === "pending") {
+    scheduleCandidatePolling(slug, alertId, gStatus === "pending", sStatus === "pending", bStatus === "pending");
   }
 }
 

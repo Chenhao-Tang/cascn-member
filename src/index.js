@@ -3323,6 +3323,51 @@ function finkSdssGalaxyShape(g) {
   return out;
 }
 
+function finkSimbadObjectShape(o) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  const num = (v) => finkNumOrNull(v);
+  const txt = (v, max = 80) => cleanStr(v, max);
+  const ids = Array.isArray(o.identifiers)
+    ? o.identifiers.map((x) => cleanStr(x, 180)).filter(Boolean).slice(0, 40)
+    : [];
+  const fluxes = Array.isArray(o.fluxes)
+    ? o.fluxes.slice(0, 40).map((f) => {
+        if (!f || typeof f !== "object" || Array.isArray(f)) return null;
+        return {
+          filter: txt(f.filter, 40),
+          flux: num(f.flux),
+          flux_err: num(f.flux_err),
+          system: txt(f.system, 10),
+        };
+      }).filter((f) => f && (f.filter || f.flux !== null))
+    : [];
+  return {
+    main_id: txt(o.main_id || o.name, 160),
+    oid: txt(o.oid, 40),
+    ra: num(o.ra),
+    dec: num(o.dec),
+    separation_arcsec: num(o.separation_arcsec),
+    separation_arcmin: num(o.separation_arcmin),
+    otype: txt(o.otype, 40),
+    otype_txt: txt(o.otype_txt, 100),
+    rvz_type: txt(o.rvz_type, 20),
+    rvz_radvel: num(o.rvz_radvel),
+    rvz_redshift: num(o.rvz_redshift),
+    rvz_err: num(o.rvz_err),
+    rvz_nature: txt(o.rvz_nature, 20),
+    sp_type: txt(o.sp_type, 80),
+    morph_type: txt(o.morph_type, 80),
+    plx_value: num(o.plx_value),
+    plx_err: num(o.plx_err),
+    galdim_majaxis: num(o.galdim_majaxis),
+    galdim_minaxis: num(o.galdim_minaxis),
+    galdim_angle: num(o.galdim_angle),
+    nbref: num(o.nbref),
+    identifiers: ids,
+    fluxes,
+  };
+}
+
 function finkGalaxyEntryShape(g) {
   if (!g || typeof g !== "object" || Array.isArray(g)) return null;
   const out = finkScalarMap(g, 90);
@@ -3623,6 +3668,41 @@ async function dispatchSdssWorkflow(env, alertId, meta, radiusArcsec) {
   if (!env.GITHUB_TOKEN) return { ok: false, error: "尚未配置 GitHub 凭据（GITHUB_TOKEN）" };
   const repo = cleanStr(env.FINK_REPO, 160) || cleanStr(env.GITHUB_REPO, 160) || "Chenhao-Tang/cascn-member";
   const workflow = cleanStr(env.SDSS_WORKFLOW, 80) || "sdss-check.yml";
+  const ref = cleanStr(env.FINK_REF, 80) || cleanStr(env.GITHUB_REF, 80) || "main";
+  const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cascn-member",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ref,
+        inputs: {
+          alert_id: String(alertId),
+          object_id: cleanStr(meta.objectId, 80),
+          ra: String(meta.ra),
+          dec: String(meta.dec),
+          radius_arcsec: String(radiusArcsec),
+        },
+      }),
+    });
+    if (res.status === 204) return { ok: true };
+    const text = (await res.text().catch(() => "")).slice(0, 240);
+    return { ok: false, error: `GitHub 触发失败（HTTP ${res.status}）${text ? `：${text}` : ""}` };
+  } catch (e) {
+    return { ok: false, error: `GitHub 触发异常：${e && e.message ? e.message : e}` };
+  }
+}
+
+async function dispatchSimbadWorkflow(env, alertId, meta, radiusArcsec) {
+  if (!env.GITHUB_TOKEN) return { ok: false, error: "尚未配置 GitHub 凭据（GITHUB_TOKEN）" };
+  const repo = cleanStr(env.FINK_REPO, 160) || cleanStr(env.GITHUB_REPO, 160) || "Chenhao-Tang/cascn-member";
+  const workflow = cleanStr(env.SIMBAD_WORKFLOW, 80) || "simbad-check.yml";
   const ref = cleanStr(env.FINK_REF, 80) || cleanStr(env.GITHUB_REF, 80) || "main";
   const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
   try {
@@ -4221,6 +4301,103 @@ async function handleFinkInternal(request, env, url) {
     return json({ ok: true, alert_id: id });
   }
 
+  const sbr = path.match(/^\/api\/fink\/internal\/manual-simbad-result\/(\d+)$/);
+  if (sbr) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(sbr[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body;
+    try {
+      body = (await request.json()) || {};
+    } catch {
+      return bad("SIMBAD 结果 JSON 格式错误");
+    }
+    if (body.alert_id !== undefined && body.alert_id !== null && body.alert_id !== "" && Number(body.alert_id) !== id) {
+      return bad("alert_id 不匹配");
+    }
+    const sc = body.simbad_check && typeof body.simbad_check === "object" ? body.simbad_check : body;
+    const rawMatches = Array.isArray(sc.matches) ? sc.matches.slice(0, 50) : [];
+    const matches = rawMatches.map(finkSimbadObjectShape).filter(Boolean).sort((a, b) => {
+      const sa = a.separation_arcsec === null ? Infinity : a.separation_arcsec;
+      const sb = b.separation_arcsec === null ? Infinity : b.separation_arcsec;
+      return sa - sb;
+    });
+    let nearest = finkSimbadObjectShape(sc.nearest);
+    if (!nearest && matches.length) nearest = matches[0];
+    if (nearest && !matches.some((m) => m.main_id && nearest.main_id && m.main_id === nearest.main_id)) {
+      matches.unshift(nearest);
+    }
+    const now = new Date().toISOString();
+    const checkedAt = cleanStr(sc.checked_at || body.checked_at, 60) || now;
+    const radiusRaw = finkNumOrNull(sc.radius_arcsec ?? body.radius_arcsec) ?? 60;
+    const radius = Math.max(5, Math.min(300, radiusRaw));
+    const nRaw = finkNumOrNull(sc.n_objects);
+    const nObjects = nRaw === null ? matches.length : Math.max(0, Math.floor(nRaw));
+    const warnings = Array.isArray(sc.warnings)
+      ? sc.warnings.slice(0, 10).map((w) => cleanStr(w, 240)).filter(Boolean)
+      : [];
+    const catalog = cleanStr(sc.catalog || "SIMBAD", 120) || "SIMBAD";
+    const source = cleanStr(sc.source || "SIMBAD TAP (CDS; CfA Harvard / IDIA mirrors)", 160);
+    const prev = finkPayload(alert);
+    const prevSb = prev.simbad_check && typeof prev.simbad_check === "object" ? prev.simbad_check : {};
+    const outSb = {
+      ...prevSb,
+      checked: true,
+      catalog,
+      source,
+      radius_arcsec: radius,
+      n_objects: nObjects,
+      nearest,
+      matches,
+      warnings,
+      manual_status: "done",
+      manual_checked_at: checkedAt,
+      manual_error: "",
+      manual: {
+        source,
+        catalog,
+        checked_at: checkedAt,
+        radius_arcsec: radius,
+        elapsed_sec: finkNumOrNull(body.elapsed_sec ?? sc.elapsed_sec),
+        n_objects: nObjects,
+        n_with_redshift: matches.filter((m) => m.rvz_redshift !== null || m.rvz_radvel !== null).length,
+        nearest_main_id: nearest ? nearest.main_id : "",
+      },
+    };
+    prev.simbad_check = outSb;
+    prev.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(prev), id)
+      .run();
+    const detail = await candidateDetailShape(env, alert, prev);
+    return json({ ok: true, saved: true, alert_id: id, simbad_check: outSb, candidate: detail.candidate });
+  }
+
+  const sbf = path.match(/^\/api\/fink\/internal\/manual-simbad-fail\/(\d+)$/);
+  if (sbf) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(sbf[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const now = new Date().toISOString();
+    const prev = finkPayload(alert);
+    const prevSb = prev.simbad_check && typeof prev.simbad_check === "object" ? prev.simbad_check : {};
+    prev.simbad_check = {
+      ...prevSb,
+      manual_status: "failed",
+      manual_error: cleanStr(body.error || "SIMBAD 查询失败", 400),
+      manual_failed_at: now,
+    };
+    prev.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(prev), id)
+      .run();
+    return json({ ok: true, alert_id: id });
+  }
+
   return bad("接口不存在", 404, "not_found");
 }
 
@@ -4425,6 +4602,56 @@ async function handleFink(request, env, user, path) {
     return json({
       ok: true, pending: true, alert_id: id,
       message: "已提交 SDSS 最近星系查询任务，等待 GitHub Action 返回结果…",
+      candidate: detail.candidate,
+    }, 202);
+  }
+
+  const sbm = path.match(/^\/api\/fink\/alerts\/(\d+)\/simbad-check$/);
+  if (sbm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(sbm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const meta = finkPayload(alert);
+    const ra = finkNumOrNull(meta.ra);
+    const dec = finkNumOrNull(meta.dec);
+    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 SIMBAD", 400, "bad_coords");
+    const radius = Math.max(5, Math.min(Number(body.radius_arcsec) || 60, 300));
+    const now = new Date().toISOString();
+    const prevSb = meta.simbad_check && typeof meta.simbad_check === "object" ? meta.simbad_check : {};
+    meta.simbad_check = {
+      ...prevSb,
+      manual_status: "pending",
+      manual_requested_at: now,
+      manual_requested_by: user.username,
+      manual_radius_arcsec: radius,
+      manual_error: "",
+    };
+    meta.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(meta), id)
+      .run();
+    const trig = await dispatchSimbadWorkflow(env, id, meta, radius);
+    if (!trig.ok) {
+      meta.simbad_check.manual_status = "failed";
+      meta.simbad_check.manual_error = cleanStr(`启动云端 SIMBAD 查询失败：${trig.error}`, 400);
+      meta.simbad_check.manual_failed_at = new Date().toISOString();
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id)
+        .run();
+      const detail = await candidateDetailShape(env, alert, meta);
+      return json({
+        ok: false, error: "simbad_trigger_failed",
+        message: meta.simbad_check.manual_error,
+        candidate: detail.candidate,
+      }, 502);
+    }
+    const detail = await candidateDetailShape(env, alert, meta);
+    return json({
+      ok: true, pending: true, alert_id: id,
+      message: "已提交 SIMBAD 手动查询任务，等待 GitHub Action 返回结果…",
       candidate: detail.candidate,
     }, 202);
   }
