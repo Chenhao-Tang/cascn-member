@@ -62,4 +62,3 @@ jobs:
             --secret "$VERIFY_SHARED_SECRET" \
             --max-attempts 3
 
-[End of file.]
