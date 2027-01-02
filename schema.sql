@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS fink_scans (
   results TEXT NOT NULL DEFAULT '[]',
   error TEXT NOT NULL DEFAULT '',
   run_id TEXT NOT NULL DEFAULT '',
+  trigger_kind TEXT NOT NULL DEFAULT 'manual',     -- manual | auto
   created_at TEXT NOT NULL,
   started_at TEXT,
   finished_at TEXT
@@ -200,3 +201,27 @@ CREATE TABLE IF NOT EXISTS fink_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_fink_alerts_scan ON fink_alerts(scan_id);
 CREATE INDEX IF NOT EXISTS idx_fink_alerts_status ON fink_alerts(status);
+
+-- Fink 档案夹：自动归档的 TNS / VSX 已知目标，以及超级管理员手动加入的目标
+CREATE TABLE IF NOT EXISTS fink_archive (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  object_id TEXT NOT NULL COLLATE NOCASE,
+  candid TEXT NOT NULL DEFAULT '',
+  pred TEXT NOT NULL DEFAULT '',
+  score REAL,
+  source TEXT NOT NULL DEFAULT 'manual',            -- auto | manual | manual-known
+  known_kind TEXT NOT NULL DEFAULT '',              -- TNS | VSX | manual
+  known_name TEXT NOT NULL DEFAULT '',
+  known_type TEXT NOT NULL DEFAULT '',
+  separation_arcsec REAL,
+  reason TEXT NOT NULL DEFAULT '',
+  scan_id INTEGER,
+  alert_id INTEGER,
+  payload TEXT NOT NULL DEFAULT '{}',
+  image_png TEXT NOT NULL DEFAULT '',
+  created_by INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fink_archive_object ON fink_archive(object_id);
+CREATE INDEX IF NOT EXISTS idx_fink_archive_updated ON fink_archive(updated_at);

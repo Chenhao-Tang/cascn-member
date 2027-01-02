@@ -1512,6 +1512,7 @@ const FINK_POLL_MS = 6000;
 const FINK_SECTION_SELECTORS = {
   summary: "#fink-summary-card",
   inbox: "#fink-inbox-card",
+  archive: "#fink-archive-card",
   latest: "#fink-latest-card",
   history: "#fink-history-card",
 };
@@ -1543,6 +1544,29 @@ function fmtNum(v, digits = 3) {
   if (v === null || v === undefined || v === "") return "—";
   const n = Number(v);
   return Number.isFinite(n) ? n.toFixed(digits) : "—";
+}
+
+function finkPredShort(pred) {
+  const pl = FINK_PRED_LABELS[pred];
+  return pl ? pl[0] : (pred || "未知");
+}
+
+function finkPredOptionsHtml(current) {
+  return ["SN", "variable", "TDE"].map((k) => {
+    const pl = FINK_PRED_LABELS[k] || [k];
+    return `<option value="${k}"${k === current ? " selected" : ""}>${esc(pl[0])}</option>`;
+  }).join("");
+}
+
+function finkLabelEditHtml(a) {
+  if (!a || !a.alert_id) return "";
+  const orig = a.pred_original || a.pred || "";
+  const corrected = !!a.label_corrected;
+  return `<div class="fink-label-edit">
+    <label>更正标签 <select class="fink-label-select" data-fink-label-select="${esc(a.alert_id)}">${finkPredOptionsHtml(a.pred || "")}</select></label>
+    <button type="button" class="btn btn-small" data-fink-label-save="${esc(a.alert_id)}">保存标签</button>
+    ${corrected ? `<span class="hint">原 ASTER：${esc(finkPredShort(orig))}${a.label_corrected_by ? ` · 由 ${esc(a.label_corrected_by)} 更正` : ""}</span>` : ""}
+  </div>`;
 }
 
 function finkAlertCard(a, showTriage = false) {
@@ -1578,10 +1602,12 @@ function finkAlertCard(a, showTriage = false) {
     tnsMeta,
     gaiaMeta,
   ].filter(Boolean).join(" · ");
+  const origLabel = a.pred_original || a.pred || "";
+  const labelCorrected = !!a.label_corrected;
   return `<article class="item-card fink-alert-card" data-fink-alert-id="${esc(a.alert_id || "")}">
     <div class="item-head">
       <div>
-        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${tc ? (tnsKnown ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 非已知</span>') : ""} ${gc && gc.checked ? (gc.variable ? `<span class="badge badge-high">${esc(varLabel)} 已知变星</span>` : `<span class="badge badge-ok">${esc(varLabel)} 非已知</span>`) : ""}</h4>
+        <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")} <span class="fink-open-hint">查看详情 →</span></a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span> ${labelCorrected ? `<span class="badge badge-muted">已人工更正（原 ${esc(finkPredShort(origLabel))}）</span>` : ""} ${tc ? (tnsKnown ? '<span class="badge badge-high">TNS 已知</span>' : '<span class="badge badge-ok">TNS 非已知</span>') : ""} ${gc && gc.checked ? (gc.variable ? `<span class="badge badge-high">${esc(varLabel)} 已知变星</span>` : `<span class="badge badge-ok">${esc(varLabel)} 非已知</span>`) : ""}</h4>
         <p class="meta" style="margin-top:4px">${metaBits}</p>
       </div>
       <div class="badges"><span class="badge badge-muted">ASTER 置信度 ${fmtNum(a.score, 3)}</span></div>
@@ -1600,7 +1626,62 @@ function finkAlertCard(a, showTriage = false) {
     ${showTriage && a.alert_id ? `<div class="fink-triage-row">
       <button type="button" class="btn btn-danger fink-false-btn" data-false-positive="${esc(a.alert_id)}" data-object-id="${esc(a.objectId || "")}">标记为假目标并删除</button>
       <span class="hint">标记后不再显示在待处理警报中（保留审计记录）</span>
+    </div>
+    <div class="fink-triage-row fink-label-row">
+      <button type="button" class="btn btn-small fink-archive-add-btn" data-fink-archive="${esc(a.alert_id)}" data-object-id="${esc(a.objectId || "")}">加入档案夹</button>
+      ${finkLabelEditHtml(a)}
     </div>` : ""}
+  </article>`;
+}
+
+function finkArchiveCard(a) {
+  const pl = FINK_PRED_LABELS[a.pred] || [a.pred || "未知", "badge-muted"];
+  const orig = a.pred_original || a.pred || "";
+  const corrected = !!a.label_corrected;
+  const kk = String(a.known_kind || "").toUpperCase();
+  const knownLabel = kk === "TNS" ? "TNS 已归档" : (kk === "VSX" ? "VSX 已归档" : "已归档");
+  const sourceLabel = a.source === "auto" ? "自动核查" : (a.source === "manual-known" ? "核查命中" : "手动加入");
+  const knownBits = [
+    knownLabel,
+    a.known_name ? `对象：${a.known_name}` : "",
+    a.known_type ? `类型：${a.known_type}` : "",
+    a.separation_arcsec !== null && a.separation_arcsec !== undefined ? `角距 ${fmtNum(a.separation_arcsec, 2)}″` : "",
+  ].filter(Boolean).join(" · ");
+  const coords = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
+    ? `RA ${fmtNum(a.ra, 5)}° · Dec ${fmtNum(a.dec, 5)}°`
+    : "";
+  const metaBits = [
+    `归档：${fmtTime(a.updated_at || a.created_at)}`,
+    sourceLabel,
+    a.scan_id ? `查验 #${esc(a.scan_id)}` : "",
+    coords,
+    a.magpsf !== null && a.magpsf !== undefined ? `mag ${fmtNum(a.magpsf, 2)} ± ${fmtNum(a.sigmapsf, 3)}` : "",
+  ].filter(Boolean).join(" · ");
+  const href = a.page_url || (a.objectId && a.alert_id ? `/psn-${finkSlugJs(a.objectId)}?alert=${a.alert_id}` : "");
+  const url = a.fink_url && /^https?:\/\//.test(a.fink_url)
+    ? a.fink_url
+    : (a.objectId ? `https://fink-portal.org/${encodeURIComponent(a.objectId)}` : "");
+  return `<article class="item-card fink-archive-card" data-fink-archive-id="${esc(a.archive_id || "")}">
+    <div class="fink-archive-head">
+      <input type="checkbox" class="fink-archive-check" data-fink-archive-check value="${esc(a.archive_id || "")}" aria-label="选择 ${esc(a.objectId || "")}" />
+      <div class="fink-archive-main">
+        <div class="item-head">
+          <div>
+            <h4>${href ? `<a class="fink-candidate-title" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">${esc(a.objectId || "未知天体")}</a>` : esc(a.objectId || "未知天体")} <span class="badge ${pl[1]}">${esc(pl[0])}</span>${corrected ? ` <span class="badge badge-muted">已人工更正（原 ${esc(finkPredShort(orig))}）</span>` : ""} <span class="badge badge-high">${esc(knownLabel)}</span></h4>
+            <p class="meta" style="margin-top:4px">${esc(knownBits)}</p>
+            <p class="meta">${esc(metaBits)}</p>
+          </div>
+          <div class="badges">
+            <button type="button" class="btn btn-danger btn-small" data-fink-archive-delete="${esc(a.archive_id || "")}">删除</button>
+          </div>
+        </div>
+        ${a.image_url ? `<div class="fink-triplet-wrap"><img class="fink-triplet" src="${esc(a.image_url)}" alt="${esc(a.objectId || "")} 三视图：Science / Template / Difference" loading="lazy" /></div>` : ""}
+        <div class="fink-card-links">
+          ${href ? `<a class="btn btn-small btn-primary" href="${esc(href)}" data-candidate-link data-object-id="${esc(a.objectId || "")}" data-alert-id="${esc(a.alert_id || "")}">查看候选详情 →</a>` : ""}
+          ${url ? `<a class="fink-portal-link" href="${esc(url)}" target="_blank" rel="noopener">在 Fink Portal 查看 ${esc(a.objectId || "")} ↗</a>` : ""}
+        </div>
+      </div>
+    </div>
   </article>`;
 }
 
@@ -1627,6 +1708,8 @@ function finkSummaryBits(s) {
     bits.push(`${varSumLabel} 剔除：${sum.gaia_excluded_objects.map((x) => `${esc(x.objectId || "")}${x.source_id ? `→${esc(x.source_id)}` : ""}${x.variability_type ? `（${esc(x.variability_type)}）` : ""}`).join("、")}`);
   }
   if (sum.returned !== undefined) bits.push(`非已知回传 ${Number(sum.returned) || 0} 条`);
+  if (sum.known_returned !== undefined) bits.push(`已知命中原样回传 ${Number(sum.known_returned) || 0} 条`);
+  if (sum.known_saved !== undefined) bits.push(`自动归档 ${Number(sum.known_saved) || 0} 条`);
   if (sum.new_alerts !== undefined) bits.push(`新增待处理 ${Number(sum.new_alerts) || 0} 条`);
   if (sum.duplicates_skipped) bits.push(`已在警报库跳过 ${Number(sum.duplicates_skipped) || 0} 条`);
   if (sum.render_errors) bits.push(`三视图渲染失败 ${Number(sum.render_errors)} 条`);
@@ -1671,7 +1754,7 @@ function finkScanCard(s, detailed = true, opts = {}) {
   return `<details class="item-card fink-scan-card" data-fink-scan-id="${s.id}"${opts.open ? " open" : ""}>
     <summary class="fink-scan-summary" title="展开或收起本次查验">
       <div class="fink-scan-summary-main">
-        <h4>Fink 查验 #${s.id}${s.topic ? ` · <span class="mono">${esc(s.topic)}</span>` : ""}</h4>
+        <h4>Fink 查验 #${s.id}${s.trigger_kind === "auto" ? ' <span class="badge badge-ok">自动</span>' : ""}${s.topic ? ` · <span class="mono">${esc(s.topic)}</span>` : ""}</h4>
         <p class="meta">发起时间：${fmtTime(s.created_at)}${s.finished_at ? ` · 完成：${fmtTime(s.finished_at)}` : ""}</p>
       </div>
       <div class="fink-scan-summary-side">
@@ -1684,29 +1767,48 @@ function finkScanCard(s, detailed = true, opts = {}) {
   </details>`;
 }
 
-function finkVetSectionsHtml({ inbox, latest, active, history }) {
+function finkVetSectionsHtml({ inbox, archive, latest, active, history, auto }) {
   const topic = esc((latest && latest.topic) || "fink_sn_candidates_ztf");
+  const autoInfo = auto || { enabled: true, label: "每日 05:00（Palomar 当地时间）" };
+  const autoLine = autoInfo.enabled
+    ? `系统会${esc(autoInfo.label || "每日 05:00（Palomar 当地时间）")}自动发起一次查验`
+    : "每日自动查验当前已关闭";
   const summary = `<section class="card highlight" id="fink-summary-card">
       <div class="news-admin-head">
         <div>
           <h3>Fink 超新星查验</h3>
-          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${topic}</span>）拉取 ZTF 候选警报，用 ASTER 模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星即剔除）<strong>剔除已知变星</strong>；只把 TNS 与 VSX 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
+          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${topic}</span>）拉取 ZTF 候选警报，用 ASTER 模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配），并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星）。TNS 与 VSX 均未知的 SN / 变星 / TDE 候选回传到「待处理警报」；核查中命中的已知目标自动进入「档案夹」。</p>
         </div>
         <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
       </div>
-      <p class="hint">点击「查验警报」后，网站服务器会把 Fink 用户名、组名、警报流地址实时传给公开仓库的 GitHub Action；Action 拉流分类完成后把结果回传到当前页面。每次查验约需 2–4 分钟。开启新查验不会清除旧的未处理警报。</p>
+      <p class="hint">自动查验：${autoLine}（在 ZTF 每夜观测末段、大规模上报前处理当天的警报流，结果同样回传本页；若已有查验在进行则跳过）。手动点击「查验警报」仍可随时启动，每次约需 2–4 分钟。可在待处理警报中更正候选标签，或把指定目标加入档案夹。</p>
     </section>`;
   const inboxHtml = `<section class="card" id="fink-inbox-card">
       <h3>待处理警报（${inbox.length}）</h3>
-      <p class="hint">所有查验中尚未处理的警报都会保留在这里；新查验只会把新对象加入，已在警报库里的对象不会重复入箱。确认是假目标后，点击警报下方的「标记为假目标并删除」。</p>
+      <p class="hint">所有查验中尚未处理的未知候选都会保留在这里；新查验只会把新对象加入，已在警报库里的对象不会重复入箱。确认是假目标后，点击「标记为假目标并删除」；也可更正 ASTER 标签，或手动把指定目标加入档案夹。</p>
       ${inbox.length
         ? `<div class="fink-results fink-inbox-list">${inbox.map((a) => finkAlertCard(a, true)).join("")}</div>`
         : '<p class="empty">目前没有待处理的警报。</p>'}
     </section>`;
+  const archiveHtml = `<section class="card" id="fink-archive-card">
+      <div class="news-admin-head">
+        <div>
+          <h3>档案夹（${archive.length}）</h3>
+          <p class="hint">自动核查命中的 TNS / VSX 已知目标会进入档案夹；也可在待处理警报或候选详情页手动把指定目标加入。勾选后可选择性删除。</p>
+        </div>
+        <div class="fink-archive-actions">
+          <label class="fink-archive-all"><input type="checkbox" id="fink-archive-select-all" /> 全选</label>
+          <button id="fink-archive-delete-selected" class="btn btn-danger btn-small" type="button" disabled>删除所选</button>
+        </div>
+      </div>
+      ${archive.length
+        ? `<div class="fink-archive-list">${archive.map(finkArchiveCard).join("")}</div>`
+        : '<p class="empty">档案夹为空。</p>'}
+    </section>`;
   const latestHtml = `<section class="card" id="fink-latest-card">
-      <h3>${latest ? `最近一次查验（#${latest.id}）` : "查验结果"}</h3>
+      <h3>${latest ? `最近一次查验（#${latest.id}${latest.trigger_kind === "auto" ? " · 自动" : ""}）` : "查验结果"}</h3>
       ${latest ? finkScanCard(latest, false, { open: true }) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
-      ${latest && latest.status === "done" ? '<p class="hint">本轮回传的候选已并入上方「待处理警报」。</p>' : ""}
+      ${latest && latest.status === "done" ? '<p class="hint">本轮回传的未知候选已并入上方「待处理警报」，命中的已知目标已自动归入「档案夹」。</p>' : ""}
     </section>`;
   const historyHtml = history.length ? `<details class="card fink-history-details" id="fink-history-card">
       <summary class="fink-history-summary" title="展开或收起历史查验记录">
@@ -1720,14 +1822,41 @@ function finkVetSectionsHtml({ inbox, latest, active, history }) {
         ${history.map((s) => finkScanCard(s, false)).join("")}
       </div>
     </details>` : "";
-  return { summary, inbox: inboxHtml, latest: latestHtml, history: historyHtml };
+  return { summary, inbox: inboxHtml, archive: archiveHtml, latest: latestHtml, history: historyHtml };
+}
+
+function updateFinkArchiveSelection(root) {
+  const boxes = $$("[data-fink-archive-check]", root);
+  const checked = $$("[data-fink-archive-check]:checked", root);
+  const all = $("#fink-archive-select-all", root);
+  if (all) {
+    all.checked = boxes.length > 0 && checked.length === boxes.length;
+    all.indeterminate = checked.length > 0 && checked.length < boxes.length;
+    all.disabled = boxes.length === 0;
+  }
+  const del = $("#fink-archive-delete-selected", root);
+  if (del) del.disabled = checked.length === 0;
+}
+
+async function deleteFinkArchive(ids, root) {
+  const clean = (ids || []).map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0);
+  if (!clean.length) return;
+  if (!window.confirm(`确认从档案夹删除选中的 ${clean.length} 个目标？\n\n删除后不可恢复，但以后再次核查命中已知目标时仍可重新归档。`)) return;
+  const res = await api("/api/fink/archive/delete", { method: "POST", body: { ids: clean } });
+  if (!res.ok) {
+    toast(res.data.message || "删除档案失败，请重试", "err");
+    return;
+  }
+  toast(`已从档案夹删除 ${res.data.deleted || clean.length} 个目标`, "ok");
+  await renderFinkVet(root, { silent: true });
 }
 
 function patchFinkVetSections(root, sections) {
   const wrapper = root.querySelector(".fink-vet-page");
   if (!wrapper) return false;
   const prev = (finkVetCache && finkVetCache.sections) || {};
-  for (const key of Object.keys(FINK_SECTION_SELECTORS)) {
+  const order = Object.keys(FINK_SECTION_SELECTORS);
+  for (const key of order) {
     const html = sections[key] || "";
     const cur = wrapper.querySelector(FINK_SECTION_SELECTORS[key]);
     if (prev[key] === html && (cur || !html)) continue;
@@ -1744,13 +1873,26 @@ function patchFinkVetSections(root, sections) {
       cur.querySelectorAll("details.fink-scan-card[data-fink-scan-id]").forEach((d) => {
         prevOpen.set(d.dataset.finkScanId, d.open);
       });
+      const checkedArchive = new Set(
+        Array.from(cur.querySelectorAll("[data-fink-archive-check]:checked")).map((cb) => cb.value)
+      );
       if (nextEl.tagName === "DETAILS" && prevOpen.has("__root__")) nextEl.open = prevOpen.get("__root__");
       nextEl.querySelectorAll("details.fink-scan-card[data-fink-scan-id]").forEach((d) => {
         if (prevOpen.has(d.dataset.finkScanId)) d.open = prevOpen.get(d.dataset.finkScanId);
       });
+      nextEl.querySelectorAll("[data-fink-archive-check]").forEach((cb) => {
+        if (checkedArchive.has(cb.value)) cb.checked = true;
+      });
       cur.replaceWith(nextEl);
     } else {
-      wrapper.appendChild(nextEl);
+      const idx = order.indexOf(key);
+      let anchor = null;
+      for (let i = idx + 1; i < order.length; i++) {
+        anchor = wrapper.querySelector(FINK_SECTION_SELECTORS[order[i]]);
+        if (anchor) break;
+      }
+      if (anchor) wrapper.insertBefore(nextEl, anchor);
+      else wrapper.appendChild(nextEl);
     }
   }
   return true;
@@ -1779,6 +1921,80 @@ function bindFinkVetButtons(root) {
       await renderFinkVet(root, { silent: true });
     });
   });
+
+  $$("[data-fink-label-save]", root).forEach((btn) => {
+    if (btn.dataset.finkBound === "1") return;
+    btn.dataset.finkBound = "1";
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.finkLabelSave);
+      const select = root.querySelector(`[data-fink-label-select="${id}"]`);
+      const pred = select ? select.value : "";
+      if (!id || !pred) return;
+      btn.disabled = true;
+      const res = await api(`/api/fink/alerts/${id}/label`, { method: "POST", body: { pred } });
+      if (!res.ok) {
+        toast(res.data.message || "更正标签失败，请重试", "err");
+        btn.disabled = false;
+        return;
+      }
+      toast(res.data.message || `已更正标签为 ${finkPredShort(pred)}`, "ok");
+      await renderFinkVet(root, { silent: true });
+    });
+  });
+
+  $$("[data-fink-archive]", root).forEach((btn) => {
+    if (btn.dataset.finkBound === "1") return;
+    btn.dataset.finkBound = "1";
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.finkArchive);
+      const oid = btn.dataset.objectId || `#${id}`;
+      if (!id) return;
+      btn.disabled = true;
+      btn.textContent = "加入中…";
+      const res = await api("/api/fink/archive", { method: "POST", body: { alert_id: id } });
+      if (!res.ok) {
+        toast(res.data.message || "加入档案夹失败，请重试", "err");
+        btn.disabled = false;
+        btn.textContent = "加入档案夹";
+        return;
+      }
+      toast(res.data.already ? `${oid} 已在档案夹中` : `已将 ${oid} 加入档案夹`, "ok");
+      await renderFinkVet(root, { silent: true });
+    });
+  });
+
+  const selectAll = $("#fink-archive-select-all", root);
+  if (selectAll && selectAll.dataset.finkBound !== "1") {
+    selectAll.dataset.finkBound = "1";
+    selectAll.addEventListener("change", () => {
+      $$("[data-fink-archive-check]", root).forEach((cb) => { cb.checked = selectAll.checked; });
+      updateFinkArchiveSelection(root);
+    });
+  }
+  const deleteSelected = $("#fink-archive-delete-selected", root);
+  if (deleteSelected && deleteSelected.dataset.finkBound !== "1") {
+    deleteSelected.dataset.finkBound = "1";
+    deleteSelected.addEventListener("click", async () => {
+      const ids = $$("[data-fink-archive-check]:checked", root).map((cb) => cb.value);
+      deleteSelected.disabled = true;
+      await deleteFinkArchive(ids, root);
+      updateFinkArchiveSelection(root);
+    });
+  }
+
+  if (root.dataset.finkArchiveDelegated !== "1") {
+    root.dataset.finkArchiveDelegated = "1";
+    root.addEventListener("change", (ev) => {
+      const t = ev.target;
+      if (t && t.matches && t.matches("[data-fink-archive-check]")) updateFinkArchiveSelection(root);
+    });
+    root.addEventListener("click", async (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-fink-archive-delete]") : null;
+      if (!btn) return;
+      btn.disabled = true;
+      await deleteFinkArchive([btn.dataset.finkArchiveDelete], root);
+    });
+  }
 
   const checkBtn = $("#fink-check", root);
   if (checkBtn && checkBtn.dataset.finkBound !== "1") {
@@ -1816,22 +2032,25 @@ async function renderFinkVet(root, opts = {}) {
   }
   const scans = r.data.scans || [];
   const inbox = Array.isArray(r.data.inbox) ? r.data.inbox : [];
+  const archive = Array.isArray(r.data.archive) ? r.data.archive : [];
+  const auto = r.data.auto || null;
   const latest = scans[0] || null;
   const active = scans.some((s) => ["queued", "processing"].includes(s.status));
   const history = scans.slice(1, 11);
-  const key = JSON.stringify({ scans, inbox });
+  const key = JSON.stringify({ scans, inbox, archive, auto });
   if (silent && finkVetCache && finkVetCache.key === key) {
     finkVetCache.active = active;
     if (active) scheduleFinkPolling();
     return;
   }
-  const sections = finkVetSectionsHtml({ inbox, latest, active, history });
+  const sections = finkVetSectionsHtml({ inbox, archive, latest, active, history, auto });
   const patched = silent ? patchFinkVetSections(root, sections) : false;
   if (!patched) {
-    root.innerHTML = `<div class="fink-vet-page">${sections.summary}${sections.inbox}${sections.latest}${sections.history}</div>`;
+    root.innerHTML = `<div class="fink-vet-page">${sections.summary}${sections.inbox}${sections.archive}${sections.latest}${sections.history}</div>`;
   }
   finkVetCache = { key, sections, active };
   bindFinkVetButtons(root);
+  updateFinkArchiveSelection(root);
   if (active) scheduleFinkPolling();
 }
 
@@ -2687,6 +2906,9 @@ async function renderFinkCandidate(root) {
   const alertId = Number(a.alert_id || cur.alertId || 0);
   const alertStatus = a.status || "open";
   const pl = FINK_PRED_LABELS[a.pred] || [a.pred || "未知", "badge-muted"];
+  const origPl = FINK_PRED_LABELS[a.pred_original] || [a.pred_original || a.pred || "未知", "badge-muted"];
+  const labelCorrected = !!a.label_corrected;
+  const archived = !!(r.data.archive && r.data.archive.id);
   const p = a.probabilities && typeof a.probabilities === "object" ? a.probabilities : {};
   const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : null;
   const tm = tc && tc.manual && typeof tc.manual === "object" ? tc.manual : null;
@@ -3221,6 +3443,7 @@ async function renderFinkCandidate(root) {
         <div class="cand-topbar">
           <button class="btn btn-ghost cand-back" type="button">← 返回 Fink 查验</button>
           <div class="cand-top-actions">
+            <button id="cand-archive-btn" class="btn btn-ghost" type="button" ${archived ? "disabled" : ""}>${archived ? "已在档案夹" : "加入档案夹"}</button>
             <button id="cand-copy-link" class="btn btn-ghost" type="button">复制页面链接</button>
             ${url ? `<a class="btn btn-ghost" href="${esc(url)}" target="_blank" rel="noopener">Fink Portal ↗</a>` : ""}
           </div>
@@ -3231,6 +3454,8 @@ async function renderFinkCandidate(root) {
             <h2 class="cand-title">${esc(objectId)}</h2>
             <div class="cand-badge-line">
               <span class="badge ${pl[1]}">${esc(pl[0])}</span>
+              ${labelCorrected ? `<span class="badge badge-muted">已人工更正（原 ${esc(origPl[0])}）</span>` : ""}
+              ${archived ? '<span class="badge badge-high">已在档案夹</span>' : ""}
               <span class="badge badge-muted">ASTER 置信度 ${fmtNum(a.score, 4)}</span>
               ${tnsBadge}
               ${gaiaBadge}
@@ -3260,14 +3485,23 @@ async function renderFinkCandidate(root) {
         <h3>ASTER 判断</h3>
         ${candProbGrid(p)}
         ${candKvRows([
-          ["ASTER 预测类型", `<span class="badge ${pl[1]}">${esc(pl[0])}</span>`],
+          ["ASTER 原始预测", `<span class="badge ${origPl[1]}">${esc(origPl[0])}</span>`],
+          ["当前生效标签", `<span class="badge ${pl[1]}">${esc(pl[0])}</span>${labelCorrected ? ` <span class="hint">人工更正${a.label_corrected_by ? ` · 由 ${esc(a.label_corrected_by)}` : ""}${a.label_corrected_at ? ` · ${esc(fmtTime(a.label_corrected_at) || a.label_corrected_at)}` : ""}</span>` : ""}`],
           ["ASTER 置信度（最高概率）", fmtNum(a.score, 4)],
           ["预测类别索引", esc(candVal(a.pred_index))],
           ["Fink 原始分类（v:classification）", esc(a.fink_classification || "—")],
           ["警报流 topic", `<span class="mono">${esc(a.topic || "—")}</span>`],
           ["candid", `<span class="mono">${esc(a.candid || "—")}</span>`],
         ])}
-        <p class="hint">ASTER 四分类概率由 Fink 候选警报经 ASTER 模型计算：bogus / SN / variable / TDE。只有 TNS 与 VSX（旧记录为 Gaia DR4）均未知的 SN / 变星 / TDE 才回传到本页。</p>
+        <div class="cand-action-row cand-label-row">
+          <label class="cand-inline-label">更正候选标签
+            <select id="cand-label-select" class="cand-label-select">${finkPredOptionsHtml(a.pred || "")}</select>
+          </label>
+          <button id="cand-label-save" class="btn btn-primary btn-small" type="button">保存标签</button>
+          ${labelCorrected ? '<button id="cand-label-reset" class="btn btn-small btn-ghost" type="button">恢复原始标签</button>' : ""}
+          <span class="hint">${labelCorrected ? `原始 ASTER 标签：${esc(origPl[0])}${a.label_corrected_by ? ` · 由 ${esc(a.label_corrected_by)} 更正` : ""}` : "人工更正会保留原始 ASTER 标签与更正记录。"}</span>
+        </div>
+        <p class="hint">ASTER 四分类概率由 Fink 候选警报经 ASTER 模型计算：bogus / SN / variable / TDE。只有 TNS 与 VSX（旧记录为 Gaia DR4）均未知的 SN / 变星 / TDE 才回传到「待处理警报」；自动或手动核查命中的已知目标会进入档案夹。</p>
       </section>
 
       <section class="card" id="cand-sec-params">
@@ -3480,6 +3714,57 @@ async function renderFinkCandidate(root) {
       });
       if (!res.ok) toast(res.data.message || "启动 SIMBAD 查询失败", "err");
       else toast(res.data.message || "已提交 SIMBAD 查询", "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  const labelSelect = $("#cand-label-select", root);
+  const labelSave = $("#cand-label-save", root);
+  if (labelSave && alertId) {
+    labelSave.addEventListener("click", async () => {
+      const pred = labelSelect ? labelSelect.value : "";
+      if (!pred) return;
+      labelSave.disabled = true;
+      labelSave.textContent = "保存中…";
+      const res = await api(`/api/fink/alerts/${alertId}/label`, { method: "POST", body: { pred } });
+      if (!res.ok) {
+        toast(res.data.message || "更正标签失败，请重试", "err");
+        labelSave.disabled = false;
+        labelSave.textContent = "保存标签";
+        return;
+      }
+      toast(res.data.message || "候选标签已更新", "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  const labelReset = $("#cand-label-reset", root);
+  if (labelReset && alertId) {
+    labelReset.addEventListener("click", async () => {
+      const orig = a.pred_original || "";
+      if (!orig) return;
+      labelReset.disabled = true;
+      const res = await api(`/api/fink/alerts/${alertId}/label`, { method: "POST", body: { pred: orig } });
+      if (!res.ok) {
+        toast(res.data.message || "恢复原始标签失败", "err");
+        labelReset.disabled = false;
+        return;
+      }
+      toast(res.data.message || "已恢复原始 ASTER 标签", "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  const archiveBtn = $("#cand-archive-btn", root);
+  if (archiveBtn && alertId && !archived) {
+    archiveBtn.addEventListener("click", async () => {
+      archiveBtn.disabled = true;
+      archiveBtn.textContent = "加入中…";
+      const res = await api("/api/fink/archive", { method: "POST", body: { alert_id: alertId } });
+      if (!res.ok) {
+        toast(res.data.message || "加入档案夹失败，请重试", "err");
+        archiveBtn.disabled = false;
+        archiveBtn.textContent = "加入档案夹";
+        return;
+      }
+      toast(res.data.already ? "该目标已在档案夹中" : "已加入档案夹", "ok");
       await renderFinkCandidate(root);
     });
   }

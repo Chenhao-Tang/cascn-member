@@ -3166,6 +3166,24 @@ function finkConfig(env) {
   };
 }
 
+function finkAutoConfig(env) {
+  const raw = String(env.FINK_AUTO_ENABLED ?? "1").trim().toLowerCase();
+  const hourRaw = Number(env.FINK_AUTO_HOUR_PT);
+  const hourPt = Number.isFinite(hourRaw) && hourRaw >= 0 && hourRaw <= 23 ? Math.floor(hourRaw) : 5;
+  const enabled = !["0", "false", "off", "no"].includes(raw);
+  return { enabled, hourPt };
+}
+
+function finkAutoInfo(env) {
+  const c = finkAutoConfig(env);
+  return {
+    enabled: c.enabled,
+    hour_pt: c.hourPt,
+    timezone: "America/Los_Angeles",
+    label: `每日 ${String(c.hourPt).padStart(2, "0")}:00（Palomar 当地时间，约 ZTF 夜间观测结束前）`,
+  };
+}
+
 function shapeFinkAlertRow(a) {
   let meta = {};
   try {
@@ -3182,12 +3200,174 @@ function shapeFinkAlertRow(a) {
     objectId: a.object_id || meta.objectId || "",
     candid: a.candid || meta.candid || "",
     pred: a.pred || meta.pred || "",
+    pred_original: meta.pred_original || a.pred || meta.pred || "",
+    label_corrected: !!meta.label_corrected_at,
+    label_corrected_by: meta.label_corrected_by || "",
+    label_corrected_at: meta.label_corrected_at || "",
+    label_history: Array.isArray(meta.label_history) ? meta.label_history.slice(-10) : [],
     score: a.score !== null && a.score !== undefined ? a.score : meta.score ?? null,
     status: a.status || meta.status || "open",
     triaged_at: a.triaged_at || meta.triaged_at || null,
     created_at: a.created_at || meta.created_at || null,
     image_url: hasImage ? `/api/fink/alerts/${a.id}/image` : meta.image_url || "",
   };
+}
+
+
+function shapeFinkArchiveRow(a) {
+  let meta = {};
+  try {
+    const p = JSON.parse(a.payload || "{}");
+    if (p && typeof p === "object" && !Array.isArray(p)) meta = p;
+  } catch {
+    meta = {};
+  }
+  const objectId = a.object_id || meta.objectId || "";
+  const alertId = a.alert_id ?? meta.alert_id ?? null;
+  return {
+    ...meta,
+    archive_id: a.id,
+    objectId,
+    candid: a.candid || meta.candid || "",
+    pred: a.pred || meta.pred || "",
+    pred_original: meta.pred_original || meta.pred || a.pred || "",
+    label_corrected: !!meta.label_corrected_at,
+    label_corrected_by: meta.label_corrected_by || "",
+    label_corrected_at: meta.label_corrected_at || "",
+    score: a.score !== null && a.score !== undefined ? a.score : meta.score ?? null,
+    source: a.source || "manual",
+    known_kind: a.known_kind || "",
+    known_name: a.known_name || "",
+    known_type: a.known_type || "",
+    separation_arcsec: a.separation_arcsec ?? null,
+    reason: a.reason || "",
+    scan_id: a.scan_id ?? null,
+    alert_id: alertId,
+    created_at: a.created_at || "",
+    updated_at: a.updated_at || "",
+    image_url: a.has_image ? `/api/fink/archive/${a.id}/image` : meta.image_url || "",
+    page_url: alertId ? finkCandidatePath(objectId, alertId) : "",
+  };
+}
+
+async function finkAlertImagePng(env, id) {
+  try {
+    const row = await env.DB.prepare("SELECT image_png FROM fink_alerts WHERE id = ?").bind(Number(id)).first();
+    return row && row.image_png ? row.image_png : "";
+  } catch {
+    return "";
+  }
+}
+
+function finkKnownInfoFromMeta(meta) {
+  const tc = meta && meta.tns_check && typeof meta.tns_check === "object" ? meta.tns_check : null;
+  const tm = tc && tc.manual && typeof tc.manual === "object" ? tc.manual : null;
+  const tnsKnown = !!(tc && (tc.known || (tm && tm.known)));
+  if (tnsKnown) {
+    const matches = tm && Array.isArray(tm.matches) ? tm.matches : [];
+    const hit = matches.find((m) => m && (m.in_radius || (Array.isArray(m.matched_by) && m.matched_by.includes("internal_name")))) || matches[0] || null;
+    const name = (hit && hit.objname) || tc.matched_name || tc.nearest_name || "";
+    const type = (hit && hit.object_type) || tc.matched_type || tc.nearest_type || "";
+    const sep = hit && hit.separation_arcsec !== undefined && hit.separation_arcsec !== null ? hit.separation_arcsec : tc.separation_arcsec;
+    return { kind: "TNS", name: cleanStr(name, 120), type: cleanStr(type, 120), separation_arcsec: finkNumOrNull(sep), reason: "manual_tns_known" };
+  }
+  const gc = meta && meta.gaia_check && typeof meta.gaia_check === "object" ? meta.gaia_check : null;
+  const gm = gc && gc.manual && typeof gc.manual === "object" ? gc.manual : null;
+  const gaiaVariable = !!(gc && (gc.variable || (gm && gm.variable)));
+  if (gaiaVariable) {
+    const matches = gc && Array.isArray(gc.matches) ? gc.matches : [];
+    const vm = matches.filter((m) => m && (m.variability_type || m.phot_variable_flag === "VARIABLE" || m.name || m.source_id));
+    const hit = vm[0] || null;
+    const name = (hit && (hit.name || hit.source_id)) || gc.nearest_source_id || "";
+    const type = (hit && (hit.variability_type || hit.phot_variable_best_class)) || gc.nearest_best_class || "";
+    const sep = hit && hit.separation_arcsec !== undefined && hit.separation_arcsec !== null ? hit.separation_arcsec : gc.nearest_separation_arcsec;
+    const isVsx = !!(gc.is_vsx || /vsx/i.test(gc.catalog || ""));
+    return { kind: isVsx ? "VSX" : "Gaia", name: cleanStr(name, 120), type: cleanStr(type, 120), separation_arcsec: finkNumOrNull(sep), reason: isVsx ? "manual_vsx_known" : "manual_gaia_known" };
+  }
+  return { kind: "manual", name: "", type: "", separation_arcsec: null, reason: "manual_add" };
+}
+
+async function saveFinkArchive(env, rec, opts = {}) {
+  const objectId = cleanStr(rec && (rec.objectId || rec.object_id), 80);
+  if (!objectId) return { saved: false, error: "missing_object_id" };
+  const now = opts.now || new Date().toISOString();
+  const payloadObj = { ...rec };
+  delete payloadObj.image_png_base64;
+  const payload = JSON.stringify(payloadObj);
+  const imagePng = typeof opts.imagePng === "string" ? opts.imagePng : "";
+  const stmt = env.DB.prepare(
+    `INSERT INTO fink_archive
+       (object_id, candid, pred, score, source, known_kind, known_name, known_type, separation_arcsec, reason, scan_id, alert_id, payload, image_png, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(object_id) DO UPDATE SET
+       candid = excluded.candid,
+       pred = excluded.pred,
+       score = COALESCE(excluded.score, fink_archive.score),
+       source = CASE WHEN fink_archive.source = 'manual' AND excluded.source != 'manual' THEN 'manual' ELSE excluded.source END,
+       known_kind = CASE WHEN excluded.known_kind != '' THEN excluded.known_kind ELSE fink_archive.known_kind END,
+       known_name = CASE WHEN excluded.known_name != '' THEN excluded.known_name ELSE fink_archive.known_name END,
+       known_type = CASE WHEN excluded.known_type != '' THEN excluded.known_type ELSE fink_archive.known_type END,
+       separation_arcsec = COALESCE(excluded.separation_arcsec, fink_archive.separation_arcsec),
+       reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE fink_archive.reason END,
+       scan_id = COALESCE(excluded.scan_id, fink_archive.scan_id),
+       alert_id = COALESCE(excluded.alert_id, fink_archive.alert_id),
+       payload = CASE WHEN excluded.payload != '{}' THEN excluded.payload ELSE fink_archive.payload END,
+       image_png = CASE WHEN excluded.image_png != '' THEN excluded.image_png ELSE fink_archive.image_png END,
+       updated_at = excluded.updated_at`
+  ).bind(
+    objectId,
+    cleanStr(rec.candid || "", 80),
+    cleanStr(opts.pred || rec.pred || "", 20),
+    finkNumOrNull(rec.score ?? opts.score),
+    cleanStr(opts.source || "manual", 20),
+    cleanStr(opts.knownKind || "", 20),
+    cleanStr(opts.knownName || "", 120),
+    cleanStr(opts.knownType || "", 120),
+    finkNumOrNull(opts.separationArcsec),
+    cleanStr(opts.reason || "", 80),
+    opts.scanId !== undefined && opts.scanId !== null ? Number(opts.scanId) : null,
+    opts.alertId !== undefined && opts.alertId !== null ? Number(opts.alertId) : null,
+    payload,
+    imagePng,
+    opts.createdBy !== undefined && opts.createdBy !== null ? Number(opts.createdBy) : null,
+    now,
+    now
+  );
+  try {
+    await stmt.run();
+  } catch (e) {
+    return { saved: false, error: e && e.message ? e.message : String(e) };
+  }
+  try {
+    const row = await env.DB.prepare("SELECT id FROM fink_archive WHERE object_id = ?").bind(objectId).first();
+    return { saved: true, id: row ? row.id : null };
+  } catch {
+    return { saved: true, id: null };
+  }
+}
+
+async function syncFinkArchiveLabel(env, alertId, pred, meta) {
+  try {
+    const row = await env.DB.prepare("SELECT id, payload FROM fink_archive WHERE alert_id = ?").bind(Number(alertId)).first();
+    if (!row) return;
+    let am = {};
+    try { am = JSON.parse(row.payload || "{}"); } catch { am = {}; }
+    am.pred = pred;
+    am.pred_original = meta.pred_original || am.pred_original || pred;
+    if (meta.label_corrected_at) {
+      am.label_corrected_at = meta.label_corrected_at;
+      am.label_corrected_by = meta.label_corrected_by || "";
+    } else {
+      delete am.label_corrected_at;
+      delete am.label_corrected_by;
+    }
+    am.label_history = Array.isArray(meta.label_history) ? meta.label_history : [];
+    await env.DB.prepare("UPDATE fink_archive SET pred = ?, payload = ?, updated_at = ? WHERE id = ?")
+      .bind(pred, JSON.stringify(am), new Date().toISOString(), row.id)
+      .run();
+  } catch (e) {
+    console.error("syncFinkArchiveLabel failed:", e && e.message ? e.message : e);
+  }
 }
 
 async function finkScanShape(env, row, alertRows = null) {
@@ -3231,6 +3411,7 @@ async function finkScanShape(env, row, alertRows = null) {
     id: row.id,
     requested_by: row.requested_by,
     status: row.status,
+    trigger_kind: row.trigger_kind || "manual",
     topic: row.topic || "",
     summary,
     results,
@@ -4031,7 +4212,91 @@ async function candidateDetailShape(env, row, metaOverride = null) {
       }));
     } catch {}
   }
-  return { candidate: shaped, scan, related };
+  let archive = null;
+  try {
+    const ar = await env.DB.prepare(
+      "SELECT id, source, known_kind, known_name, known_type, separation_arcsec, created_at, updated_at FROM fink_archive WHERE object_id = ?"
+    ).bind(shaped.objectId || row.object_id || "").first();
+    if (ar) archive = { ...ar };
+  } catch {}
+  return { candidate: shaped, scan, related, archive };
+}
+
+
+function parseFinkResultAlert(a, summary, scan) {
+  if (!a || typeof a !== "object") return null;
+  const pred = cleanStr(a.pred, 20);
+  if (!FINK_ALLOWED_PRED.includes(pred)) return null;
+  const probs = {};
+  const pRaw = a.probabilities && typeof a.probabilities === "object" ? a.probabilities : {};
+  for (const k of ["bogus", "SN", "variable", "TDE"]) {
+    const v = Number(pRaw[k]);
+    if (Number.isFinite(v)) probs[k] = Math.round(v * 10000) / 10000;
+  }
+  const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : {};
+  const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : {};
+  const rec = {
+    objectId: cleanStr(a.objectId, 80),
+    candid: cleanStr(a.candid, 80),
+    ra: finkNumOrNull(a.ra),
+    dec: finkNumOrNull(a.dec),
+    jd: finkNumOrNull(a.jd),
+    magpsf: finkNumOrNull(a.magpsf),
+    sigmapsf: finkNumOrNull(a.sigmapsf),
+    distnr: finkNumOrNull(a.distnr),
+    fink_classification: cleanStr(a.fink_classification, 80),
+    topic: cleanStr(a.topic || summary.topic || (scan && scan.topic) || "", 120),
+    pred,
+    pred_index: Number.isInteger(a.pred_index) ? a.pred_index : null,
+    probabilities: probs,
+    score: finkNumOrNull(a.score),
+    fink_url: cleanStr(a.fink_url, 300),
+    tns_check: {
+      known: tc.known === true || !!(tc.manual && tc.manual.known),
+      matched_name: cleanStr(tc.matched_name, 80),
+      matched_type: cleanStr(tc.matched_type, 80),
+      reason: cleanStr(tc.reason, 40),
+      nearest_name: cleanStr(tc.nearest_name, 80),
+      nearest_type: cleanStr(tc.nearest_type, 80),
+      separation_arcsec: finkNumOrNull(tc.separation_arcsec),
+      radius_arcsec: finkNumOrNull(tc.radius_arcsec) ?? summary.tns_radius_arcsec,
+      csv_date: cleanStr(tc.csv_date || summary.tns_csv_date, 60),
+    },
+    gaia_check: {
+      checked: gc.checked === true,
+      variable: gc.variable === true,
+      catalog: cleanStr(gc.catalog || summary.gaia_catalog || "AAVSO VSX (HEASARC aavsovsx VO cone search)", 120),
+      is_vsx: gc.is_vsx === true || /vsx/i.test(cleanStr(gc.catalog || summary.gaia_catalog || "", 120)),
+      radius_arcsec: finkNumOrNull(gc.radius_arcsec) ?? summary.gaia_radius_arcsec,
+      n_sources: Number(gc.n_sources) || 0,
+      nearest_source_id: cleanStr(gc.nearest_source_id || gc.name, 120),
+      nearest_flag: cleanStr(gc.nearest_flag, 40),
+      nearest_best_class: cleanStr(gc.nearest_best_class || gc.variability_type, 80),
+      nearest_gmag: finkNumOrNull(gc.nearest_gmag ?? gc.max_mag),
+      nearest_separation_arcsec: finkNumOrNull(gc.nearest_separation_arcsec),
+      nearest_period: finkNumOrNull(gc.nearest_period ?? gc.period),
+      possible_count: Number(gc.possible_count) || 0,
+    },
+    fink_candidate: finkScalarMap(a.fink_candidate, 140),
+    prv_candidates: finkPrvList(a.prv_candidates),
+    alert_meta: finkScalarMap(a.alert_meta, 12),
+  };
+  const kc = a.known_check && typeof a.known_check === "object" ? a.known_check : null;
+  if (kc) {
+    rec.known_check = {
+      kind: cleanStr(kc.kind, 20),
+      name: cleanStr(kc.name, 120),
+      type: cleanStr(kc.type, 120),
+      separation_arcsec: finkNumOrNull(kc.separation_arcsec),
+      reason: cleanStr(kc.reason, 80),
+    };
+  }
+  let img = "";
+  const rawImg = typeof a.image_png_base64 === "string" ? a.image_png_base64.trim() : "";
+  if (rawImg && rawImg.length <= 500000 && /^[A-Za-z0-9+/=\r\n]+$/.test(rawImg)) {
+    img = rawImg.replace(/\s+/g, "");
+  }
+  return { rec, img };
 }
 
 async function handleFinkInternal(request, env, url) {
@@ -4183,68 +4448,10 @@ async function handleFinkInternal(request, env, url) {
     const alerts = [];
     const alertImages = [];
     for (const a of rawAlerts.slice(0, 300)) {
-      if (!a || typeof a !== "object") continue;
-      const pred = cleanStr(a.pred, 20);
-      if (!FINK_ALLOWED_PRED.includes(pred)) continue;
-      const probs = {};
-      const pRaw = a.probabilities && typeof a.probabilities === "object" ? a.probabilities : {};
-      for (const k of ["bogus", "SN", "variable", "TDE"]) {
-        const v = Number(pRaw[k]);
-        if (Number.isFinite(v)) probs[k] = Math.round(v * 10000) / 10000;
-      }
-      const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : null);
-      const tc = a.tns_check && typeof a.tns_check === "object" ? a.tns_check : {};
-      const gc = a.gaia_check && typeof a.gaia_check === "object" ? a.gaia_check : {};
-      const rec = {
-        objectId: cleanStr(a.objectId, 80),
-        candid: cleanStr(a.candid, 80),
-        ra: num(a.ra),
-        dec: num(a.dec),
-        jd: num(a.jd),
-        magpsf: num(a.magpsf),
-        sigmapsf: num(a.sigmapsf),
-        distnr: num(a.distnr),
-        fink_classification: cleanStr(a.fink_classification, 80),
-        topic: cleanStr(a.topic || summary.topic || scan.topic, 120),
-        pred,
-        pred_index: Number.isInteger(a.pred_index) ? a.pred_index : null,
-        probabilities: probs,
-        score: num(a.score),
-        fink_url: cleanStr(a.fink_url, 300),
-        tns_check: {
-          known: false,
-          nearest_name: cleanStr(tc.nearest_name, 80),
-          nearest_type: cleanStr(tc.nearest_type, 80),
-          separation_arcsec: numOrNull(tc.separation_arcsec),
-          radius_arcsec: numOrNull(tc.radius_arcsec) ?? summary.tns_radius_arcsec,
-          csv_date: cleanStr(tc.csv_date || summary.tns_csv_date, 60),
-        },
-        gaia_check: {
-          checked: gc.checked === true,
-          variable: false,
-          catalog: cleanStr(gc.catalog || summary.gaia_catalog || "AAVSO VSX (HEASARC aavsovsx VO cone search)", 120),
-          is_vsx: gc.is_vsx === true || /vsx/i.test(cleanStr(gc.catalog || summary.gaia_catalog || "", 120)),
-          radius_arcsec: numOrNull(gc.radius_arcsec) ?? summary.gaia_radius_arcsec,
-          n_sources: Number(gc.n_sources) || 0,
-          nearest_source_id: cleanStr(gc.nearest_source_id || gc.name, 120),
-          nearest_flag: cleanStr(gc.nearest_flag, 40),
-          nearest_best_class: cleanStr(gc.nearest_best_class || gc.variability_type, 80),
-          nearest_gmag: numOrNull(gc.nearest_gmag ?? gc.max_mag),
-          nearest_separation_arcsec: numOrNull(gc.nearest_separation_arcsec),
-          nearest_period: numOrNull(gc.nearest_period ?? gc.period),
-          possible_count: Number(gc.possible_count) || 0,
-        },
-        fink_candidate: finkScalarMap(a.fink_candidate, 140),
-        prv_candidates: finkPrvList(a.prv_candidates),
-        alert_meta: finkScalarMap(a.alert_meta, 12),
-      };
-      let img = "";
-      const rawImg = typeof a.image_png_base64 === "string" ? a.image_png_base64.trim() : "";
-      if (rawImg && rawImg.length <= 500000 && /^[A-Za-z0-9+/=\r\n]+$/.test(rawImg)) {
-        img = rawImg.replace(/\s+/g, "");
-      }
-      alerts.push(rec);
-      alertImages.push(img);
+      const parsed = parseFinkResultAlert(a, summary, scan);
+      if (!parsed) continue;
+      alerts.push(parsed.rec);
+      alertImages.push(parsed.img);
     }
     summary.returned = alerts.length;
     summary.gaia_unknown = alerts.length;
@@ -4297,6 +4504,49 @@ async function handleFinkInternal(request, env, url) {
     for (let i = 0; i < stmts.length; i += 40) {
       await env.DB.batch(stmts.slice(i, i + 40));
     }
+    // 已知目标进入档案夹（TNS / VSX 自动核查命中，或后续手动核查命中）
+    const rawKnown = Array.isArray(body && body.known_alerts) ? body.known_alerts : [];
+    const knownAlerts = [];
+    const knownImages = [];
+    for (const a of rawKnown.slice(0, 300)) {
+      const parsed = parseFinkResultAlert(a, summary, scan);
+      if (!parsed) continue;
+      knownAlerts.push(parsed.rec);
+      knownImages.push(parsed.img);
+    }
+    let knownSaved = 0;
+    const seenKnown = new Set();
+    for (let i = 0; i < knownAlerts.length; i++) {
+      const rec = knownAlerts[i];
+      const oid = String(rec.objectId || "").toLowerCase();
+      if (!oid || seenKnown.has(oid)) continue;
+      seenKnown.add(oid);
+      const kc = rec.known_check && typeof rec.known_check === "object" ? rec.known_check : {};
+      const tns = rec.tns_check && typeof rec.tns_check === "object" ? rec.tns_check : {};
+      const gaia = rec.gaia_check && typeof rec.gaia_check === "object" ? rec.gaia_check : {};
+      const kind = cleanStr(kc.kind || (tns.known ? "TNS" : (gaia.variable ? "VSX" : "known")), 20);
+      const knownName = cleanStr(kc.name || (kind === "TNS" ? (tns.matched_name || tns.nearest_name) : (gaia.nearest_source_id || "")), 120);
+      const knownType = cleanStr(kc.type || (kind === "TNS" ? (tns.matched_type || tns.nearest_type) : (gaia.nearest_best_class || "")), 120);
+      const sep = kc.separation_arcsec !== undefined && kc.separation_arcsec !== null
+        ? kc.separation_arcsec
+        : (kind === "TNS" ? tns.separation_arcsec : gaia.nearest_separation_arcsec);
+      const savedKnown = await saveFinkArchive(env, rec, {
+        source: "auto",
+        knownKind: kind === "known" ? "manual" : kind,
+        knownName,
+        knownType,
+        separationArcsec: sep,
+        reason: cleanStr(kc.reason || "auto_known", 80),
+        scanId: id,
+        alertId: null,
+        imagePng: knownImages[i] || "",
+        now: nowIso,
+      });
+      if (savedKnown.saved) knownSaved += 1;
+      else console.error("saveFinkArchive failed:", seenKnown.size - 1, rec.objectId, savedKnown.error);
+    }
+    summary.known_returned = knownAlerts.length;
+    summary.known_saved = knownSaved;
     await env.DB.prepare(
       `UPDATE fink_scans
           SET status = 'done', summary = ?, results = ?, error = '', finished_at = ?
@@ -4309,6 +4559,8 @@ async function handleFinkInternal(request, env, url) {
       saved: newAlerts.length,
       duplicates_skipped: duplicatesSkipped,
       images: newImages.filter(Boolean).length,
+      archive_saved: knownSaved,
+      known_returned: knownAlerts.length,
       status: "done",
       id,
     });
@@ -4424,6 +4676,28 @@ async function handleFinkInternal(request, env, url) {
     await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
       .bind(JSON.stringify(prev), id)
       .run();
+    if (outGaia.variable) {
+      const info = finkKnownInfoFromMeta(prev);
+      await saveFinkArchive(env, {
+        ...prev,
+        objectId: prev.objectId || alert.object_id,
+        candid: alert.candid || prev.candid || "",
+        pred: alert.pred || prev.pred || "",
+        score: alert.score ?? prev.score,
+      }, {
+        source: "manual-known",
+        knownKind: info.kind,
+        knownName: info.name,
+        knownType: info.type,
+        separationArcsec: info.separation_arcsec,
+        reason: info.reason,
+        scanId: alert.scan_id,
+        alertId: id,
+        imagePng: await finkAlertImagePng(env, id),
+        now,
+      });
+      await syncFinkArchiveLabel(env, id, alert.pred || prev.pred || "", prev);
+    }
     const detail = await candidateDetailShape(env, alert, prev);
     return json({ ok: true, saved: true, alert_id: id, gaia_check: outGaia, candidate: detail.candidate });
   }
@@ -4675,6 +4949,95 @@ async function handleFinkInternal(request, env, url) {
   return bad("接口不存在", 404, "not_found");
 }
 
+async function startFinkScan(env, userId, triggerKind = "manual") {
+  const cfg = finkConfig(env);
+  if (!cfg) return { ok: false, status: 503, error: "fink_not_configured", message: "Fink 凭据尚未配置（用户名 / 组名 / 流地址）" };
+  const active = await env.DB.prepare(
+    "SELECT id FROM fink_scans WHERE status IN ('queued', 'processing') ORDER BY id DESC LIMIT 1"
+  ).first();
+  if (active) {
+    return { ok: false, status: 409, error: "fink_busy", message: `已有 Fink 查验任务 #${active.id} 正在进行，请等待完成` };
+  }
+  const kind = triggerKind === "auto" ? "auto" : "manual";
+  const now = new Date().toISOString();
+  const ins = await env.DB.prepare(
+    "INSERT INTO fink_scans (requested_by, status, topic, trigger_kind, created_at) VALUES (?, 'queued', ?, ?, ?)"
+  )
+    .bind(userId, cfg.topic, kind, now)
+    .run();
+  const id = ins.meta.last_row_id;
+  const trig = await triggerFinkWorkflow(env, id, cfg);
+  if (!trig.ok) {
+    await env.DB.prepare(
+      "UPDATE fink_scans SET status = 'failed', error = ?, finished_at = ? WHERE id = ?"
+    )
+      .bind(`启动 Fink 查验失败：${trig.error}`.slice(0, 600), new Date().toISOString(), id)
+      .run();
+    const row = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+    return {
+      ok: false,
+      status: 502,
+      error: "fink_trigger_failed",
+      message: `启动 Fink 查验失败：${trig.error}`,
+      scan: await finkScanShape(env, row),
+    };
+  }
+  const row = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
+  return {
+    ok: true,
+    scan: await finkScanShape(env, row),
+    message: kind === "auto" ? "已自动启动每日 Fink 查验，正在拉取候选警报流" : "已启动 Fink 查验，正在拉取候选警报流",
+  };
+}
+
+function pacificDateHour(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  return { date: `${map.year}-${map.month}-${map.day}`, hour: Number(map.hour) };
+}
+
+async function maybeAutoFinkScan(env) {
+  const auto = finkAutoConfig(env);
+  if (!auto.enabled) return { skipped: "disabled" };
+  const cfg = finkConfig(env);
+  if (!cfg) return { skipped: "fink_not_configured" };
+  const now = new Date();
+  const pt = pacificDateHour(now);
+  if (pt.hour !== auto.hourPt) return { skipped: "not_hour", pt_hour: pt.hour };
+  try {
+    const last = await env.DB.prepare(
+      "SELECT id, created_at FROM fink_scans WHERE trigger_kind = 'auto' ORDER BY id DESC LIMIT 1"
+    ).first();
+    if (last) {
+      const lastPt = pacificDateHour(new Date(last.created_at));
+      if (lastPt.date === pt.date) return { skipped: "already_ran_today", scan_id: last.id };
+    }
+  } catch {}
+  let sys = null;
+  try {
+    sys = await env.DB.prepare("SELECT id FROM users WHERE role = 'system' ORDER BY id ASC LIMIT 1").first();
+  } catch {}
+  if (!sys) {
+    console.error("auto Fink scan skipped: no system user");
+    return { skipped: "no_system_user" };
+  }
+  const res = await startFinkScan(env, sys.id, "auto");
+  if (!res.ok) {
+    console.error("auto Fink scan failed:", res.message || res.error);
+    return { ok: false, error: res.error, message: res.message };
+  }
+  console.log(`auto Fink scan #${res.scan.id} triggered for PT ${pt.date} ${String(auto.hourPt).padStart(2, "0")}:00`);
+  return { ok: true, scan_id: res.scan.id, date: pt.date };
+}
+
 async function handleFink(request, env, user, path) {
   if (!user || user.role !== "system") {
     return bad("仅超级管理员可以使用 Fink 超新星查验", 403, "forbidden");
@@ -4690,6 +5053,30 @@ async function handleFink(request, env, user, path) {
     let bytes;
     try {
       const raw = atob(alert.image_png);
+      bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    } catch {
+      return bad("三视图数据损坏", 500, "bad_image");
+    }
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "content-type": "image/png",
+        "cache-control": "private, max-age=3600",
+      },
+    });
+  }
+
+  const archImgMatch = path.match(/^\/api\/fink\/archive\/(\d+)\/image$/);
+  if (archImgMatch) {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    const row = await env.DB.prepare("SELECT image_png FROM fink_archive WHERE id = ?")
+      .bind(Number(archImgMatch[1]))
+      .first();
+    if (!row || !row.image_png) return bad("三视图不存在", 404, "not_found");
+    let bytes;
+    try {
+      const raw = atob(row.image_png);
       bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
     } catch {
@@ -4769,6 +5156,29 @@ async function handleFink(request, env, user, path) {
       await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
         .bind(JSON.stringify(meta), id)
         .run();
+      if (tnsCheck.known) {
+        const info = finkKnownInfoFromMeta(meta);
+        await saveFinkArchive(env, {
+          ...meta,
+          objectId: meta.objectId || alert.object_id,
+          candid: alert.candid || meta.candid || "",
+          pred: alert.pred || meta.pred || "",
+          score: alert.score ?? meta.score,
+        }, {
+          source: "manual-known",
+          knownKind: info.kind,
+          knownName: info.name,
+          knownType: info.type,
+          separationArcsec: info.separation_arcsec,
+          reason: info.reason,
+          scanId: alert.scan_id,
+          alertId: id,
+          imagePng: await finkAlertImagePng(env, id),
+          createdBy: user.id,
+          now,
+        });
+        await syncFinkArchiveLabel(env, id, alert.pred || meta.pred || "", meta);
+      }
       const detail = await candidateDetailShape(env, alert, meta);
       return json({ ok: true, saved: true, alert_id: id, tns_check: tnsCheck, candidate: detail.candidate });
     } catch (e) {
@@ -5045,6 +5455,116 @@ async function handleFink(request, env, user, path) {
     return json({ ok: true, alert_id: id, status: "false_positive", triaged_at: now });
   }
 
+  const labelMatch = path.match(/^\/api\/fink\/alerts\/(\d+)\/label$/);
+  if (labelMatch) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(labelMatch[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const pred = cleanStr(body.pred, 20);
+    if (!FINK_ALLOWED_PRED.includes(pred)) {
+      return bad("标签只能更正为 SN / variable / TDE", 400, "bad_label");
+    }
+    const meta = finkPayload(alert);
+    const current = cleanStr(alert.pred || meta.pred, 20);
+    if (pred === current) return bad("标签未发生变化", 400, "label_unchanged");
+    const original = cleanStr(meta.pred_original || current, 20);
+    const now = new Date().toISOString();
+    const by = cleanStr(user.username || user.display_name || user.id, 60);
+    const history = Array.isArray(meta.label_history) ? meta.label_history.slice(-19) : [];
+    history.push({ from: current, to: pred, at: now, by });
+    meta.pred_original = original;
+    meta.label_history = history;
+    if (pred === original) {
+      delete meta.label_corrected_at;
+      delete meta.label_corrected_by;
+    } else {
+      meta.label_corrected_at = now;
+      meta.label_corrected_by = by;
+    }
+    meta.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET pred = ?, payload = ? WHERE id = ?")
+      .bind(pred, JSON.stringify(meta), id)
+      .run();
+    await syncFinkArchiveLabel(env, id, pred, meta);
+    const updated = await finkAlertById(env, id);
+    const detail = await candidateDetailShape(env, updated, meta);
+    return json({
+      ok: true,
+      alert_id: id,
+      pred,
+      pred_original: original,
+      label_corrected: pred !== original,
+      message: pred === original ? "已恢复原始 ASTER 标签" : "候选标签已更正",
+      candidate: detail.candidate,
+    });
+  }
+
+  if (path === "/api/fink/archive") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    let alert = null;
+    if (body.alert_id) {
+      alert = await finkAlertById(env, Number(body.alert_id));
+    } else if (body.object_id) {
+      alert = await env.DB.prepare(
+        `SELECT id, scan_id, object_id, candid, pred, score, payload, status, triaged_at, created_at,
+                (image_png IS NOT NULL AND image_png != '') AS has_image
+           FROM fink_alerts WHERE LOWER(object_id) = LOWER(?) ORDER BY created_at DESC, id DESC LIMIT 1`
+      ).bind(cleanStr(body.object_id, 80)).first();
+    }
+    if (!alert) return bad("未找到要加入档案夹的候选", 404, "not_found");
+    const existing = await env.DB.prepare("SELECT id FROM fink_archive WHERE object_id = ?")
+      .bind(alert.object_id)
+      .first();
+    if (existing) {
+      return json({ ok: true, already: true, archive_id: existing.id, message: "该目标已在档案夹中" });
+    }
+    const meta = finkPayload(alert);
+    const info = finkKnownInfoFromMeta(meta);
+    const now = new Date().toISOString();
+    const saved = await saveFinkArchive(env, {
+      ...meta,
+      objectId: meta.objectId || alert.object_id,
+      candid: alert.candid || meta.candid || "",
+      pred: alert.pred || meta.pred || "",
+      score: alert.score ?? meta.score,
+    }, {
+      source: "manual",
+      knownKind: info.kind === "manual" ? "manual" : info.kind,
+      knownName: info.name,
+      knownType: info.type,
+      separationArcsec: info.separation_arcsec,
+      reason: "manual_add",
+      scanId: alert.scan_id,
+      alertId: alert.id,
+      imagePng: await finkAlertImagePng(env, alert.id),
+      createdBy: user.id,
+      now,
+    });
+    if (!saved.saved) return bad(`加入档案夹失败${saved.error ? `：${saved.error}` : ""}`, 500, "archive_failed");
+    return json({ ok: true, saved: true, archive_id: saved.id, message: "已加入档案夹" });
+  }
+
+  if (path === "/api/fink/archive/delete") {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const ids = (Array.isArray(body.ids) ? body.ids : [])
+      .map((x) => Number(x))
+      .filter((x) => Number.isInteger(x) && x > 0)
+      .slice(0, 500);
+    if (!ids.length) return bad("请选择要删除的档案夹目标", 400, "bad_ids");
+    const placeholders = ids.map(() => "?").join(",");
+    const res = await env.DB.prepare(`DELETE FROM fink_archive WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .run();
+    return json({ ok: true, deleted: (res.meta && res.meta.changes) || 0, ids });
+  }
+
   if (path === "/api/fink/scans") {
     if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
     const { results: scanRows } = await env.DB.prepare(
@@ -5089,38 +5609,40 @@ async function handleFink(request, env, user, path) {
     } catch {
       inbox = [];
     }
-    return json({ ok: true, scans, inbox, inbox_count: inbox.length });
+    let archive = [];
+    try {
+      const ar = await env.DB.prepare(
+        `SELECT id, object_id, candid, pred, score, source, known_kind, known_name, known_type,
+                separation_arcsec, reason, scan_id, alert_id, payload, created_by, created_at, updated_at,
+                (image_png IS NOT NULL AND image_png != '') AS has_image
+           FROM fink_archive
+          ORDER BY updated_at DESC, id DESC
+          LIMIT 300`
+      ).all();
+      archive = (ar.results || []).map(shapeFinkArchiveRow);
+    } catch {
+      archive = [];
+    }
+    return json({
+      ok: true,
+      scans,
+      inbox,
+      inbox_count: inbox.length,
+      archive,
+      archive_count: archive.length,
+      auto: finkAutoInfo(env),
+    });
   }
 
   if (path === "/api/fink/check") {
     if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
-    const cfg = finkConfig(env);
-    if (!cfg) return bad("Fink 凭据尚未配置（用户名 / 组名 / 流地址）", 503, "fink_not_configured");
-    const active = await env.DB.prepare(
-      "SELECT id FROM fink_scans WHERE status IN ('queued', 'processing') ORDER BY id DESC LIMIT 1"
-    ).first();
-    if (active) {
-      return bad(`已有 Fink 查验任务 #${active.id} 正在进行，请等待完成`, 409, "fink_busy");
+    const res = await startFinkScan(env, user.id, "manual");
+    if (!res.ok) {
+      const payload = { ok: false, error: res.error, message: res.message };
+      if (res.scan) payload.scan = res.scan;
+      return json(payload, res.status || 500);
     }
-    const now = new Date().toISOString();
-    const ins = await env.DB.prepare(
-      "INSERT INTO fink_scans (requested_by, status, topic, created_at) VALUES (?, 'queued', ?, ?)"
-    )
-      .bind(user.id, cfg.topic, now)
-      .run();
-    const id = ins.meta.last_row_id;
-    const trig = await triggerFinkWorkflow(env, id, cfg);
-    if (!trig.ok) {
-      await env.DB.prepare(
-        "UPDATE fink_scans SET status = 'failed', error = ?, finished_at = ? WHERE id = ?"
-      )
-        .bind(`启动 Fink 查验失败：${trig.error}`.slice(0, 600), new Date().toISOString(), id)
-        .run();
-      const row = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
-      return json({ ok: false, error: "fink_trigger_failed", message: `启动 Fink 查验失败：${trig.error}`, scan: await finkScanShape(env, row) }, 502);
-    }
-    const row = await env.DB.prepare("SELECT * FROM fink_scans WHERE id = ?").bind(id).first();
-    return json({ ok: true, scan: await finkScanShape(env, row), message: "已启动 Fink 查验，正在拉取候选警报流" }, 201);
+    return json({ ok: true, scan: res.scan, message: res.message }, 201);
   }
 
   return bad("接口不存在", 404, "not_found");
@@ -5281,6 +5803,11 @@ export default {
     ctx.waitUntil(
       cleanupExpiredUploads(env).catch((err) =>
         console.error("scheduled cleanup error:", err && err.stack ? err.stack : err)
+      )
+    );
+    ctx.waitUntil(
+      maybeAutoFinkScan(env).catch((err) =>
+        console.error("scheduled auto Fink scan error:", err && err.stack ? err.stack : err)
       )
     );
   },

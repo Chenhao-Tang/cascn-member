@@ -13,7 +13,9 @@
     "FINK_REF": "main",
     "FINK_TOPIC": "fink_sn_candidates_ztf",
     "FINK_DURATION_SEC": "120",
-    "FINK_MAX_ALERTS": "100"
+    "FINK_MAX_ALERTS": "100",
+    "FINK_AUTO_ENABLED": "1",
+    "FINK_AUTO_HOUR_PT": "5"
   },
   "assets": {
     "directory": "./public",

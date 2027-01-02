@@ -709,9 +709,11 @@ def main():
         "gaia_lookup_errors": 0,
         "render_errors": 0,
         "returned": 0,
+        "known_returned": 0,
         "truncated": False,
     }
     results = []
+    known_results = []
     tns_unknown_count = 0
     model_candidates = []
     seen_keys = set()
@@ -795,9 +797,42 @@ def main():
                     summary["tns_excluded"] += 1
                     if rec["pred"] in summary["tns_excluded_classes"]:
                         summary["tns_excluded_classes"][rec["pred"]] += 1
+                    matched_name = match.get("matched_name") or match.get("nearest_name") or ""
+                    matched_type = match.get("matched_type") or match.get("nearest_type") or ""
+                    rec["tns_check"] = {
+                        "known": True,
+                        "matched_name": matched_name,
+                        "matched_type": matched_type,
+                        "reason": match.get("reason") or "",
+                        "nearest_name": match.get("nearest_name") or matched_name,
+                        "nearest_type": match.get("nearest_type") or matched_type,
+                        "separation_arcsec": match.get("separation_arcsec"),
+                        "radius_arcsec": args.tns_radius_arcsec,
+                        "csv_date": catalog["csv_date"],
+                    }
+                    rec["known_check"] = {
+                        "kind": "TNS",
+                        "name": matched_name,
+                        "type": matched_type,
+                        "separation_arcsec": match.get("separation_arcsec"),
+                        "reason": match.get("reason") or "tns_known",
+                    }
+                    try:
+                        rec["image_png_base64"] = render_triplet_png(
+                            images, rec.get("objectId", ""), rec.get("pred", "")
+                        )
+                    except Exception as exc:
+                        summary["render_errors"] += 1
+                        rec["image_png_base64"] = ""
+                        print(
+                            f"[fink-vet] triplet render failed for known {rec.get('objectId')}: "
+                            f"{type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
+                    known_results.append(rec)
                     print(
-                        f"[fink-vet] TNS known excluded {rec['objectId']} ({rec['pred']}) -> "
-                        f"{match.get('matched_name')} [{match.get('reason')}, "
+                        f"[fink-vet] TNS known archived {rec['objectId']} ({rec['pred']}) -> "
+                        f"{matched_name} [{match.get('reason')}, "
                         f"{match.get('separation_arcsec', '?')} arcsec]",
                         flush=True,
                     )
@@ -844,8 +879,43 @@ def main():
                         "max_mag": gbest.get("max_mag"),
                         "period": gbest.get("period"),
                     })
+                    rec["gaia_check"] = {
+                        "checked": True,
+                        "variable": True,
+                        "catalog": VSX_CATALOG,
+                        "is_vsx": True,
+                        "radius_arcsec": args.gaia_radius_arcsec,
+                        "n_sources": gmatch.get("n_sources", 0),
+                        "nearest_source_id": gbest.get("name", ""),
+                        "nearest_flag": "VSX",
+                        "nearest_best_class": gbest.get("variability_type", ""),
+                        "nearest_gmag": gbest.get("max_mag"),
+                        "nearest_separation_arcsec": gbest.get("separation_arcsec"),
+                        "nearest_period": gbest.get("period"),
+                        "possible_count": 0,
+                    }
+                    rec["known_check"] = {
+                        "kind": "VSX",
+                        "name": gbest.get("name") or "",
+                        "type": gbest.get("variability_type") or "",
+                        "separation_arcsec": gbest.get("separation_arcsec"),
+                        "reason": "vsx_known_variable",
+                    }
+                    try:
+                        rec["image_png_base64"] = render_triplet_png(
+                            images, rec.get("objectId", ""), rec.get("pred", "")
+                        )
+                    except Exception as exc:
+                        summary["render_errors"] += 1
+                        rec["image_png_base64"] = ""
+                        print(
+                            f"[fink-vet] triplet render failed for known {rec.get('objectId')}: "
+                            f"{type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
+                    known_results.append(rec)
                     print(
-                        f"[fink-vet] VSX known variable excluded {rec['objectId']} ({rec['pred']}) -> "
+                        f"[fink-vet] VSX known variable archived {rec['objectId']} ({rec['pred']}) -> "
                         f"VSX {gbest.get('name')} [type={gbest.get('variability_type') or '?'}, "
                         f"max={gbest.get('max_mag')}, {gbest.get('separation_arcsec')} arcsec]",
                         flush=True,
@@ -892,9 +962,10 @@ def main():
         summary["tns_unknown"] = tns_unknown_count
         summary["gaia_unknown"] = len(results)
         summary["returned"] = len(results)
+        summary["known_returned"] = len(known_results)
         summary["finished_at"] = now_iso()
         summary["elapsed_sec"] = round(time.time() - t0, 1)
-        payload = {"summary": summary, "alerts": results}
+        payload = {"summary": summary, "alerts": results, "known_alerts": known_results}
         if args.result_path:
             with open(args.result_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -903,7 +974,7 @@ def main():
             f"counts={summary['class_counts']} model_candidates={summary['model_candidates']} "
             f"tns_excluded={summary['tns_excluded']} tns_unknown={summary['tns_unknown']} "
             f"gaia_excluded={summary['gaia_excluded']} gaia_unknown={summary['gaia_unknown']} "
-            f"returned_unknown={summary['returned']} "
+            f"returned_unknown={summary['returned']} known_returned={summary['known_returned']} "
             f"render_errors={summary['render_errors']} decode_errors={summary['decode_errors']}",
             flush=True,
         )
