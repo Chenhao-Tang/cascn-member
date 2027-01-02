@@ -20,6 +20,7 @@
     <div class="topbar-right">
       <a class="ghost-link" href="https://cascn.us.ci">返回官网</a>
       <span id="user-chip" class="user-chip" hidden></span>
+      <button id="nav-toggle" class="btn btn-small nav-toggle" type="button" aria-controls="app-sidebar" aria-expanded="false" hidden>☰ 导航</button>
       <button id="logout-btn" class="btn btn-small" type="button" hidden>退出</button>
     </div>
   </header>
@@ -54,8 +55,18 @@
     </section>
 
     <section id="app-view" hidden>
-      <nav id="main-nav" class="main-nav" aria-label="成员中心导航"></nav>
-      <div id="view-root" class="view-root"></div>
+      <div class="app-shell">
+        <aside id="app-sidebar" class="app-sidebar" aria-label="成员中心侧边栏">
+          <div class="app-sidebar-inner">
+            <div class="app-sidebar-head">成员中心</div>
+            <nav id="main-nav" class="main-nav" aria-label="成员中心导航"></nav>
+          </div>
+        </aside>
+        <div class="app-main">
+          <div id="view-root" class="view-root"></div>
+        </div>
+      </div>
+      <div id="nav-backdrop" class="nav-backdrop" hidden></div>
     </section>
   </main>
 

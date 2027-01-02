@@ -176,6 +176,9 @@ function showAuth() {
   $("#auth-view").hidden = false;
   $("#user-chip").hidden = true;
   $("#logout-btn").hidden = true;
+  const navToggle = $("#nav-toggle");
+  if (navToggle) navToggle.hidden = true;
+  setNavDrawer(false);
 }
 
 function bindAuth() {
@@ -298,21 +301,68 @@ function renderUserChip() {
     ${u.title ? `<span class="badge badge-title">${esc(u.title)}</span>` : ""}`;
 }
 
+const NAV_GROUPS = [
+  { label: "观测与查验", ids: ["dashboard", "devices", "targets", "verify", "fink"] },
+  { label: "协作", ids: ["messages", "notices"] },
+  { label: "系统管理", ids: ["news", "accounts", "approvals", "settings"] },
+];
+
+function setNavDrawer(open) {
+  const isOpen = !!open;
+  document.body.classList.toggle("nav-open", isOpen);
+  const toggle = $("#nav-toggle");
+  if (toggle) toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  const backdrop = $("#nav-backdrop");
+  if (backdrop) backdrop.hidden = !isOpen;
+}
+
+function bindNavDrawer() {
+  const toggle = $("#nav-toggle");
+  const backdrop = $("#nav-backdrop");
+  if (toggle) toggle.addEventListener("click", () => setNavDrawer(!document.body.classList.contains("nav-open")));
+  if (backdrop) backdrop.addEventListener("click", () => setNavDrawer(false));
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && document.body.classList.contains("nav-open")) setNavDrawer(false);
+  });
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 900 && document.body.classList.contains("nav-open")) setNavDrawer(false);
+  });
+}
+
 function buildNav() {
   const nav = $("#main-nav");
-  nav.innerHTML = NAV_ITEMS.filter((n) => !n.visible || n.visible())
-    .map((n) => {
+  const visibleItems = NAV_ITEMS.filter((n) => !n.visible || n.visible());
+  const used = new Set();
+  const chunks = [];
+  for (const group of NAV_GROUPS) {
+    const items = group.ids.map((id) => visibleItems.find((n) => n.id === id)).filter(Boolean);
+    if (!items.length) continue;
+    chunks.push(`<div class="main-nav-group-title">${esc(group.label)}</div>`);
+    for (const n of items) {
+      used.add(n.id);
       const active = n.id === state.view || (state.view === "finkCandidate" && n.id === "fink");
-      return `<button type="button" data-view="${n.id}" class="${active ? "active" : ""}">${esc(n.label)}</button>`;
-    })
-    .join("");
-  $$("button", nav).forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+      chunks.push(`<button type="button" data-view="${n.id}" class="${active ? "active" : ""}"${active ? ' aria-current="page"' : ""}>${esc(n.label)}</button>`);
+    }
+  }
+  for (const n of visibleItems) {
+    if (used.has(n.id)) continue;
+    const active = n.id === state.view || (state.view === "finkCandidate" && n.id === "fink");
+    chunks.push(`<button type="button" data-view="${n.id}" class="${active ? "active" : ""}"${active ? ' aria-current="page"' : ""}>${esc(n.label)}</button>`);
+  }
+  nav.innerHTML = chunks.join("");
+  $$("button", nav).forEach((b) => b.addEventListener("click", () => {
+    setNavDrawer(false);
+    switchView(b.dataset.view);
+  }));
 }
 
 async function enterApp() {
   $("#auth-view").hidden = true;
   $("#app-view").hidden = false;
   $("#logout-btn").hidden = false;
+  const navToggle = $("#nav-toggle");
+  if (navToggle) navToggle.hidden = false;
+  setNavDrawer(false);
   const route = parseCandidatePath();
   if (route && state.user && state.user.role === "system") {
     state.candidate = route;
@@ -357,9 +407,12 @@ async function switchView(view) {
   stopCandidatePolling();
   state.view = view;
   if (view !== "finkCandidate") state.candidate = null;
+  setNavDrawer(false);
   $$("#main-nav button").forEach((b) => {
     const on = b.dataset.view === view || (view === "finkCandidate" && b.dataset.view === "fink");
     b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
   });
   const root = $("#view-root");
   root.innerHTML = '<div class="loading">加载中…</div>';
@@ -1721,7 +1774,12 @@ async function renderCandidateView() {
   stopVerifyPolling();
   stopFinkPolling();
   stopCandidatePolling();
-  $$("#main-nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === "fink"));
+  $$("#main-nav button").forEach((b) => {
+    const on = b.dataset.view === "fink";
+    b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   const root = $("#view-root");
   root.innerHTML = '<div class="loading">加载候选详情中…</div>';
   try {
@@ -4198,6 +4256,7 @@ async function renderNewsAdmin(root) {
 
 async function init() {
   bindAuth();
+  bindNavDrawer();
   const { ok, data } = await api("/api/me");
   if (ok && data.user) {
     state.user = data.user;
