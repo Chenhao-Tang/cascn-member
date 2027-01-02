@@ -793,8 +793,41 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
 }
 
 /* Fink 超新星查验（仅超管） */
-.fink-scan-card { margin-top: 10px; }
+.fink-scan-card { margin-top: 10px; padding: 0; overflow: hidden; }
 .fink-scan-card .item-head { flex-wrap: wrap; }
+.fink-scan-summary,
+.fink-history-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+}
+.fink-scan-summary::-webkit-details-marker,
+.fink-history-summary::-webkit-details-marker { display: none; }
+.fink-scan-summary:hover,
+.fink-history-summary:hover { background: rgba(138, 180, 255, .05); }
+.fink-scan-summary:focus-visible,
+.fink-history-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.fink-scan-summary-main { min-width: 0; }
+.fink-scan-summary-main h4 { margin: 0; font-size: .95rem; overflow-wrap: anywhere; }
+.fink-scan-summary-main .meta { margin: 4px 0 0; }
+.fink-scan-summary-side { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; flex: none; }
+.fink-scan-brief { color: var(--muted); font-size: .78rem; white-space: nowrap; }
+.fink-scan-chevron { display: inline-block; color: var(--muted); font-size: .9rem; transition: transform .15s ease; transform-origin: 50% 50%; }
+details[open] > summary .fink-scan-chevron { transform: rotate(90deg); }
+.fink-scan-body { padding: 0 14px 13px; border-top: 1px solid var(--border); }
+.fink-scan-body > .hint:first-child,
+.fink-scan-body > .verify-meta:first-child { margin-top: 10px; }
+.fink-history-details > .fink-history-summary { padding: 0; }
+.fink-history-summary h3 { margin: 0; }
+.fink-history-summary .hint { margin: 4px 0 0; }
+.fink-history-hint-open { display: none; }
+.fink-history-details[open] .fink-history-hint-closed { display: none; }
+.fink-history-details[open] .fink-history-hint-open { display: inline; }
+.fink-history-list { margin-top: 4px; }
 .fink-results { margin-top: 10px; display: grid; gap: 10px; }
 .fink-alert-card { margin-top: 0; border-color: rgba(138, 180, 255, .28); }
 .fink-triplet-wrap { margin-top: 10px; overflow: hidden; border-radius: 8px; border: 1px solid var(--border); background: #070b14; }
@@ -819,6 +852,13 @@ details.manage-box .manage-body { display: flex; flex-direction: column; gap: 10
 .fink-prob strong { color: var(--text); font-size: .96rem; font-variant-numeric: tabular-nums; }
 @media (max-width: 640px) {
   .fink-prob-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fink-scan-summary, .fink-history-summary { align-items: flex-start; padding: 11px 12px; }
+  .fink-scan-summary { flex-wrap: wrap; gap: 8px; }
+  .fink-scan-summary-main { flex: 1 1 100%; }
+  .fink-scan-summary-side { flex: 1 1 100%; flex-direction: row; align-items: center; justify-content: flex-start; flex-wrap: wrap; gap: 6px; }
+  .fink-scan-brief { white-space: normal; text-align: left; }
+  .fink-scan-body { padding: 0 12px 12px; }
+  .fink-history-details > .fink-history-summary { padding: 0; }
 }
 
 /* Fink 候选详情页（/psn-<objectId>） */

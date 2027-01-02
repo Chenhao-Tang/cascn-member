@@ -1636,11 +1636,23 @@ function finkSummaryBits(s) {
   return bits;
 }
 
-function finkScanCard(s, detailed = true) {
-  const st = FINK_STATUS_LABELS[s.status] || [s.status, "badge-muted"];
+function finkScanBrief(s) {
+  if (s.status === "queued") return "排队中…";
+  if (s.status === "processing") return "处理中…";
+  if (s.status === "failed") return "查看失败原因";
   const sum = s.summary || {};
+  const bits = [];
+  if (sum.alerts_seen !== undefined) bits.push(`警报 ${Number(sum.alerts_seen) || 0}`);
+  if (sum.model_candidates !== undefined) bits.push(`ASTER 候选 ${Number(sum.model_candidates) || 0}`);
+  if (sum.returned !== undefined) bits.push(`回传 ${Number(sum.returned) || 0}`);
+  if (sum.new_alerts !== undefined) bits.push(`新增待处理 ${Number(sum.new_alerts) || 0}`);
+  return bits.join(" · ") || "查看汇总";
+}
+
+function finkScanCard(s, detailed = true, opts = {}) {
+  const st = FINK_STATUS_LABELS[s.status] || [s.status, "badge-muted"];
   const results = Array.isArray(s.results) ? s.results : [];
-  const bits = finkSummaryBits(s).map((x) => `<span>${x}</span>`).join("");
+  const bitsHtml = finkSummaryBits(s).map((x) => `<span>${x}</span>`).join("");
   let body = "";
   if (s.status === "queued" || s.status === "processing") {
     body = `<p class="hint">${s.status === "processing" ? "GitHub Action 正在拉取 Fink 候选警报流并用 ASTER 模型分类，完成后只把 SN / 变星 / TDE 回传给超级管理员。页面会自动更新进度，无需手动刷新。" : "已进入云端 Fink 查验队列，等待 GitHub Action 启动…"}</p>`;
@@ -1648,24 +1660,28 @@ function finkScanCard(s, detailed = true) {
     body = `<p class="hint err">Fink 查验失败：${esc(s.error || "未知错误")}</p>`;
   } else if (s.status === "done") {
     if (detailed) {
-      body = `${bits ? `<p class="verify-meta mono">${bits}</p>` : ""}
+      body = `${bitsHtml ? `<p class="verify-meta mono">${bitsHtml}</p>` : ""}
         ${results.length
           ? `<div class="fink-results">${results.map(finkAlertCard).join("")}</div>`
           : '<p class="hint">本轮没有非已知的 SN / 变星 / TDE 候选（TNS 已知、VSX 已知变星、bogus 或未收到候选警报）。</p>'}`;
     } else {
-      body = bits ? `<p class="verify-meta mono">${bits}</p>` : "";
+      body = bitsHtml ? `<p class="verify-meta mono">${bitsHtml}</p>` : "";
     }
   }
-  return `<article class="item-card fink-scan-card" data-fink-scan-id="${s.id}">
-    <div class="item-head">
-      <div>
+  return `<details class="item-card fink-scan-card" data-fink-scan-id="${s.id}"${opts.open ? " open" : ""}>
+    <summary class="fink-scan-summary" title="展开或收起本次查验">
+      <div class="fink-scan-summary-main">
         <h4>Fink 查验 #${s.id}${s.topic ? ` · <span class="mono">${esc(s.topic)}</span>` : ""}</h4>
-        <p class="meta" style="margin-top:4px">发起时间：${fmtTime(s.created_at)}${s.finished_at ? ` · 完成：${fmtTime(s.finished_at)}` : ""}</p>
+        <p class="meta">发起时间：${fmtTime(s.created_at)}${s.finished_at ? ` · 完成：${fmtTime(s.finished_at)}` : ""}</p>
       </div>
-      <div class="badges"><span class="badge ${st[1]}">${esc(st[0])}</span></div>
-    </div>
-    ${body}
-  </article>`;
+      <div class="fink-scan-summary-side">
+        <span class="fink-scan-brief">${esc(finkScanBrief(s))}</span>
+        <span class="badge ${st[1]}">${esc(st[0])}</span>
+        <span class="fink-scan-chevron" aria-hidden="true">▸</span>
+      </div>
+    </summary>
+    <div class="fink-scan-body">${body || '<p class="hint">暂无更多详情。</p>'}</div>
+  </details>`;
 }
 
 function finkVetSectionsHtml({ inbox, latest, active, history }) {
@@ -1689,13 +1705,21 @@ function finkVetSectionsHtml({ inbox, latest, active, history }) {
     </section>`;
   const latestHtml = `<section class="card" id="fink-latest-card">
       <h3>${latest ? `最近一次查验（#${latest.id}）` : "查验结果"}</h3>
-      ${latest ? finkScanCard(latest, false) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
+      ${latest ? finkScanCard(latest, false, { open: true }) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
       ${latest && latest.status === "done" ? '<p class="hint">本轮回传的候选已并入上方「待处理警报」。</p>' : ""}
     </section>`;
-  const historyHtml = history.length ? `<section class="card" id="fink-history-card">
-      <h3>历史记录（最近 ${history.length} 次）</h3>
-      ${history.map((s) => finkScanCard(s, false)).join("")}
-    </section>` : "";
+  const historyHtml = history.length ? `<details class="card fink-history-details" id="fink-history-card">
+      <summary class="fink-history-summary" title="展开或收起历史查验记录">
+        <div>
+          <h3>历史记录（最近 ${history.length} 次）</h3>
+          <p class="hint"><span class="fink-history-hint-closed">已收起，点击展开查看每次查验汇总与失败原因</span><span class="fink-history-hint-open">点击任一条查验可展开汇总或失败原因</span></p>
+        </div>
+        <span class="fink-scan-chevron" aria-hidden="true">▸</span>
+      </summary>
+      <div class="fink-history-list">
+        ${history.map((s) => finkScanCard(s, false)).join("")}
+      </div>
+    </details>` : "";
   return { summary, inbox: inboxHtml, latest: latestHtml, history: historyHtml };
 }
 
@@ -1714,8 +1738,20 @@ function patchFinkVetSections(root, sections) {
     const holder = document.createElement("template");
     holder.innerHTML = html.trim();
     const nextEl = holder.content.firstElementChild;
-    if (cur) cur.replaceWith(nextEl);
-    else wrapper.appendChild(nextEl);
+    if (cur) {
+      const prevOpen = new Map();
+      if (cur.tagName === "DETAILS") prevOpen.set("__root__", cur.open);
+      cur.querySelectorAll("details.fink-scan-card[data-fink-scan-id]").forEach((d) => {
+        prevOpen.set(d.dataset.finkScanId, d.open);
+      });
+      if (nextEl.tagName === "DETAILS" && prevOpen.has("__root__")) nextEl.open = prevOpen.get("__root__");
+      nextEl.querySelectorAll("details.fink-scan-card[data-fink-scan-id]").forEach((d) => {
+        if (prevOpen.has(d.dataset.finkScanId)) d.open = prevOpen.get(d.dataset.finkScanId);
+      });
+      cur.replaceWith(nextEl);
+    } else {
+      wrapper.appendChild(nextEl);
+    }
   }
   return true;
 }
