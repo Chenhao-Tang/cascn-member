@@ -269,6 +269,7 @@ a:hover { text-decoration: underline; }
 }
 
 .view-root { display: flex; flex-direction: column; gap: 16px; }
+.fink-vet-page { display: flex; flex-direction: column; gap: 16px; }
 
 /* 卡片 */
 .card, .hero-card, .item-card {

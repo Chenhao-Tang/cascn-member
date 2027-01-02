@@ -1506,6 +1506,15 @@ async function renderVerify(root) {
 /* ---------- Fink 超新星查验（仅超级管理员，候选流 -> ASTER -> SN / variable / TDE） ---------- */
 
 let finkPollTimer = null;
+let finkVetCache = null;
+let finkRenderSeq = 0;
+const FINK_POLL_MS = 6000;
+const FINK_SECTION_SELECTORS = {
+  summary: "#fink-summary-card",
+  inbox: "#fink-inbox-card",
+  latest: "#fink-latest-card",
+  history: "#fink-history-card",
+};
 
 function stopFinkPolling() {
   if (finkPollTimer) {
@@ -1516,9 +1525,18 @@ function stopFinkPolling() {
 
 function scheduleFinkPolling() {
   stopFinkPolling();
-  finkPollTimer = setTimeout(() => {
-    if (state.view === "fink") switchView("fink");
-  }, 6000);
+  finkPollTimer = setTimeout(async () => {
+    finkPollTimer = null;
+    if (state.view !== "fink") return;
+    const root = $("#view-root");
+    if (!root || !root.querySelector(".fink-vet-page")) return;
+    try {
+      await renderFinkVet(root, { silent: true });
+    } catch (err) {
+      console.error(err);
+      if (state.view === "fink" && finkVetCache && finkVetCache.active) scheduleFinkPolling();
+    }
+  }, FINK_POLL_MS);
 }
 
 function fmtNum(v, digits = 3) {
@@ -1625,7 +1643,7 @@ function finkScanCard(s, detailed = true) {
   const bits = finkSummaryBits(s).map((x) => `<span>${x}</span>`).join("");
   let body = "";
   if (s.status === "queued" || s.status === "processing") {
-    body = `<p class="hint">${s.status === "processing" ? "GitHub Action 正在拉取 Fink 候选警报流并用 ASTER 模型分类，完成后只把 SN / 变星 / TDE 回传给超级管理员。页面每 6 秒自动刷新…" : "已进入云端 Fink 查验队列，等待 GitHub Action 启动…"}</p>`;
+    body = `<p class="hint">${s.status === "processing" ? "GitHub Action 正在拉取 Fink 候选警报流并用 ASTER 模型分类，完成后只把 SN / 变星 / TDE 回传给超级管理员。页面会自动更新进度，无需手动刷新。" : "已进入云端 Fink 查验队列，等待 GitHub Action 启动…"}</p>`;
   } else if (s.status === "failed") {
     body = `<p class="hint err">Fink 查验失败：${esc(s.error || "未知错误")}</p>`;
   } else if (s.status === "done") {
@@ -1650,50 +1668,67 @@ function finkScanCard(s, detailed = true) {
   </article>`;
 }
 
-async function renderFinkVet(root) {
-  const r = await api("/api/fink/scans");
-  if (!r.ok) {
-    root.innerHTML = `<section class="card"><p class="hint err">${esc(r.data.message || "读取 Fink 查验记录失败")}</p></section>`;
-    return;
-  }
-  const scans = r.data.scans || [];
-  const inbox = Array.isArray(r.data.inbox) ? r.data.inbox : [];
-  const latest = scans[0] || null;
-  const active = scans.some((s) => ["queued", "processing"].includes(s.status));
-  const history = scans.slice(1, 11);
-  root.innerHTML = `
-    <section class="card highlight">
+function finkVetSectionsHtml({ inbox, latest, active, history }) {
+  const topic = esc((latest && latest.topic) || "fink_sn_candidates_ztf");
+  const summary = `<section class="card highlight" id="fink-summary-card">
       <div class="news-admin-head">
         <div>
           <h3>Fink 超新星查验</h3>
-          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${esc((latest && latest.topic) || "fink_sn_candidates_ztf")}</span>）拉取 ZTF 候选警报，用 ASTER 模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星即剔除）<strong>剔除已知变星</strong>；只把 TNS 与 VSX 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
+          <p class="muted">仅超级管理员可用。从 Fink 候选警报流（<span class="mono">${topic}</span>）拉取 ZTF 候选警报，用 ASTER 模型做四分类（bogus / SN / variable / TDE）；再下载 TNS 每日公开 CSV 在本地交叉比对（内部名精确匹配 + 30″ 坐标匹配）<strong>剔除已知目标</strong>，并对剩余候选做 AAVSO VSX 已知变星锥形搜索（HEASARC <span class="mono">aavsovsx</span> VO 服务，默认 10″ 内命中 VSX 变星即剔除）<strong>剔除已知变星</strong>；只把 TNS 与 VSX 均未知的 SN / 变星 / TDE 候选连同三视图（Science / Template / Difference）回传给超级管理员。</p>
         </div>
         <button id="fink-check" class="btn btn-primary" type="button" ${active ? "disabled" : ""}>${active ? "查验进行中…" : "查验警报"}</button>
       </div>
       <p class="hint">点击「查验警报」后，网站服务器会把 Fink 用户名、组名、警报流地址实时传给公开仓库的 GitHub Action；Action 拉流分类完成后把结果回传到当前页面。每次查验约需 2–4 分钟。开启新查验不会清除旧的未处理警报。</p>
-    </section>
-    <section class="card" id="fink-inbox-card">
+    </section>`;
+  const inboxHtml = `<section class="card" id="fink-inbox-card">
       <h3>待处理警报（${inbox.length}）</h3>
       <p class="hint">所有查验中尚未处理的警报都会保留在这里；新查验只会把新对象加入，已在警报库里的对象不会重复入箱。确认是假目标后，点击警报下方的「标记为假目标并删除」。</p>
       ${inbox.length
         ? `<div class="fink-results fink-inbox-list">${inbox.map((a) => finkAlertCard(a, true)).join("")}</div>`
         : '<p class="empty">目前没有待处理的警报。</p>'}
-    </section>
-    <section class="card">
+    </section>`;
+  const latestHtml = `<section class="card" id="fink-latest-card">
       <h3>${latest ? `最近一次查验（#${latest.id}）` : "查验结果"}</h3>
       ${latest ? finkScanCard(latest, false) : '<p class="empty">还没有执行过 Fink 查验。点击上方「查验警报」开始。</p>'}
       ${latest && latest.status === "done" ? '<p class="hint">本轮回传的候选已并入上方「待处理警报」。</p>' : ""}
-    </section>
-    ${history.length ? `<section class="card">
+    </section>`;
+  const historyHtml = history.length ? `<section class="card" id="fink-history-card">
       <h3>历史记录（最近 ${history.length} 次）</h3>
       ${history.map((s) => finkScanCard(s, false)).join("")}
-    </section>` : ""}`;
+    </section>` : "";
+  return { summary, inbox: inboxHtml, latest: latestHtml, history: historyHtml };
+}
 
+function patchFinkVetSections(root, sections) {
+  const wrapper = root.querySelector(".fink-vet-page");
+  if (!wrapper) return false;
+  const prev = (finkVetCache && finkVetCache.sections) || {};
+  for (const key of Object.keys(FINK_SECTION_SELECTORS)) {
+    const html = sections[key] || "";
+    const cur = wrapper.querySelector(FINK_SECTION_SELECTORS[key]);
+    if (prev[key] === html && (cur || !html)) continue;
+    if (!html) {
+      if (cur) cur.remove();
+      continue;
+    }
+    const holder = document.createElement("template");
+    holder.innerHTML = html.trim();
+    const nextEl = holder.content.firstElementChild;
+    if (cur) cur.replaceWith(nextEl);
+    else wrapper.appendChild(nextEl);
+  }
+  return true;
+}
+
+function bindFinkVetButtons(root) {
   $$(".fink-false-btn", root).forEach((btn) => {
+    if (btn.dataset.finkBound === "1") return;
+    btn.dataset.finkBound = "1";
     btn.addEventListener("click", async () => {
       const id = Number(btn.dataset.falsePositive);
       const oid = btn.dataset.objectId || `#${id}`;
       if (!window.confirm(`确认把 ${oid} 标记为假目标并删除？\n\n删除后该警报不会再显示在待处理警报中。`)) return;
+      stopFinkPolling();
       btn.disabled = true;
       btn.textContent = "删除中…";
       const res = await api(`/api/fink/alerts/${id}/false-positive`, { method: "POST", body: {} });
@@ -1701,27 +1736,66 @@ async function renderFinkVet(root) {
         toast(res.data.message || "标记失败，请重试", "err");
         btn.disabled = false;
         btn.textContent = "标记为假目标并删除";
+        if (finkVetCache && finkVetCache.active) scheduleFinkPolling();
         return;
       }
       toast(`已将 ${oid} 标记为假目标并删除`, "ok");
-      await renderFinkVet(root);
+      await renderFinkVet(root, { silent: true });
     });
   });
 
   const checkBtn = $("#fink-check", root);
-  if (checkBtn) {
+  if (checkBtn && checkBtn.dataset.finkBound !== "1") {
+    checkBtn.dataset.finkBound = "1";
     checkBtn.addEventListener("click", async () => {
       checkBtn.disabled = true;
       checkBtn.textContent = "正在启动…";
       const res = await api("/api/fink/check", { method: "POST" });
       if (!res.ok) {
         toast(res.data.message || "启动 Fink 查验失败", "err");
-      } else {
-        toast(res.data.message || "已启动 Fink 查验", "ok");
+        checkBtn.disabled = false;
+        checkBtn.textContent = "查验警报";
+        return;
       }
-      await switchView("fink");
+      toast(res.data.message || "已启动 Fink 查验", "ok");
+      await renderFinkVet(root, { silent: true });
     });
   }
+}
+
+async function renderFinkVet(root, opts = {}) {
+  const silent = !!opts.silent && !!finkVetCache && !!root.querySelector(".fink-vet-page");
+  const seq = ++finkRenderSeq;
+  stopFinkPolling();
+  const r = await api("/api/fink/scans");
+  if (seq !== finkRenderSeq || state.view !== "fink") return;
+  if (!r.ok) {
+    if (!silent) {
+      finkVetCache = null;
+      root.innerHTML = `<section class="card"><p class="hint err">${esc(r.data.message || "读取 Fink 查验记录失败")}</p></section>`;
+    } else if (finkVetCache && finkVetCache.active) {
+      scheduleFinkPolling();
+    }
+    return;
+  }
+  const scans = r.data.scans || [];
+  const inbox = Array.isArray(r.data.inbox) ? r.data.inbox : [];
+  const latest = scans[0] || null;
+  const active = scans.some((s) => ["queued", "processing"].includes(s.status));
+  const history = scans.slice(1, 11);
+  const key = JSON.stringify({ scans, inbox });
+  if (silent && finkVetCache && finkVetCache.key === key) {
+    finkVetCache.active = active;
+    if (active) scheduleFinkPolling();
+    return;
+  }
+  const sections = finkVetSectionsHtml({ inbox, latest, active, history });
+  const patched = silent ? patchFinkVetSections(root, sections) : false;
+  if (!patched) {
+    root.innerHTML = `<div class="fink-vet-page">${sections.summary}${sections.inbox}${sections.latest}${sections.history}</div>`;
+  }
+  finkVetCache = { key, sections, active };
+  bindFinkVetButtons(root);
   if (active) scheduleFinkPolling();
 }
 
