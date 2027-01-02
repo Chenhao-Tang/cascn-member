@@ -3715,7 +3715,7 @@ function finkSeparationArcsec(ra1, dec1, ra2, dec2) {
   const dra = (r2 - r1) * rad;
   const ddec = (d2 - d1) * rad;
   const a = Math.sin(ddec / 2) ** 2 + Math.cos(d1 * rad) * Math.cos(d2 * rad) * Math.sin(dra / 2) ** 2;
-  return Math.degrees(2 * Math.asin(Math.min(1, Math.sqrt(Math.max(0, a))))) * 3600;
+  return (2 * Math.asin(Math.min(1, Math.sqrt(Math.max(0, a))))) * (180 / Math.PI) * 3600;
 }
 
 function tnsMarker(env) {
@@ -3768,11 +3768,20 @@ async function tnsApiPost(env, action, data) {
 function shapeTnsObject(o, sep, matchedBy, radius) {
   const obj = o && typeof o === "object" ? o : {};
   const sepVal = finkNumOrNull(sep);
+  const objType = obj.object_type && typeof obj.object_type === "object"
+    ? (obj.object_type.name || obj.object_type.type || "")
+    : (obj.object_type || "");
+  const discFilter = obj.discmagfilter && typeof obj.discmagfilter === "object"
+    ? (obj.discmagfilter.name || "")
+    : (obj.discmagfilter || "");
+  const reportGroup = obj.reporting_group && typeof obj.reporting_group === "object"
+    ? (obj.reporting_group.group_name || obj.reporting_group.name || "")
+    : (obj.reporting_group || "");
   return {
     objname: cleanStr(obj.objname, 80),
     prefix: cleanStr(obj.name_prefix || obj.prefix, 30),
     objid: obj.objid ?? null,
-    object_type: cleanStr(obj.object_type && (obj.object_type.name || obj.object_type), 100),
+    object_type: cleanStr(objType, 100),
     ra: cleanStr(obj.ra, 40),
     dec: cleanStr(obj.dec, 40),
     radeg: finkNumOrNull(obj.radeg),
@@ -3785,9 +3794,9 @@ function shapeTnsObject(o, sep, matchedBy, radius) {
     host_redshift: obj.host_redshift ?? null,
     discoverydate: cleanStr(obj.discoverydate, 80),
     discoverymag: finkNumOrNull(obj.discoverymag),
-    discmagfilter: cleanStr(obj.discmagfilter && (obj.discmagfilter.name || obj.discmagfilter), 30),
+    discmagfilter: cleanStr(discFilter, 30),
     internal_names: cleanStr(obj.internal_names, 500),
-    reporting_group: cleanStr(obj.reporting_group && obj.reporting_group.group_name, 160),
+    reporting_group: cleanStr(reportGroup, 160),
   };
 }
 
