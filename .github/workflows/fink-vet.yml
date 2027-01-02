@@ -70,15 +70,15 @@ jobs:
         run: |
           URL='https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip'
           rm -f tns_public_objects.csv.zip
-          if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 120 \
-            -A 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}' \
-            -o tns_public_objects.csv.zip "$URL"; then
-            echo "Direct TNS download failed; retrying through CASCN Worker proxy"
+          if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 180 \
+            -H "X-Verify-Secret: $VERIFY_SHARED_SECRET" \
+            -o tns_public_objects.csv.zip \
+            "${VERIFY_WORKER_URL%/}/api/fink/internal/tns-csv.zip"; then
+            echo "CASCN Worker proxy unavailable; retrying direct from TNS"
             rm -f tns_public_objects.csv.zip
-            curl -fsSL --retry 2 --retry-delay 2 --max-time 180 \
-              -H "X-Verify-Secret: $VERIFY_SHARED_SECRET" \
-              -o tns_public_objects.csv.zip \
-              "${VERIFY_WORKER_URL%/}/api/fink/internal/tns-csv.zip"
+            curl -fsSL --retry 2 --retry-delay 2 --max-time 120 \
+              -A 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}' \
+              -o tns_public_objects.csv.zip "$URL"
           fi
           python3 - <<'PY'
           import os, zipfile
