@@ -1724,7 +1724,7 @@ async function renderCandidateView() {
   }
 }
 
-function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPendingInit = false, simbadPendingInit = false) {
+function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPendingInit = false, simbadPendingInit = false, alercePendingInit = false) {
   stopCandidatePolling();
   const started = Date.now();
   const maxMs = 5 * 60 * 1000;
@@ -1733,6 +1733,7 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
   let gaiaNotified = !gaiaPendingInit;
   let sdssNotified = !sdssPendingInit;
   let simbadNotified = !simbadPendingInit;
+  let alerceNotified = !alercePendingInit;
   const tick = async () => {
     const cur = state.candidate;
     if (state.view !== "finkCandidate" || !cur || cur.slug !== slug) return;
@@ -1742,13 +1743,16 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
     const gc = cand.gaia_check && typeof cand.gaia_check === "object" ? cand.gaia_check : {};
     const sc = cand.sdss_check && typeof cand.sdss_check === "object" ? cand.sdss_check : {};
     const sb = cand.simbad_check && typeof cand.simbad_check === "object" ? cand.simbad_check : {};
+    const ac = cand.alerce_check && typeof cand.alerce_check === "object" ? cand.alerce_check : {};
     const gStatus = gc.manual_status || "";
     const sStatus = sc.manual_status || "";
     const bStatus = sb.manual_status || "";
+    const aStatus = ac.manual_status || "";
     const gPending = gStatus === "pending";
     const sPending = sStatus === "pending";
     const bPending = bStatus === "pending";
-    if (r.ok && (gPending || sPending || bPending) && Date.now() - started < maxMs) {
+    const aPending = aStatus === "pending";
+    if (r.ok && (gPending || sPending || bPending || aPending) && Date.now() - started < maxMs) {
       candidatePollTimer = setTimeout(tick, 4000);
       return;
     }
@@ -1767,6 +1771,11 @@ function scheduleCandidatePolling(slug, alertId, gaiaPendingInit = false, sdssPe
       if (bStatus === "done") { toast("SIMBAD 查询完成", "ok"); simbadNotified = true; }
       else if (bStatus === "failed") { toast(sb.manual_error || "SIMBAD 查询失败", "err"); simbadNotified = true; }
       else if (bPending && timedOut) { toast("SIMBAD 查询较慢，请稍后刷新页面查看结果", "err"); simbadNotified = true; }
+    }
+    if (!alerceNotified) {
+      if (aStatus === "done") { toast("ALeRCE 查询完成", "ok"); alerceNotified = true; }
+      else if (aStatus === "failed") { toast(ac.manual_error || "ALeRCE 查询失败", "err"); alerceNotified = true; }
+      else if (aPending && timedOut) { toast("ALeRCE 查询较慢，请稍后刷新页面查看结果", "err"); alerceNotified = true; }
     }
     const root = $("#view-root");
     if (root && state.view === "finkCandidate") await renderFinkCandidate(root);
@@ -1806,6 +1815,12 @@ function candJdUtc(jd) {
   const d = new Date((n - 2440587.5) * 86400000);
   if (isNaN(d.getTime())) return "";
   return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+}
+
+function candMjdUtc(mjd) {
+  const n = Number(mjd);
+  if (!Number.isFinite(n)) return "";
+  return candJdUtc(n + 2400000.5);
 }
 
 function candKvRows(rows) {
@@ -2151,6 +2166,11 @@ async function renderFinkCandidate(root) {
   const sb = a.simbad_check && typeof a.simbad_check === "object" ? a.simbad_check : null;
   const bm = sb && sb.manual && typeof sb.manual === "object" ? sb.manual : null;
   const bStatus = sb && sb.manual_status ? String(sb.manual_status) : "";
+  const ac = a.alerce_check && typeof a.alerce_check === "object" ? a.alerce_check : null;
+  const alm = ac && ac.manual && typeof ac.manual === "object" ? ac.manual : null;
+  const alStatus = ac && ac.manual_status ? String(ac.manual_status) : "";
+  const alZtf = ac && ac.ztf && typeof ac.ztf === "object" ? ac.ztf : null;
+  const alLsst = ac && ac.lsst && typeof ac.lsst === "object" ? ac.lsst : null;
   const simbadMatches = Array.isArray(sb && sb.matches) ? sb.matches.filter((m) => m && typeof m === "object") : [];
   const simbadNearest = sb && sb.nearest && typeof sb.nearest === "object" ? sb.nearest : null;
   const catalogsRaw = Array.isArray(sc && sc.catalogs) ? sc.catalogs.filter((c) => c && typeof c === "object") : [];
@@ -2223,6 +2243,17 @@ async function renderFinkCandidate(root) {
     ? `<span class="badge badge-ok">SIMBAD 最近 ${esc(simbadNearest.main_id || "对象")} ${fmtNum(simbadNearest.separation_arcsec, 2)}″</span>`
     : '<span class="badge badge-muted">SIMBAD 半径内无对象</span>';
   else simbadBadge = '<span class="badge badge-muted">SIMBAD 未查询</span>';
+  let alerceBadge;
+  if (alStatus === "pending") alerceBadge = '<span class="badge badge-urgent">ALeRCE 查询中…</span>';
+  else if (alStatus === "failed") alerceBadge = '<span class="badge badge-high">ALeRCE 查询失败</span>';
+  else if (ac && ac.checked) {
+    if (alZtf && alZtf.found) {
+      const lsstN = alLsst && alLsst.ok ? Number(alLsst.n_objects) || 0 : 0;
+      alerceBadge = `<span class="badge badge-ok">ALeRCE ZTF ${Number(alZtf.n_detections) || 0} 探测${lsstN ? ` · LSST ${lsstN}` : ""}</span>`;
+    } else {
+      alerceBadge = '<span class="badge badge-muted">ALeRCE 未见 ZTF 对象</span>';
+    }
+  } else alerceBadge = '<span class="badge badge-muted">ALeRCE 未查询</span>';
 
   const coordDeg = (a.ra !== null && a.ra !== undefined) || (a.dec !== null && a.dec !== undefined)
     ? `RA ${fmtNum(a.ra, 6)}° · Dec ${fmtNum(a.dec, 6)}°`
@@ -2391,6 +2422,125 @@ async function renderFinkCandidate(root) {
     }
   }
 
+  const alerceRows = [];
+  if (ac && ac.checked) {
+    const ao = alZtf && alZtf.object && typeof alZtf.object === "object" ? alZtf.object : null;
+    if (alZtf) {
+      if (alZtf.found) {
+        alerceRows.push(["ZTF 对象", `<strong class="mono">${esc(alZtf.oid || objectId)}</strong>${ao ? ` · ndethist=${esc(candVal(ao.ndethist))} · ncovhist=${esc(candVal(ao.ncovhist))} · ndet=${esc(candVal(ao.ndet))}` : ""}`]);
+        if (ao) {
+          const firstT = candMjdUtc(ao.firstmjd);
+          const lastT = candMjdUtc(ao.lastmjd);
+          if (firstT || lastT) alerceRows.push(["首次 / 最近探测（UTC）", `<span class="mono">${esc(firstT || "—")} → ${esc(lastT || "—")}</span>`]);
+          if (ao.meanra !== null && ao.meanra !== undefined && ao.meandec !== null && ao.meandec !== undefined) alerceRows.push(["ALeRCE 平均坐标", `<span class="mono">RA ${fmtNum(ao.meanra, 6)}° · Dec ${fmtNum(ao.meandec, 6)}°</span>`]);
+        }
+        alerceRows.push(["探测 / 未探测 / 强制测光", `${Number(alZtf.n_detections) || 0} 条探测 · ${Number(alZtf.n_non_detections) || 0} 条未探测 · ${Number(alZtf.n_forced_photometry) || 0} 条 forced photometry`]);
+        const ld = alZtf.last_detection;
+        if (ld) alerceRows.push(["ALeRCE 最新探测", `<span class="mono">${esc(candMjdUtc(ld.mjd) || "—")}</span> · fid=${esc(candVal(ld.fid))} · magpsf=${fmtNum(ld.magpsf, 3)} ± ${fmtNum(ld.sigmapsf, 3)}${ld.magpsf_corr !== null && ld.magpsf_corr !== undefined ? ` · corr=${fmtNum(ld.magpsf_corr, 3)}` : ""}${ld.drb !== null && ld.drb !== undefined ? ` · drb=${fmtNum(ld.drb, 3)}` : ""}`]);
+        const ln = alZtf.last_non_detection;
+        if (ln) alerceRows.push(["ALeRCE 最新未探测", `<span class="mono">${esc(candMjdUtc(ln.mjd) || "—")}</span> · fid=${esc(candVal(ln.fid))} · diffmaglim=${fmtNum(ln.diffmaglim, 2)}`]);
+        const lf = alZtf.last_forced_photometry;
+        if (lf) alerceRows.push(["ALeRCE 最新强制测光", `<span class="mono">${esc(candMjdUtc(lf.mjd) || "—")}</span> · fid=${esc(candVal(lf.fid))} · mag=${fmtNum(lf.mag, 3)} ± ${fmtNum(lf.e_mag, 3)}${lf.mag_corr !== null && lf.mag_corr !== undefined ? ` · mag_corr=${fmtNum(lf.mag_corr, 3)} ± ${fmtNum(lf.e_mag_corr, 3)}` : ""}${lf.dubious ? " · dubious" : ""}`]);
+      } else {
+        alerceRows.push(["ZTF 对象", '<span class="hint">ALeRCE 未找到该 ZTF 对象。</span>']);
+      }
+      if (Array.isArray(alZtf.errors) && alZtf.errors.length) alerceRows.push(["ZTF 部分错误", `<span class="hint err">${esc(alZtf.errors.join("；"))}</span>`]);
+    }
+    if (alLsst) {
+      if (alLsst.ok) {
+        const n = Number(alLsst.n_objects) || 0;
+        alerceRows.push(["LSST 锥形搜索", `${n} 个对象（半径 ${fmtNum(alLsst.radius_arcsec, 0)}″${alLsst.total !== null && alLsst.total !== undefined ? `，total=${esc(candVal(alLsst.total))}` : ""}）`]);
+      } else {
+        alerceRows.push(["LSST 锥形搜索", `<span class="hint err">失败：${esc(alLsst.error || "未知错误")}</span>`]);
+      }
+    }
+    if (ac.source) alerceRows.push(["数据来源", esc(ac.source)]);
+    if (ac.checked_at) alerceRows.push(["查询完成时间", esc(fmtTime(ac.checked_at) || ac.checked_at)]);
+    if (ac.elapsed_sec !== null && ac.elapsed_sec !== undefined) alerceRows.push(["查询耗时", `${fmtNum(ac.elapsed_sec, 1)} s`]);
+    if (ac.manual_requested_by) alerceRows.push(["最近提交人", esc(ac.manual_requested_by)]);
+  }
+
+  const alerceDetections = Array.isArray(alZtf && alZtf.detections) ? alZtf.detections : [];
+  let alerceDetHtml = "";
+  if (alerceDetections.length) {
+    const rows = alerceDetections.slice().reverse().slice(0, 30).map((d) => `<tr>
+      <td class="mono">${fmtNum(d.mjd, 5)}</td>
+      <td class="mono">${esc(candMjdUtc(d.mjd) || "—")}</td>
+      <td>${esc(candVal(d.fid))}</td>
+      <td class="mono">${fmtNum(d.magpsf, 2)} ± ${fmtNum(d.sigmapsf, 3)}</td>
+      <td class="mono">${fmtNum(d.magpsf_corr, 3)}</td>
+      <td class="mono">${fmtNum(d.diffmaglim, 2)}</td>
+      <td class="mono">${fmtNum(d.rb, 3)}</td>
+      <td class="mono">${fmtNum(d.drb, 3)}</td>
+      <td>${esc(candVal(d.isdiffpos))}</td>
+      <td class="mono">${esc(d.candid || "—")}</td>
+    </tr>`).join("");
+    alerceDetHtml = `<h4 class="cand-subhead">ALeRCE ZTF 探测记录（最新在前，显示 ${Math.min(30, alerceDetections.length)} 条 / 共 ${Number(alZtf.n_detections) || alerceDetections.length} 条）</h4>
+      <div class="cand-table-wrap"><table class="cand-table">
+        <thead><tr><th>MJD</th><th>UTC 时间</th><th>fid</th><th>magpsf ± sigmapsf</th><th>magpsf_corr</th><th>diffmaglim</th><th>rb</th><th>drb</th><th>isdiffpos</th><th>candid</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+
+  const alerceNots = Array.isArray(alZtf && alZtf.non_detections) ? alZtf.non_detections : [];
+  let alerceNotHtml = "";
+  if (alerceNots.length) {
+    const rows = alerceNots.slice().reverse().slice(0, 20).map((d) => `<tr>
+      <td class="mono">${fmtNum(d.mjd, 5)}</td>
+      <td class="mono">${esc(candMjdUtc(d.mjd) || "—")}</td>
+      <td>${esc(candVal(d.fid))}</td>
+      <td class="mono">${fmtNum(d.diffmaglim, 2)}</td>
+    </tr>`).join("");
+    alerceNotHtml = `<h4 class="cand-subhead">ALeRCE ZTF 未探测记录（最新在前，显示 ${Math.min(20, alerceNots.length)} 条 / 共 ${Number(alZtf.n_non_detections) || alerceNots.length} 条）</h4>
+      <div class="cand-table-wrap"><table class="cand-table">
+        <thead><tr><th>MJD</th><th>UTC 时间</th><th>fid</th><th>diffmaglim</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+
+  const alerceFps = Array.isArray(alZtf && alZtf.forced_photometry) ? alZtf.forced_photometry : [];
+  let alerceFpHtml = "";
+  if (alerceFps.length) {
+    const rows = alerceFps.slice().reverse().slice(0, 25).map((p) => `<tr>
+      <td class="mono">${fmtNum(p.mjd, 5)}</td>
+      <td class="mono">${esc(candMjdUtc(p.mjd) || "—")}</td>
+      <td>${esc(candVal(p.fid))}</td>
+      <td class="mono">${fmtNum(p.mag, 3)} ± ${fmtNum(p.e_mag, 3)}</td>
+      <td class="mono">${fmtNum(p.mag_corr, 3)} ± ${fmtNum(p.e_mag_corr, 3)}</td>
+      <td class="mono">${fmtNum(p.e_mag_corr_ext, 3)}</td>
+      <td>${esc(candVal(p.isdiffpos))}</td>
+      <td>${p.dubious ? "是" : "否"}</td>
+      <td class="mono">${esc(p.candid || "—")}</td>
+    </tr>`).join("");
+    alerceFpHtml = `<h4 class="cand-subhead">ALeRCE ZTF 强制测光（forced photometry，最新在前，显示 ${Math.min(25, alerceFps.length)} 条 / 共 ${Number(alZtf.n_forced_photometry) || alerceFps.length} 条）</h4>
+      <div class="cand-table-wrap"><table class="cand-table">
+        <thead><tr><th>MJD</th><th>UTC 时间</th><th>fid</th><th>mag ± e_mag</th><th>mag_corr ± e_mag_corr</th><th>e_mag_corr_ext</th><th>isdiffpos</th><th>dubious</th><th>candid</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+
+  const alerceLsstItems = Array.isArray(alLsst && alLsst.items) ? alLsst.items : [];
+  let alerceLsstHtml = "";
+  if (alerceLsstItems.length) {
+    const rows = alerceLsstItems.slice(0, 20).map((o) => `<tr>
+      <td class="mono">${esc(o.oid || "—")}</td>
+      <td class="mono">${fmtNum(o.meanra, 6)}</td>
+      <td class="mono">${fmtNum(o.meandec, 6)}</td>
+      <td class="mono">${fmtNum(o.separation_arcsec, 2)}″</td>
+      <td class="mono">${esc(candMjdUtc(o.firstmjd) || "—")}</td>
+      <td class="mono">${esc(candMjdUtc(o.lastmjd) || "—")}</td>
+      <td class="mono">${esc(candVal(o.n_det))} / ${esc(candVal(o.n_forced))} / ${esc(candVal(o.n_non_det))}</td>
+      <td>${esc(o.class_name || "—")}</td>
+      <td class="mono">${fmtNum(o.probability, 3)}</td>
+    </tr>`).join("");
+    alerceLsstHtml = `<h4 class="cand-subhead">ALeRCE LSST 半径内对象（按角距排序，显示 ${Math.min(20, alerceLsstItems.length)} / ${alerceLsstItems.length} 个）</h4>
+      <div class="cand-table-wrap"><table class="cand-table">
+        <thead><tr><th>LSST oid</th><th>RA (°)</th><th>Dec (°)</th><th>角距</th><th>首次探测</th><th>最近探测</th><th>n_det / n_forced / n_non_det</th><th>分类</th><th>概率</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+  const alerceUrl = objectId ? `https://alerce.online/object/${encodeURIComponent(objectId)}` : "";
+
   const fc = a.fink_candidate && typeof a.fink_candidate === "object" && !Array.isArray(a.fink_candidate) ? a.fink_candidate : {};
   const fcEntries = Object.entries(fc);
   const fcHtml = fcEntries.length
@@ -2472,6 +2622,7 @@ async function renderFinkCandidate(root) {
               ${tnsBadge}
               ${gaiaBadge}
               ${simbadBadge}
+              ${alerceBadge}
               ${alertStatus === "false_positive" ? '<span class="badge badge-high">已标记为假目标</span>' : ""}
             </div>
             <p class="meta cand-page-url mono">${esc(location.origin + `/psn-${slug}${alertId ? `?alert=${alertId}` : ""}`)}</p>
@@ -2569,6 +2720,26 @@ async function renderFinkCandidate(root) {
           <label class="cand-inline-label">搜索半径 <input id="cand-simbad-radius" class="cand-radius-input" type="number" min="5" max="300" step="5" value="${sb && sb.manual_radius_arcsec ? Number(sb.manual_radius_arcsec) : (sb && sb.radius_arcsec ? Number(sb.radius_arcsec) : 60)}"> 角秒</label>
           <button id="cand-simbad-btn" class="btn" type="button" ${bStatus === "pending" ? "disabled" : ""}>${bStatus === "pending" ? "SIMBAD 查询中…" : "手动查询 SIMBAD"}</button>
           <span class="hint">默认 60″，可设 5–300″；附近无近距离对象时可放大到 300″ 查看邻近星系。</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="cand-section-head">
+          <div><h3>ALeRCE 光变与 LSST 交叉核查</h3><p class="hint">通过 <strong>ALeRCE 公共 HTTP API</strong> 查询 ZTF 对象摘要（<span class="mono">api.alerce.online/ztf/v1</span>）、探测 / 未探测 / v2 forced photometry，并按候选坐标对 LSST 多巡天对象做锥形搜索（<span class="mono">api-lsst.alerce.online</span>）；由站点 Worker 在服务端直接请求 ALeRCE，目前公共接口无需 API Key。</p></div>
+          ${alerceBadge}
+        </div>
+        ${ac && ac.checked ? candKvRows(alerceRows) : '<p class="hint">尚未查询 ALeRCE。点击下方按钮获取 ALeRCE 的 ZTF 光变与 LSST 交叉匹配结果。</p>'}
+        ${alerceDetHtml}
+        ${alerceNotHtml}
+        ${alerceFpHtml}
+        ${alerceLsstHtml}
+        ${alStatus === "pending" ? `<div class="cand-pending-box"><span class="cand-spinner"></span> 正在通过 Worker 查询 ALeRCE ZTF / LSST API，页面稍后自动刷新…</div>` : ""}
+        ${alStatus === "failed" && ac && ac.manual_error ? `<p class="hint err">最近一次 ALeRCE 查询失败：${esc(ac.manual_error)}</p>` : ""}
+        <div class="cand-action-row">
+          <label class="cand-inline-label">LSST 锥形半径 <input id="cand-alerce-radius" class="cand-radius-input" type="number" min="10" max="1800" step="10" value="${ac && ac.manual_radius_arcsec ? Number(ac.manual_radius_arcsec) : (ac && ac.radius_arcsec ? Number(ac.radius_arcsec) : 300)}"> 角秒</label>
+          <button id="cand-alerce-btn" class="btn" type="button" ${alStatus === "pending" ? "disabled" : ""}>${alStatus === "pending" ? "ALeRCE 查询中…" : "查询 ALeRCE"}</button>
+          ${alerceUrl ? `<a class="btn btn-ghost" href="${esc(alerceUrl)}" target="_blank" rel="noopener">ALeRCE 对象页 ↗</a>` : ""}
+          <span class="hint">ZTF 对象、探测/未探测与强制测光随按钮同步查询；LSST 半径默认 300″，可设 10–1800″。</span>
         </div>
       </section>
 
@@ -2696,8 +2867,24 @@ async function renderFinkCandidate(root) {
       await renderFinkCandidate(root);
     });
   }
-  if (gStatus === "pending" || sStatus === "pending" || bStatus === "pending") {
-    scheduleCandidatePolling(slug, alertId, gStatus === "pending", sStatus === "pending", bStatus === "pending");
+  const alerceBtn = $("#cand-alerce-btn", root);
+  if (alerceBtn) {
+    alerceBtn.addEventListener("click", async () => {
+      const radiusEl = $("#cand-alerce-radius", root);
+      const radius = Number(radiusEl && radiusEl.value) || 300;
+      alerceBtn.disabled = true;
+      alerceBtn.textContent = "正在查询 ALeRCE…";
+      const res = await api(`/api/fink/alerts/${alertId}/alerce-check`, {
+        method: "POST",
+        body: { radius_arcsec: radius },
+      });
+      if (!res.ok) toast(res.data.message || "ALeRCE 查询失败", "err");
+      else toast(res.data.message || "ALeRCE 查询完成", "ok");
+      await renderFinkCandidate(root);
+    });
+  }
+  if (gStatus === "pending" || sStatus === "pending" || bStatus === "pending" || alStatus === "pending") {
+    scheduleCandidatePolling(slug, alertId, gStatus === "pending", sStatus === "pending", bStatus === "pending", alStatus === "pending");
   }
 }
 

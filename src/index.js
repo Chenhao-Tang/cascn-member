@@ -3368,6 +3368,241 @@ function finkSimbadObjectShape(o) {
   };
 }
 
+function finkAlerceDetectionShape(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const num = (v) => finkNumOrNull(v);
+  return {
+    mjd: num(d.mjd),
+    candid: cleanStr(d.candid, 100),
+    fid: num(d.fid),
+    magpsf: num(d.magpsf),
+    sigmapsf: num(d.sigmapsf),
+    magpsf_corr: num(d.magpsf_corr),
+    sigmapsf_corr: num(d.sigmapsf_corr_ext ?? d.sigmapsf_corr),
+    magap: num(d.magap),
+    sigmagap: num(d.sigmagap),
+    diffmaglim: num(d.diffmaglim),
+    rb: num(d.rb),
+    drb: num(d.drb),
+    isdiffpos: num(d.isdiffpos),
+    ra: num(d.ra),
+    dec: num(d.dec),
+    distnr: num(d.distnr),
+    corrected: d.corrected === true,
+    dubious: d.dubious === true,
+  };
+}
+
+function finkAlerceNonDetShape(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  return {
+    mjd: finkNumOrNull(d.mjd),
+    fid: finkNumOrNull(d.fid),
+    diffmaglim: finkNumOrNull(d.diffmaglim),
+  };
+}
+
+function finkAlerceFpShape(p) {
+  if (!p || typeof p !== "object" || Array.isArray(p)) return null;
+  const num = (v) => finkNumOrNull(v);
+  return {
+    mjd: num(p.mjd),
+    candid: cleanStr(p.candid, 100),
+    fid: num(p.fid),
+    mag: num(p.mag),
+    e_mag: num(p.e_mag),
+    mag_corr: num(p.mag_corr),
+    e_mag_corr: num(p.e_mag_corr),
+    e_mag_corr_ext: num(p.e_mag_corr_ext ?? (p.extra_fields && p.extra_fields.e_mag_corr_ext)),
+    isdiffpos: num(p.isdiffpos),
+    corrected: p.corrected === true,
+    dubious: p.dubious === true,
+  };
+}
+
+function finkAlerceObjectShape(o) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  const num = (v) => finkNumOrNull(v);
+  const boolOrNull = (v) => (v === true || v === false ? v : null);
+  return {
+    oid: cleanStr(o.oid, 80),
+    ndethist: num(o.ndethist),
+    ncovhist: num(o.ncovhist),
+    ndet: num(o.ndet),
+    firstmjd: num(o.firstmjd ?? o.mjdstarthist),
+    lastmjd: num(o.lastmjd ?? o.mjdendhist),
+    mjdstarthist: num(o.mjdstarthist),
+    mjdendhist: num(o.mjdendhist),
+    deltajd: num(o.deltajd),
+    meanra: num(o.meanra),
+    meandec: num(o.meandec),
+    sigmara: num(o.sigmara),
+    sigmadec: num(o.sigmadec),
+    corrected: boolOrNull(o.corrected),
+    stellar: boolOrNull(o.stellar),
+    g_r_max: num(o.g_r_max),
+    g_r_max_corr: num(o.g_r_max_corr),
+    g_r_mean: num(o.g_r_mean),
+    g_r_mean_corr: num(o.g_r_mean_corr),
+  };
+}
+
+function finkAlerceLsstShape(o, ra, dec) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  const num = (v) => finkNumOrNull(v);
+  const meanra = num(o.meanra ?? o.ra);
+  const meandec = num(o.meandec ?? o.dec);
+  return {
+    oid: cleanStr(o.oid, 80),
+    tid: num(o.tid),
+    sid: num(o.sid),
+    meanra,
+    meandec,
+    sigmara: num(o.sigmara),
+    sigmadec: num(o.sigmadec),
+    separation_arcsec: finkSeparationArcsec(ra, dec, meanra, meandec),
+    firstmjd: num(o.firstmjd),
+    lastmjd: num(o.lastmjd),
+    deltamjd: num(o.deltamjd),
+    n_det: num(o.n_det),
+    n_forced: num(o.n_forced),
+    n_non_det: num(o.n_non_det),
+    stellar: o.stellar === true || o.stellar === false ? o.stellar : null,
+    class_name: cleanStr(o.class_name, 80),
+    classifier_name: cleanStr(o.classifier_name, 100),
+    classifier_version: cleanStr(o.classifier_version, 40),
+    probability: num(o.probability),
+    ranking: num(o.ranking),
+  };
+}
+
+async function finkAlerceFetchJson(url, timeoutMs = 20000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        accept: "application/json",
+        "user-agent": "cascn-member/1.0 (+https://member.cascn.us.ci)",
+      },
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      const snippet = cleanStr(text, 160);
+      const e = new Error(`HTTP ${res.status}${snippet ? `：${snippet}` : ""}`);
+      e.httpStatus = res.status;
+      throw e;
+    }
+    if (data === null) throw new Error("返回非 JSON 数据");
+    return data;
+  } catch (e) {
+    if (e && e.name === "AbortError") throw new Error("请求超时");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runAlerceCheck(objectId, ra, dec, radiusArcsec) {
+  const started = Date.now();
+  const oid = encodeURIComponent(objectId);
+  const ztfBase = "https://api.alerce.online";
+  const lsstQuery = `https://api-lsst.alerce.online/object_api/list_objects?survey=lsst&ra=${encodeURIComponent(String(ra))}&dec=${encodeURIComponent(String(dec))}&radius=${encodeURIComponent(String(radiusArcsec))}&page_size=50`;
+  const [objR, lcR, fpR, lsstR] = await Promise.allSettled([
+    finkAlerceFetchJson(`${ztfBase}/ztf/v1/objects/${oid}`),
+    finkAlerceFetchJson(`${ztfBase}/ztf/v1/objects/${oid}/lightcurve`),
+    finkAlerceFetchJson(`${ztfBase}/v2/lightcurve/forced-photometry/${oid}`),
+    finkAlerceFetchJson(lsstQuery),
+  ]);
+  const errOf = (r) => cleanStr(r && r.reason && (r.reason.message || r.reason), 260) || "请求失败";
+  if ([objR, lcR, fpR, lsstR].every((r) => r.status === "rejected")) {
+    throw new Error(cleanStr(`ALeRCE API 请求失败：ZTF ${errOf(objR)}；LSST ${errOf(lsstR)}`, 400));
+  }
+
+  const ztfErrors = [];
+  let ztfObj = null;
+  if (objR.status === "fulfilled") ztfObj = finkAlerceObjectShape(objR.value);
+  else ztfErrors.push(objR.reason && objR.reason.httpStatus === 404 ? "对象摘要：ALeRCE 未收录该 ZTF 对象" : `对象摘要：${errOf(objR)}`);
+
+  let detectionsAll = [];
+  let nonDetectionsAll = [];
+  if (lcR.status === "fulfilled" && lcR.value && typeof lcR.value === "object") {
+    const rawDets = Array.isArray(lcR.value.detections) ? lcR.value.detections : [];
+    const rawNdet = Array.isArray(lcR.value.non_detections) ? lcR.value.non_detections : [];
+    detectionsAll = rawDets.map(finkAlerceDetectionShape).filter(Boolean).sort((a, b) => (a.mjd ?? Infinity) - (b.mjd ?? Infinity));
+    nonDetectionsAll = rawNdet.map(finkAlerceNonDetShape).filter(Boolean).sort((a, b) => (a.mjd ?? Infinity) - (b.mjd ?? Infinity));
+  } else {
+    ztfErrors.push(`光变：${errOf(lcR)}`);
+  }
+
+  let fpAll = [];
+  if (fpR.status === "fulfilled") {
+    const rawFp = Array.isArray(fpR.value) ? fpR.value : [];
+    fpAll = rawFp.map(finkAlerceFpShape).filter(Boolean).sort((a, b) => (a.mjd ?? Infinity) - (b.mjd ?? Infinity));
+  } else {
+    ztfErrors.push(`强制测光：${errOf(fpR)}`);
+  }
+
+  const detections = detectionsAll.slice(-60);
+  const nonDetections = nonDetectionsAll.slice(-60);
+  const forcedPhotometry = fpAll.slice(-60);
+
+  let lsstOk = lsstR.status === "fulfilled";
+  let lsstError = "";
+  let lsstItems = [];
+  let lsstTotal = null;
+  let lsstCount = 0;
+  if (lsstOk) {
+    const data = lsstR.value;
+    const rawItems = data && Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
+    lsstTotal = finkNumOrNull(data && data.total);
+    lsstCount = rawItems.length;
+    lsstItems = rawItems.map((o) => finkAlerceLsstShape(o, ra, dec)).filter(Boolean)
+      .sort((a, b) => (a.separation_arcsec ?? Infinity) - (b.separation_arcsec ?? Infinity))
+      .slice(0, 30);
+  } else {
+    lsstError = errOf(lsstR);
+  }
+
+  return {
+    checked: true,
+    source: "ALeRCE API（ZTF v1 光变 + v2 强制测光；LSST multisurvey object_api）",
+    checked_at: new Date().toISOString(),
+    elapsed_sec: Math.round((Date.now() - started) / 100) / 10,
+    radius_arcsec: radiusArcsec,
+    ztf: {
+      found: !!(ztfObj || detectionsAll.length || fpAll.length),
+      oid: cleanStr(objectId, 80),
+      object: ztfObj,
+      n_detections: detectionsAll.length,
+      n_non_detections: nonDetectionsAll.length,
+      n_forced_photometry: fpAll.length,
+      last_detection: detectionsAll.length ? detectionsAll[detectionsAll.length - 1] : null,
+      last_non_detection: nonDetectionsAll.length ? nonDetectionsAll[nonDetectionsAll.length - 1] : null,
+      last_forced_photometry: fpAll.length ? fpAll[fpAll.length - 1] : null,
+      detections,
+      non_detections: nonDetections,
+      forced_photometry: forcedPhotometry,
+      errors: ztfErrors,
+    },
+    lsst: {
+      ok: lsstOk,
+      error: lsstError,
+      radius_arcsec: radiusArcsec,
+      n_objects: lsstCount,
+      total: lsstTotal,
+      items: lsstItems,
+    },
+  };
+}
+
 function finkGalaxyEntryShape(g) {
   if (!g || typeof g !== "object" || Array.isArray(g)) return null;
   const out = finkScalarMap(g, 90);
@@ -4654,6 +4889,98 @@ async function handleFink(request, env, user, path) {
       message: "已提交 SIMBAD 手动查询任务，等待 GitHub Action 返回结果…",
       candidate: detail.candidate,
     }, 202);
+  }
+
+  const acm = path.match(/^\/api\/fink\/alerts\/(\d+)\/alerce-check$/);
+  if (acm) {
+    if (request.method !== "POST") return bad("方法不允许", 405, "method_not_allowed");
+    const id = Number(acm[1]);
+    const alert = await finkAlertById(env, id);
+    if (!alert) return bad("Fink 候选不存在", 404, "not_found");
+    let body = {};
+    try { body = (await request.json()) || {}; } catch { body = {}; }
+    const meta = finkPayload(alert);
+    const objectId = cleanStr(meta.objectId || alert.object_id, 80);
+    if (!objectId) return bad("该候选缺少 objectId，无法查询 ALeRCE", 400, "bad_object_id");
+    const ra = finkNumOrNull(meta.ra);
+    const dec = finkNumOrNull(meta.dec);
+    if (ra === null || dec === null) return bad("该候选缺少 RA/Dec，无法查询 ALeRCE", 400, "bad_coords");
+    const radius = Math.max(10, Math.min(Number(body.radius_arcsec) || 300, 1800));
+    const now = new Date().toISOString();
+    const prevAc = meta.alerce_check && typeof meta.alerce_check === "object" ? meta.alerce_check : {};
+    meta.alerce_check = {
+      ...prevAc,
+      manual_status: "pending",
+      manual_requested_at: now,
+      manual_requested_by: user.username,
+      manual_radius_arcsec: radius,
+      manual_error: "",
+    };
+    meta.updated_at = now;
+    await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+      .bind(JSON.stringify(meta), id)
+      .run();
+    try {
+      const ac = await runAlerceCheck(objectId, ra, dec, radius);
+      const checkedAt = new Date().toISOString();
+      meta.alerce_check = {
+        ...ac,
+        checked: true,
+        checked_at: checkedAt,
+        manual_status: "done",
+        manual_checked_at: checkedAt,
+        manual_requested_at: now,
+        manual_requested_by: user.username,
+        manual_radius_arcsec: radius,
+        manual_error: "",
+        manual: {
+          source: "ALeRCE 公共 API（Worker 服务端直接请求，无 API Key）",
+          ztf_api: "https://api.alerce.online",
+          lsst_api: "https://api-lsst.alerce.online",
+          checked_at: checkedAt,
+          elapsed_sec: ac.elapsed_sec,
+          radius_arcsec: radius,
+          object_id: objectId,
+        },
+      };
+      meta.updated_at = checkedAt;
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id)
+        .run();
+      const detail = await candidateDetailShape(env, alert, meta);
+      const ztf = ac.ztf || {};
+      const lsst = ac.lsst || {};
+      const message = ztf.found
+        ? `ALeRCE 查询完成：ZTF ${Number(ztf.n_detections) || 0} 条探测 / ${Number(ztf.n_non_detections) || 0} 条未探测 / ${Number(ztf.n_forced_photometry) || 0} 条强制测光；LSST 半径内 ${Number(lsst.n_objects) || 0} 个对象`
+        : `ALeRCE 查询完成：未找到 ZTF 对象；LSST 半径内 ${Number(lsst.n_objects) || 0} 个对象`;
+      return json({
+        ok: true, saved: true, alert_id: id,
+        message,
+        alerce_check: meta.alerce_check,
+        candidate: detail.candidate,
+      });
+    } catch (e) {
+      const err = cleanStr(e && e.message ? e.message : e, 400) || "ALeRCE API 查询失败";
+      meta.alerce_check = {
+        ...prevAc,
+        manual_status: "failed",
+        manual_requested_at: now,
+        manual_requested_by: user.username,
+        manual_radius_arcsec: radius,
+        manual_error: err,
+        manual_failed_at: new Date().toISOString(),
+      };
+      meta.updated_at = new Date().toISOString();
+      await env.DB.prepare("UPDATE fink_alerts SET payload = ? WHERE id = ?")
+        .bind(JSON.stringify(meta), id)
+        .run();
+      const detail = await candidateDetailShape(env, alert, meta);
+      return json({
+        ok: false, error: "alerce_query_failed",
+        message: err,
+        candidate: detail.candidate,
+      }, 502);
+    }
   }
 
   const fpm = path.match(/^\/api\/fink\/alerts\/(\d+)\/(?:false-positive|dismiss)$/);
