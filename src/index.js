@@ -3148,6 +3148,8 @@ async function handleVerify(request, env, user, path, url) {
 
 const FINK_ALLOWED_PRED = ["SN", "variable", "TDE"];
 const FINK_TOPIC_DEFAULT = "fink_sn_candidates_ztf";
+const TNS_PUBLIC_CSV_URL = "https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip";
+const TNS_GUEST_UA = 'tns_marker{"tns_id":0,"type":"guest","name":"CASCN"}';
 
 function finkConfig(env) {
   const username = cleanStr(env.FINK_USERNAME, 120);
@@ -4038,6 +4040,34 @@ async function handleFinkInternal(request, env, url) {
     return bad("内部处理密钥未配置", 503, "fink_not_configured");
   }
   if (!verifySecretOk(request, env)) return bad("无权访问内部 Fink 接口", 403, "forbidden");
+
+  if (path === "/api/fink/internal/tns-csv.zip") {
+    if (request.method !== "GET") return bad("方法不允许", 405, "method_not_allowed");
+    let lastErr = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const upstream = await fetch(TNS_PUBLIC_CSV_URL, {
+          headers: { "User-Agent": TNS_GUEST_UA, "Accept": "application/zip" },
+          redirect: "follow",
+        });
+        if (upstream.ok && upstream.body) {
+          return new Response(upstream.body, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/zip",
+              "Content-Disposition": 'inline; filename="tns_public_objects.csv.zip"',
+              "Cache-Control": "no-store",
+            },
+          });
+        }
+        lastErr = `TNS HTTP ${upstream.status}`;
+        await upstream.body?.cancel();
+      } catch (e) {
+        lastErr = e && e.message ? e.message : String(e);
+      }
+    }
+    return bad(`TNS 公共 CSV 代理下载失败：${lastErr}`, 502, "tns_csv_proxy_failed");
+  }
 
   const jm = path.match(/^\/api\/fink\/internal\/job\/(\d+)$/);
   if (jm) {
