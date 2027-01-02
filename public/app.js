@@ -1999,6 +1999,369 @@ function candMjdUtc(mjd) {
   return candJdUtc(n + 2400000.5);
 }
 
+
+const ALERCE_LC_BAND_COLORS = {
+  g: "#4fd16a",
+  r: "#ff6b6b",
+  i: "#ffb454",
+  other: "#9fb3d1",
+};
+
+function alerceLcNum(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function alerceLcBandFromFid(fid) {
+  const n = Number(fid);
+  if (n === 1) return "g";
+  if (n === 2) return "r";
+  if (n === 3) return "i";
+  return "other";
+}
+
+function alerceLcBandLabel(p) {
+  return p.band === "other"
+    ? (p.fid !== null && p.fid !== undefined ? `filter ${p.fid}` : "未知滤光片")
+    : p.band;
+}
+
+function alerceLcBandColor(band) {
+  return ALERCE_LC_BAND_COLORS[band] || ALERCE_LC_BAND_COLORS.other;
+}
+
+function alerceLcPoints(ztf, opts = {}) {
+  const mode = opts.mode === "corr" ? "corr" : "mag";
+  const showFp = opts.showFp !== false;
+  const showNdet = opts.showNdet !== false;
+  const bands = opts.bands && typeof opts.bands === "object" ? opts.bands : {};
+  const bandOk = (band) => band === "other" || bands[band] !== false;
+  const det = [];
+  const fps = [];
+  const ndets = [];
+
+  for (const d of Array.isArray(ztf && ztf.detections) ? ztf.detections : []) {
+    const mjd = alerceLcNum(d.mjd);
+    if (mjd === null) continue;
+    let mag = mode === "corr" ? alerceLcNum(d.magpsf_corr) : alerceLcNum(d.magpsf);
+    let err = mode === "corr" ? alerceLcNum(d.sigmapsf_corr) : alerceLcNum(d.sigmapsf);
+    if (mag === null) {
+      mag = alerceLcNum(d.magpsf);
+      err = alerceLcNum(d.sigmapsf);
+    }
+    if (mag === null || mag < 0 || mag > 35) continue;
+    if (err !== null && (err <= 0 || err > 10)) err = null;
+    const fid = alerceLcNum(d.fid);
+    const band = alerceLcBandFromFid(fid);
+    if (!bandOk(band)) continue;
+    det.push({
+      kind: "det",
+      mjd,
+      mag,
+      err,
+      fid,
+      band,
+      dubious: !!d.dubious,
+      candid: d.candid || "",
+    });
+  }
+
+  if (showFp) {
+    for (const p of Array.isArray(ztf && ztf.forced_photometry) ? ztf.forced_photometry : []) {
+      const mjd = alerceLcNum(p.mjd);
+      if (mjd === null) continue;
+      let mag = mode === "corr" ? alerceLcNum(p.mag_corr) : alerceLcNum(p.mag);
+      let err = null;
+      if (mode === "corr") {
+        const ec = alerceLcNum(p.e_mag_corr);
+        const ex = alerceLcNum(p.e_mag_corr_ext);
+        err = ec !== null && ec > 0 && ec <= 10 ? ec : (ex !== null && ex > 0 && ex <= 10 ? ex : null);
+      } else {
+        const em = alerceLcNum(p.e_mag);
+        err = em !== null && em > 0 && em <= 10 ? em : null;
+      }
+      if (mag === null) {
+        mag = mode === "corr" ? alerceLcNum(p.mag) : alerceLcNum(p.mag_corr);
+      }
+      if (mag === null || mag < 0 || mag > 35) continue;
+      const fid = alerceLcNum(p.fid);
+      const band = alerceLcBandFromFid(fid);
+      if (!bandOk(band)) continue;
+      fps.push({
+        kind: "fp",
+        mjd,
+        mag,
+        err,
+        fid,
+        band,
+        dubious: !!p.dubious,
+        candid: p.candid || "",
+      });
+    }
+  }
+
+  if (showNdet) {
+    for (const n of Array.isArray(ztf && ztf.non_detections) ? ztf.non_detections : []) {
+      const mjd = alerceLcNum(n.mjd);
+      const lim = alerceLcNum(n.diffmaglim);
+      if (mjd === null || lim === null || lim < 5 || lim > 35) continue;
+      const fid = alerceLcNum(n.fid);
+      const band = alerceLcBandFromFid(fid);
+      if (!bandOk(band)) continue;
+      ndets.push({
+        kind: "ndet",
+        mjd,
+        mag: lim,
+        err: null,
+        fid,
+        band,
+        dubious: false,
+        candid: "",
+      });
+    }
+  }
+
+  const byMjd = (a, b) => a.mjd - b.mjd;
+  det.sort(byMjd);
+  fps.sort(byMjd);
+  ndets.sort(byMjd);
+  return { mode, det, fp: fps, ndet: ndets };
+}
+
+function alerceLcNiceTicks(min, max, target = 6) {
+  const span = max - min;
+  if (!(span > 0)) return { ticks: [min], step: 1 };
+  const raw = span / Math.max(1, target);
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / pow;
+  let step;
+  if (norm <= 1) step = 1 * pow;
+  else if (norm <= 2) step = 2 * pow;
+  else if (norm <= 2.5) step = 2.5 * pow;
+  else if (norm <= 5) step = 5 * pow;
+  else step = 10 * pow;
+  const start = Math.ceil(min / step) * step;
+  const ticks = [];
+  for (let v = start; v <= max + step * 1e-6; v += step) ticks.push(v);
+  return { ticks, step };
+}
+
+function alerceLcTip(p, mode) {
+  const band = alerceLcBandLabel(p);
+  const time = candMjdUtc(p.mjd) || "—";
+  const mjd = fmtNum(p.mjd, 5);
+  if (p.kind === "ndet") {
+    return `ZTF ${band} 未探测上限\n${time}\nMJD ${mjd}\nlimit ${fmtNum(p.mag, 2)} mag`;
+  }
+  const errText = p.err !== null && p.err !== undefined ? ` ± ${fmtNum(p.err, 3)}` : "";
+  const kindText = p.kind === "fp" ? "强制测光" : "探测";
+  const corrText = mode === "corr" ? "（校正星等）" : "（观测星等）";
+  return `ZTF ${band} ${kindText}${corrText}\n${time}\nMJD ${mjd}\nmag ${fmtNum(p.mag, 3)}${errText}${p.dubious ? "\ndubious" : ""}`;
+}
+
+function alerceLcSvg(ztf, state = {}) {
+  const pts = alerceLcPoints(ztf, state);
+  const all = [...pts.det, ...pts.fp, ...pts.ndet];
+  if (!all.length) {
+    return '<div class="alerce-lc-empty">当前波段 / 图层筛选下没有可绘制的光变点。</div>';
+  }
+  const W = 860, H = 350;
+  const L = 58, R = 18, T = 20, B = 48;
+  const plotW = W - L - R;
+  const plotH = H - T - B;
+
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const p of all) {
+    xmin = Math.min(xmin, p.mjd);
+    xmax = Math.max(xmax, p.mjd);
+    ymin = Math.min(ymin, p.mag);
+    ymax = Math.max(ymax, p.mag);
+  }
+  const xSpan = xmax - xmin;
+  const xPad = xSpan > 0 ? Math.max(0.5, xSpan * 0.04) : 3;
+  xmin -= xPad;
+  xmax += xPad;
+  const ySpan = ymax - ymin;
+  const yPad = Math.max(0.25, (ySpan > 0 ? ySpan : 1) * 0.12);
+  ymin -= yPad;
+  ymax += yPad;
+  if (ymax - ymin < 1) {
+    const mid = (ymin + ymax) / 2;
+    ymin = mid - 0.5;
+    ymax = mid + 0.5;
+  }
+
+  const sx = (mjd) => L + ((mjd - xmin) / (xmax - xmin)) * plotW;
+  // 星等轴反向：数值越小（越亮）越靠上
+  const sy = (mag) => T + ((mag - ymin) / (ymax - ymin)) * plotH;
+  const xAxis = alerceLcNiceTicks(xmin, xmax, 6);
+  const yAxis = alerceLcNiceTicks(ymin, ymax, 6);
+  const xFmt = (v) => xAxis.step >= 1 ? v.toFixed(0) : v.toFixed(1);
+  const yFmt = (v) => yAxis.step >= 0.1 ? v.toFixed(1) : v.toFixed(2);
+
+  let grid = "";
+  for (const t of xAxis.ticks) {
+    if (t < xmin || t > xmax) continue;
+    const x = sx(t);
+    grid += `<line x1="${x.toFixed(2)}" y1="${T}" x2="${x.toFixed(2)}" y2="${T + plotH}" stroke="rgba(160,190,255,.10)" stroke-width="1"/>`;
+    grid += `<text x="${x.toFixed(2)}" y="${T + plotH + 19}" text-anchor="middle" class="alerce-lc-tick">${xFmt(t)}</text>`;
+  }
+  for (const t of yAxis.ticks) {
+    if (t < ymin || t > ymax) continue;
+    const y = sy(t);
+    grid += `<line x1="${L}" y1="${y.toFixed(2)}" x2="${L + plotW}" y2="${y.toFixed(2)}" stroke="rgba(160,190,255,.10)" stroke-width="1"/>`;
+    grid += `<text x="${L - 8}" y="${(y + 4).toFixed(2)}" text-anchor="end" class="alerce-lc-tick">${yFmt(t)}</text>`;
+  }
+
+  const markGroup = (p) => {
+    const x = sx(p.mjd), y = sy(p.mag);
+    const color = alerceLcBandColor(p.band);
+    const tip = alerceLcTip(p, pts.mode);
+    const tipAttr = esc(tip).replace(/\n/g, "&#10;");
+    let shape = "";
+    if (p.kind === "ndet") {
+      shape = `<path d="M ${(x - 4.6).toFixed(2)} ${(y - 4.2).toFixed(2)} L ${(x + 4.6).toFixed(2)} ${(y - 4.2).toFixed(2)} L ${x.toFixed(2)} ${(y + 4.4).toFixed(2)} Z" fill="${color}" opacity=".62"/>`;
+    } else {
+      let errBar = "";
+      if (p.err !== null && p.err !== undefined && p.err > 0 && p.err <= 1.0) {
+        const y1 = sy(p.mag - p.err), y2 = sy(p.mag + p.err);
+        errBar = `<line x1="${x.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x.toFixed(2)}" y2="${y2.toFixed(2)}" stroke="${color}" stroke-width="1.2" opacity=".62"/>`;
+        if (p.kind === "det") {
+          errBar += `<line x1="${(x - 2.5).toFixed(2)}" y1="${y1.toFixed(2)}" x2="${(x + 2.5).toFixed(2)}" y2="${y1.toFixed(2)}" stroke="${color}" stroke-width="1.2" opacity=".62"/>`;
+          errBar += `<line x1="${(x - 2.5).toFixed(2)}" y1="${y2.toFixed(2)}" x2="${(x + 2.5).toFixed(2)}" y2="${y2.toFixed(2)}" stroke="${color}" stroke-width="1.2" opacity=".62"/>`;
+        }
+      }
+      if (p.kind === "fp") {
+        shape = `${errBar}<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="3.2" fill="${color}" fill-opacity=".55" stroke="${color}" stroke-width="1.2"${p.dubious ? ' stroke-dasharray="2 2"' : ""}/>`;
+      } else {
+        shape = `${errBar}<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="4.1" fill="${color}" stroke="#0a1020" stroke-width="1.1"${p.dubious ? ' opacity=".7"' : ""}/>`;
+      }
+    }
+    return `<g class="alerce-lc-mark alerce-lc-${p.kind}" data-tip="${tipAttr}" tabindex="0"><title>${esc(tip)}</title>${shape}</g>`;
+  };
+
+  let marks = "";
+  for (const p of pts.ndet) marks += markGroup(p);
+  for (const p of pts.fp) marks += markGroup(p);
+  for (const p of pts.det) marks += markGroup(p);
+
+  const countText = `绘制：探测 ${pts.det.length} · 强制测光 ${pts.fp.length} · 未探测上限 ${pts.ndet.length}`;
+  return `<div class="alerce-lc-chart-note">${esc(countText)}</div>
+    <svg class="alerce-lc-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="ALeRCE ZTF 历史光变曲线">
+      <defs><clipPath id="alerce-lc-clip"><rect x="${L}" y="${T}" width="${plotW}" height="${plotH}"/></clipPath></defs>
+      <g class="alerce-lc-grid">${grid}</g>
+      <line x1="${L}" y1="${T + plotH}" x2="${L + plotW}" y2="${T + plotH}" stroke="rgba(160,190,255,.28)" stroke-width="1"/>
+      <line x1="${L}" y1="${T}" x2="${L}" y2="${T + plotH}" stroke="rgba(160,190,255,.28)" stroke-width="1"/>
+      <text x="${L + plotW / 2}" y="${H - 8}" text-anchor="middle" class="alerce-lc-axis-label">MJD</text>
+      <text x="16" y="${T + plotH / 2}" text-anchor="middle" transform="rotate(-90 16 ${T + plotH / 2})" class="alerce-lc-axis-label">视星等（越亮越靠上）</text>
+      <g clip-path="url(#alerce-lc-clip)">${marks}</g>
+    </svg>`;
+}
+
+function alerceLightcurveShell(ztf) {
+  const detN = Array.isArray(ztf && ztf.detections) ? ztf.detections.length : 0;
+  const ndetN = Array.isArray(ztf && ztf.non_detections) ? ztf.non_detections.length : 0;
+  const fpN = Array.isArray(ztf && ztf.forced_photometry) ? ztf.forced_photometry.length : 0;
+  if (!detN && !ndetN && !fpN) return "";
+  return `<div class="alerce-lc-panel" data-alerce-lc>
+    <div class="alerce-lc-head">
+      <div>
+        <h4 class="cand-subhead">ALeRCE ZTF 历史光变图</h4>
+        <p class="hint">按 ALeRCE 返回数据绘制，已保存 ${detN} 条探测 / ${ndetN} 条未探测 / ${fpN} 条强制测光；g / r / i 波段分色，纵轴为反向星等轴（越亮越靠上），横轴为 MJD。</p>
+      </div>
+      <div class="alerce-lc-legend" aria-label="图例">
+        <span><i class="alerce-lc-symbol alerce-lc-symbol-det"></i>探测</span>
+        <span><i class="alerce-lc-symbol alerce-lc-symbol-ndet"></i>未探测上限</span>
+        <span><i class="alerce-lc-symbol alerce-lc-symbol-fp"></i>强制测光</span>
+      </div>
+    </div>
+    <div class="alerce-lc-toolbar">
+      <div class="alerce-lc-seg" role="group" aria-label="星等类型">
+        <button type="button" data-alerce-lc-mode="mag">观测星等</button>
+        <button type="button" data-alerce-lc-mode="corr" class="is-active">校正星等</button>
+      </div>
+      <div class="alerce-lc-bands" role="group" aria-label="波段">
+        <label class="alerce-lc-check"><input type="checkbox" data-alerce-lc-band="g" checked><i class="alerce-lc-band" style="background:${ALERCE_LC_BAND_COLORS.g}"></i>g</label>
+        <label class="alerce-lc-check"><input type="checkbox" data-alerce-lc-band="r" checked><i class="alerce-lc-band" style="background:${ALERCE_LC_BAND_COLORS.r}"></i>r</label>
+        <label class="alerce-lc-check"><input type="checkbox" data-alerce-lc-band="i" checked><i class="alerce-lc-band" style="background:${ALERCE_LC_BAND_COLORS.i}"></i>i</label>
+      </div>
+      <span class="alerce-lc-sep" aria-hidden="true"></span>
+      <label class="alerce-lc-check"><input type="checkbox" data-alerce-lc-layer="fp" checked> 强制测光</label>
+      <label class="alerce-lc-check"><input type="checkbox" data-alerce-lc-layer="ndet" checked> 未探测上限</label>
+    </div>
+    <div class="alerce-lc-scroll-hint">左右滑动图表可查看完整时间范围</div>
+    <div class="alerce-lc-chart"></div>
+    <div class="alerce-lc-tooltip" hidden></div>
+  </div>`;
+}
+
+function bindAlerceLightcurve(root, ztf) {
+  const panel = root.querySelector("[data-alerce-lc]");
+  if (!panel) return;
+  const chart = panel.querySelector(".alerce-lc-chart");
+  const tipEl = panel.querySelector(".alerce-lc-tooltip");
+  if (!chart) return;
+  const state = { mode: "corr", showFp: true, showNdet: true, bands: { g: true, r: true, i: true } };
+  const draw = () => { chart.innerHTML = alerceLcSvg(ztf, state); };
+
+  panel.querySelectorAll("[data-alerce-lc-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.mode = btn.dataset.alerceLcMode === "corr" ? "corr" : "mag";
+      panel.querySelectorAll("[data-alerce-lc-mode]").forEach((b) => b.classList.toggle("is-active", b === btn));
+      draw();
+    });
+  });
+  panel.querySelectorAll("[data-alerce-lc-layer]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (cb.dataset.alerceLcLayer === "fp") state.showFp = cb.checked;
+      if (cb.dataset.alerceLcLayer === "ndet") state.showNdet = cb.checked;
+      draw();
+    });
+  });
+  panel.querySelectorAll("[data-alerce-lc-band]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const band = cb.dataset.alerceLcBand;
+      if (band === "g" || band === "r" || band === "i") state.bands[band] = cb.checked;
+      draw();
+    });
+  });
+
+  const hideTip = () => { if (tipEl) tipEl.hidden = true; };
+  const showTip = (ev) => {
+    if (!tipEl) return;
+    const mark = ev.target && ev.target.closest ? ev.target.closest(".alerce-lc-mark") : null;
+    if (!mark) { hideTip(); return; }
+    const text = mark.getAttribute("data-tip") || "";
+    if (!text) { hideTip(); return; }
+    tipEl.textContent = text;
+    tipEl.hidden = false;
+    const rect = panel.getBoundingClientRect();
+    let left = ev.clientX - rect.left + 14;
+    let top = ev.clientY - rect.top + 14;
+    const tw = tipEl.offsetWidth || 220;
+    const th = tipEl.offsetHeight || 96;
+    if (left + tw > rect.width - 8) left = Math.max(8, ev.clientX - rect.left - tw - 14);
+    if (top + th > rect.height - 8) top = Math.max(8, ev.clientY - rect.top - th - 14);
+    tipEl.style.left = `${left}px`;
+    tipEl.style.top = `${top}px`;
+  };
+  chart.addEventListener("pointermove", showTip);
+  chart.addEventListener("pointerover", showTip);
+  chart.addEventListener("pointerleave", hideTip);
+  chart.addEventListener("focusin", (ev) => {
+    const mark = ev.target && ev.target.closest ? ev.target.closest(".alerce-lc-mark") : null;
+    if (!mark || !tipEl) return;
+    tipEl.textContent = mark.getAttribute("data-tip") || "";
+    tipEl.hidden = false;
+    tipEl.style.left = "12px";
+    tipEl.style.top = "12px";
+  });
+  chart.addEventListener("focusout", hideTip);
+
+  draw();
+}
+
 function candKvRows(rows) {
   const list = (rows || []).filter(Boolean);
   if (!list.length) return '<p class="hint">暂无数据。</p>';
@@ -2637,6 +3000,8 @@ async function renderFinkCandidate(root) {
     if (ac.manual_requested_by) alerceRows.push(["最近提交人", esc(ac.manual_requested_by)]);
   }
 
+  const alerceChartHtml = ac && ac.checked && alZtf ? alerceLightcurveShell(alZtf) : "";
+
   const alerceDetections = Array.isArray(alZtf && alZtf.detections) ? alZtf.detections : [];
   let alerceDetHtml = "";
   if (alerceDetections.length) {
@@ -2979,6 +3344,7 @@ async function renderFinkCandidate(root) {
           ${alerceBadge}
         </div>
         ${ac && ac.checked ? candKvRows(alerceRows) : '<p class="hint">尚未查询 ALeRCE。点击下方按钮获取 ALeRCE 的 ZTF 光变与 LSST 交叉匹配结果。</p>'}
+        ${alerceChartHtml}
         ${alerceDetHtml}
         ${alerceNotHtml}
         ${alerceFpHtml}
@@ -3117,6 +3483,7 @@ async function renderFinkCandidate(root) {
       await renderFinkCandidate(root);
     });
   }
+  bindAlerceLightcurve(root, alZtf);
   const alerceBtn = $("#cand-alerce-btn", root);
   if (alerceBtn) {
     alerceBtn.addEventListener("click", async () => {

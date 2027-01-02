@@ -861,6 +861,70 @@ details[open] > summary .fink-scan-chevron { transform: rotate(90deg); }
   .fink-history-details > .fink-history-summary { padding: 0; }
 }
 
+/* ALeRCE 历史光变图 */
+.alerce-lc-panel {
+  position: relative;
+  margin-top: 14px;
+  padding: 12px 14px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(4, 8, 18, .55);
+}
+.alerce-lc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.alerce-lc-head .cand-subhead { margin: 0; }
+.alerce-lc-head .hint { margin: 4px 0 0; max-width: 580px; }
+.alerce-lc-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-size: .75rem; color: var(--muted); }
+.alerce-lc-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.alerce-lc-band { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.alerce-lc-symbol { display: inline-block; flex: none; }
+.alerce-lc-symbol-det { width: 8px; height: 8px; border-radius: 50%; background: var(--text); }
+.alerce-lc-symbol-ndet { width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 7px solid var(--muted); }
+.alerce-lc-symbol-fp { width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--muted); background: transparent; }
+.alerce-lc-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 10px; }
+.alerce-lc-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+.alerce-lc-seg button { border: 0; background: transparent; color: var(--muted); padding: 4px 10px; font-size: .78rem; cursor: pointer; }
+.alerce-lc-seg button + button { border-left: 1px solid var(--border); }
+.alerce-lc-seg button.is-active { background: rgba(138, 180, 255, .18); color: var(--text); }
+.alerce-lc-seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.alerce-lc-check { display: inline-flex; align-items: center; gap: 5px; font-size: .78rem; color: var(--muted); cursor: pointer; user-select: none; }
+.alerce-lc-check input { accent-color: var(--accent); }
+.alerce-lc-bands { display: inline-flex; align-items: center; gap: 10px; }
+.alerce-lc-sep { width: 1px; height: 16px; background: var(--border); }
+.alerce-lc-scroll-hint { display: none; margin-top: 7px; font-size: .72rem; color: var(--muted); }
+.alerce-lc-chart { margin-top: 8px; }
+.alerce-lc-chart-note { margin-bottom: 2px; text-align: right; font-size: .74rem; color: var(--muted); }
+.alerce-lc-svg { display: block; width: 100%; height: auto; overflow: visible; }
+.alerce-lc-tick { fill: #8fa3c8; font-size: 11px; font-variant-numeric: tabular-nums; }
+.alerce-lc-axis-label { fill: #8fa3c8; font-size: 12px; }
+.alerce-lc-mark { outline: none; cursor: pointer; }
+.alerce-lc-mark:focus-visible circle,
+.alerce-lc-mark:focus-visible path { filter: drop-shadow(0 0 4px rgba(138, 180, 255, .95)); }
+.alerce-lc-tooltip {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  max-width: 290px;
+  padding: 8px 10px;
+  border: 1px solid rgba(160, 190, 255, .35);
+  border-radius: 8px;
+  background: rgba(8, 13, 28, .96);
+  color: var(--text);
+  font-size: .76rem;
+  line-height: 1.5;
+  white-space: pre-line;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .4);
+}
+.alerce-lc-empty { padding: 18px 10px; text-align: center; color: var(--muted); font-size: .84rem; }
+@media (max-width: 640px) {
+  .alerce-lc-panel { padding: 10px; }
+  .alerce-lc-chart-note { text-align: left; }
+  .alerce-lc-legend { gap: 5px 9px; }
+  .alerce-lc-scroll-hint { display: block; }
+  .alerce-lc-chart { overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: thin; }
+  .alerce-lc-svg { min-width: 700px; }
+  .alerce-lc-sep { display: none; }
+}
+
 /* Fink 候选详情页（/psn-<objectId>） */
 .fink-candidate-title { color: var(--text); text-decoration: none; display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
 .fink-candidate-title:hover { color: var(--accent); }
