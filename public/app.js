@@ -1675,6 +1675,14 @@ async function renderFinkVet(root) {
 /* ---------- Fink 候选详情页（/psn-<objectId>） ---------- */
 
 let candidatePollTimer = null;
+let candNavScrollHandler = null;
+
+function stopCandidateNavSpy() {
+  if (candNavScrollHandler) {
+    window.removeEventListener("scroll", candNavScrollHandler);
+    candNavScrollHandler = null;
+  }
+}
 
 function finkSlugJs(objectId) {
   return String(objectId || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
@@ -2126,6 +2134,7 @@ function candSimbadMatchesHtml(matches, nearest) {
 
 async function renderFinkCandidate(root) {
   stopCandidatePolling();
+  stopCandidateNavSpy();
   const cur = state.candidate || parseCandidatePath();
   if (!cur) {
     root.innerHTML = '<section class="card"><button class="btn btn-ghost cand-back" type="button">← 返回 Fink 查验</button><p class="hint err" style="margin-top:10px">候选页面地址无效。</p></section>';
@@ -2588,7 +2597,7 @@ async function renderFinkCandidate(root) {
     </tr>`;
   }).join("");
 
-  const scanCard = scan ? `<section class="card">
+  const scanCard = scan ? `<section class="card" id="cand-sec-scan">
     <h3>所属 Fink 查验 #${esc(scan.id)}</h3>
     ${candKvRows([
       ["警报流 topic", `<span class="mono">${esc(scan.topic || "—")}</span>`],
@@ -2602,9 +2611,80 @@ async function renderFinkCandidate(root) {
     ])}
   </section>` : "";
 
+  let tnsNavNote = "未核查", tnsNavTone = "muted";
+  if (tc || tm) {
+    const tnsKnown = !!(tc && tc.known);
+    tnsNavNote = `${tm ? "手动" : "自动"}：${tnsKnown ? "已知" : "非已知"}`;
+    tnsNavTone = tnsKnown ? "high" : "ok";
+  }
+  let vsxNavNote = "未核查", vsxNavTone = "muted";
+  if (gStatus === "pending") { vsxNavNote = "查询中…"; vsxNavTone = "urgent"; }
+  else if (gStatus === "failed") { vsxNavNote = "查询失败"; vsxNavTone = "high"; }
+  else if (gStatus === "done" || (gc && gc.checked)) {
+    if (gc && gc.variable) { vsxNavNote = "已知变星"; vsxNavTone = "high"; }
+    else { vsxNavNote = "非已知"; vsxNavTone = "ok"; }
+  }
+  let simbadNavNote = "未核查", simbadNavTone = "muted";
+  if (bStatus === "pending") { simbadNavNote = "查询中…"; simbadNavTone = "urgent"; }
+  else if (bStatus === "failed") { simbadNavNote = "查询失败"; simbadNavTone = "high"; }
+  else if (simbadNearest) { simbadNavNote = `命中 ${simbadNearest.main_id || "对象"}`; simbadNavTone = "ok"; }
+  else if ((sb && sb.checked) || bStatus === "done") { simbadNavNote = "半径内无对象"; simbadNavTone = "muted"; }
+  let alerceNavNote = "未查询", alerceNavTone = "muted";
+  if (alStatus === "pending") { alerceNavNote = "查询中…"; alerceNavTone = "urgent"; }
+  else if (alStatus === "failed") { alerceNavNote = "查询失败"; alerceNavTone = "high"; }
+  else if (ac && ac.checked) {
+    if (alZtf && alZtf.found) {
+      alerceNavNote = `ZTF ${Number(alZtf.n_detections) || 0} 探测`;
+      if (alLsst && alLsst.ok && Number(alLsst.n_objects)) alerceNavNote += ` · LSST ${Number(alLsst.n_objects)}`;
+      alerceNavTone = "ok";
+    } else { alerceNavNote = "未见 ZTF 对象"; alerceNavTone = "muted"; }
+  }
+  let galaxyNavNote = "未查询", galaxyNavTone = "muted";
+  if (sStatus === "pending") { galaxyNavNote = "查询中…"; galaxyNavTone = "urgent"; }
+  else if (sStatus === "failed") { galaxyNavNote = "查询失败"; galaxyNavTone = "high"; }
+  else if (galaxyCats.length) {
+    const navHits = galaxyCats.filter((c) => c.ok && c.nearest && c.nearest.separation_arcsec !== null && c.nearest.separation_arcsec !== undefined)
+      .sort((a, b) => Number(a.nearest.separation_arcsec) - Number(b.nearest.separation_arcsec));
+    if (navHits.length) {
+      galaxyNavNote = `最近 ${navHits[0].short_name || navHits[0].id} ${fmtNum(navHits[0].nearest.separation_arcsec, 2)}″`;
+      galaxyNavTone = "ok";
+    } else if (galaxyCats.some((c) => c.ok)) { galaxyNavNote = "半径内无星系"; galaxyNavTone = "muted"; }
+    else { galaxyNavNote = "查询失败"; galaxyNavTone = "high"; }
+  }
+  const candNavLink = (id, label, note = "", tone = "muted") => `<a class="cand-nav-link" href="#${id}" data-cand-nav="${id}"><span class="cand-nav-row"><span class="cand-nav-dot is-${tone}"></span><span class="cand-nav-label">${esc(label)}</span></span>${note ? `<span class="cand-nav-note">${esc(note)}</span>` : ""}</a>`;
+  const candSidebarHtml = `
+    <aside class="cand-sidebar" aria-label="候选页面导航">
+      <div class="cand-sidebar-inner">
+        <div class="cand-sidebar-head">页面导航</div>
+        <div class="cand-sidebar-group">
+          <div class="cand-sidebar-title">概览</div>
+          ${candNavLink("cand-sec-images", "候选三视图")}
+          ${candNavLink("cand-sec-aster", "ASTER 判断")}
+          ${candNavLink("cand-sec-params", "核心观测参数")}
+        </div>
+        <div class="cand-sidebar-group">
+          <div class="cand-sidebar-title">外部核查</div>
+          ${candNavLink("cand-sec-tns", "TNS 核查", tnsNavNote, tnsNavTone)}
+          ${candNavLink("cand-sec-vsx", `${varLabel} 变星`, vsxNavNote, vsxNavTone)}
+          ${candNavLink("cand-sec-simbad", "SIMBAD", simbadNavNote, simbadNavTone)}
+          ${candNavLink("cand-sec-alerce", "ALeRCE / LSST", alerceNavNote, alerceNavTone)}
+          ${candNavLink("cand-sec-galaxy", "宿主星系", galaxyNavNote, galaxyNavTone)}
+        </div>
+        <div class="cand-sidebar-group">
+          <div class="cand-sidebar-title">数据与记录</div>
+          ${scan ? candNavLink("cand-sec-scan", "所属查验", `#${scan.id}`, "muted") : ""}
+          ${candNavLink("cand-sec-fink", "Fink 详细参数")}
+          ${candNavLink("cand-sec-history", "历史光变", prv.length ? `${prv.length} 条` : "无", "muted")}
+          ${candNavLink("cand-sec-related", "其他回传记录", related.length ? `${related.length} 条` : "无", "muted")}
+          ${candNavLink("cand-sec-json", "完整回传 JSON")}
+        </div>
+        <a href="#cand-top" class="cand-sidebar-top" data-cand-nav="cand-top">↑ 回到顶部</a>
+      </div>
+    </aside>`;
+
   root.innerHTML = `
     <div class="cand-page">
-      <section class="card highlight cand-header">
+      <section class="card highlight cand-header" id="cand-top">
         <div class="cand-topbar">
           <button class="btn btn-ghost cand-back" type="button">← 返回 Fink 查验</button>
           <div class="cand-top-actions">
@@ -2633,7 +2713,9 @@ async function renderFinkCandidate(root) {
         <p class="meta cand-header-meta">回传时间：${esc(fmtTime(a.created_at) || "—")}${scan ? ` · 所属查验 #${esc(scan.id)}` : ""}${a.candid ? ` · candid ${esc(a.candid)}` : ""}</p>
       </section>
 
-      <section class="card">
+      ${candSidebarHtml}
+
+      <section class="card" id="cand-sec-images">
         <h3>候选三视图</h3>
         ${a.image_url
           ? `<div class="fink-triplet-wrap cand-triplet-wrap"><img class="fink-triplet" src="${esc(a.image_url)}" alt="${esc(objectId)} 三视图：Science / Template / Difference" /></div>
@@ -2641,7 +2723,7 @@ async function renderFinkCandidate(root) {
           : '<p class="hint">本条记录没有保存三视图（渲染失败或旧记录）。</p>'}
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-aster">
         <h3>ASTER 判断</h3>
         ${candProbGrid(p)}
         ${candKvRows([
@@ -2655,7 +2737,7 @@ async function renderFinkCandidate(root) {
         <p class="hint">ASTER 四分类概率由 Fink 候选警报经 ASTER 模型计算：bogus / SN / variable / TDE。只有 TNS 与 VSX（旧记录为 Gaia DR4）均未知的 SN / 变星 / TDE 才回传到本页。</p>
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-params">
         <h3>核心观测参数</h3>
         ${candKvRows([
           ["objectId", `<span class="mono">${esc(objectId)}</span>`],
@@ -2672,7 +2754,7 @@ async function renderFinkCandidate(root) {
         ])}
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-tns">
         <div class="cand-section-head">
           <div><h3>TNS 已知天体核查</h3><p class="hint">自动核查使用每日公开 CSV；手动按钮直接调用 TNS API（坐标搜索 + 内部名搜索，并拉取对象详情）。</p></div>
           ${tnsBadge}
@@ -2686,7 +2768,7 @@ async function renderFinkCandidate(root) {
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-vsx">
         <div class="cand-section-head">
           <div><h3>${esc(varLabel)} 已知变星核查</h3><p class="hint">${gcIsVsx
             ? '变星核查使用 <strong>AAVSO VSX</strong>（经 HEASARC <span class="mono">aavsovsx</span> VO 锥形搜索，AAVSO VSX 镜像）；返回半径内所有 VSX 变星（名称、变星类型、周期、最大亮度星等、光谱型、参考文献），手动查询由公开仓库 GitHub Action 执行。'
@@ -2705,7 +2787,7 @@ async function renderFinkCandidate(root) {
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-simbad">
         <div class="cand-section-head">
           <div><h3>SIMBAD 天体识别与交叉证认</h3><p class="hint">通过 <strong>CDS SIMBAD TAP</strong>（CfA Harvard / IDIA 镜像）对候选位置做锥形搜索，返回半径内目标的 SIMBAD 主名、天体类型、角距、红移 / 视向速度、光谱型、形态类型、别名标识符、星等与文献引用数；手动查询由公开仓库 GitHub Action 在 GitHub runner 执行并回传。</p></div>
           ${simbadBadge}
@@ -2723,7 +2805,7 @@ async function renderFinkCandidate(root) {
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-alerce">
         <div class="cand-section-head">
           <div><h3>ALeRCE 光变与 LSST 交叉核查</h3><p class="hint">通过 <strong>ALeRCE 公共 HTTP API</strong> 查询 ZTF 对象摘要（<span class="mono">api.alerce.online/ztf/v1</span>）、探测 / 未探测 / v2 forced photometry，并按候选坐标对 LSST 多巡天对象做锥形搜索（<span class="mono">api-lsst.alerce.online</span>）；由站点 Worker 在服务端直接请求 ALeRCE，目前公共接口无需 API Key。</p></div>
           ${alerceBadge}
@@ -2743,7 +2825,7 @@ async function renderFinkCandidate(root) {
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-galaxy">
         <div class="cand-section-head">
           <div><h3>宿主星系多星表查询（SDSS / NED / Pan-STARRS1 / 2MASS XSC）</h3><p class="hint">一次查询并行检索四个独立星系星表：<strong>SDSS DR18 Galaxy</strong>（SkyServer 累积成像天区，星等、形态、Photo-z、SpecObj 光谱红移）、<strong>NED</strong>（NEDTAP 星系目录，红移与距离/分类记录）、<strong>Pan-STARRS1 DR2</strong>（MAST/GSSS VO 锥形搜索，QualityFlag 扩展源）、<strong>2MASS XSC</strong>（IRSA 全天近红外扩展源星表，J/H/Ks 星等与等照度半径）。各星表独立返回最近星系、角距与参数，查询由公开仓库 GitHub Action 执行并回传。</p></div>
           ${sdssBadge}
@@ -2763,19 +2845,19 @@ async function renderFinkCandidate(root) {
 
       ${scanCard}
 
-      <section class="card">
+      <section class="card" id="cand-sec-fink">
         <h3>Fink 候选详细参数</h3>
         ${amHtml ? `<h4 class="cand-subhead">警报元信息</h4>${amHtml}` : ""}
         <h4 class="cand-subhead">候选参数（fink_candidate）</h4>
         ${fcHtml}
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-history">
         <h3>历史光变 / 探测记录</h3>
         ${prvHtml}
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-related">
         <h3>同对象其他回传记录</h3>
         ${related.length ? `<div class="cand-table-wrap"><table class="cand-table">
           <thead><tr><th>回传记录</th><th>查验</th><th>预测类型</th><th>置信度</th><th>回传时间</th><th>操作</th></tr></thead>
@@ -2783,7 +2865,7 @@ async function renderFinkCandidate(root) {
         </table></div>` : '<p class="hint">暂无其他回传记录。</p>'}
       </section>
 
-      <section class="card">
+      <section class="card" id="cand-sec-json">
         <details class="cand-json-details">
           <summary>完整回传 JSON（供核查 / 复制）</summary>
           <pre class="cand-json">${esc(JSON.stringify(a, null, 2))}</pre>
@@ -2885,6 +2967,41 @@ async function renderFinkCandidate(root) {
   }
   if (gStatus === "pending" || sStatus === "pending" || bStatus === "pending" || alStatus === "pending") {
     scheduleCandidatePolling(slug, alertId, gStatus === "pending", sStatus === "pending", bStatus === "pending", alStatus === "pending");
+  }
+
+  const candNavLinks = $$(".cand-nav-link, .cand-sidebar-top", root);
+  const candNavSections = $$(".cand-nav-link", root).map((a) => document.getElementById(a.dataset.candNav)).filter(Boolean);
+  if (candNavLinks.length) {
+    const setActiveNav = (id) => {
+      candNavLinks.forEach((link) => link.classList.toggle("is-active", link.dataset.candNav === id));
+    };
+    candNavLinks.forEach((link) => {
+      link.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        const id = link.dataset.candNav;
+        const target = id === "cand-top" ? root.querySelector("#cand-top") : document.getElementById(id);
+        if (!target) return;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        setActiveNav(id === "cand-top" ? (candNavSections[0] ? candNavSections[0].id : "") : id);
+      });
+    });
+    if (candNavSections.length) {
+      let rafId = 0;
+      const updateActiveNav = () => {
+        let cur = candNavSections[0].id;
+        for (const sec of candNavSections) {
+          if (sec.getBoundingClientRect().top <= 130) cur = sec.id;
+          else break;
+        }
+        setActiveNav(cur);
+      };
+      candNavScrollHandler = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => { rafId = 0; updateActiveNav(); });
+      };
+      window.addEventListener("scroll", candNavScrollHandler, { passive: true });
+      updateActiveNav();
+    }
   }
 }
 
